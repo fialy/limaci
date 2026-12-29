@@ -2,9 +2,11 @@
 
 **Learn any skill, one small chunk at a time.**
 
-Pick a skill. AI breaks it down into small chunks. You read, practise and get feedback on one chunk before you take the next.
+Pick a skill, and ask AI to break it down into small chunks. Read, practise and get feedback, one chunk at a time.
 
 <img src="assets/page/limaci.gif" width="840" alt="Limaci the snail rolls in and watches someone type “Bake good bread”, “Speak Spanish” and then “Play the guitar”. Six small chunks fly out of its shell. The chunk Changing chords opens and goes through five steps: read, practise, own words, solve and feedback. Then the next chunk, Rhythm, is up.">
+
+*The animation shows the idea. The app itself looks different.*
 
 **[See how it works on limaci.com](https://limaci.com)** · Coming soon to Mac and iPhone
 
