@@ -147,8 +147,8 @@ fn ipv6_and_bonjour_names_on_the_local_network_are_addresses() {
 /// sentences, and "try again", since a pasted link meets them too.
 #[test]
 fn the_errors_say_what_to_do() {
-    assert_eq!(LinkError::NotOurs.to_string(), "This isn't a Robora pairing code.");
-    assert_eq!(LinkError::Newer.to_string(), "This pairing code is from a newer version. Update Robora on this device.");
+    assert_eq!(LinkError::NotOurs.to_string(), "This isn't a Limaci pairing code.");
+    assert_eq!(LinkError::Newer.to_string(), "This pairing code is from a newer version. Update Limaci on this device.");
     assert_eq!(LinkError::Bad("s").to_string(), "This pairing code can't be read. Show a new code on your Mac, then try again.");
     assert_eq!(LinkError::Expired.to_string(), "This code has expired. Show a new code on your Mac, then try again.");
 }

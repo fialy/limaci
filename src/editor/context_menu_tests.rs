@@ -633,6 +633,7 @@ fn copy_link_to_block_is_greyed_with_no_block(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let ed = ws.read_with(cx, |ws, _| ws.editor.clone());
     assert!(ed.update(cx, |ed, cx| ed.block_link_item(cx).is_disabled()), "greyed in an empty note");
+    assert!(!ed.read_with(cx, |ed, _| ed.can_link_block()), "in the note's own menu too");
     ed.update(cx, |ed, cx| {
         ed.set_doc_as_edit(note(), cx);
         let b = ed.core.doc.blocks[0].id;

@@ -64,6 +64,9 @@ pub struct FakeTransport {
     /// Whether its hello says it takes File blocks' files (off by default,
     /// as an older hub).
     pub takes_files: Cell<bool>,
+    /// Its answers say the hub's time, as HTTP's do (off by default, as
+    /// the Mac's own hub, in-process).
+    pub tells_time: Cell<bool>,
     seed: RefCell<u64>,
 }
 
@@ -83,6 +86,7 @@ impl FakeTransport {
             recordings: Cell::new(false),
             recordings_asked: Cell::new(0),
             takes_files: Cell::new(false),
+            tells_time: Cell::new(false),
             seed: RefCell::new(0x9E3779B97F4A7C15),
         }
     }
@@ -97,6 +101,10 @@ impl FakeTransport {
 }
 
 impl Transport for FakeTransport {
+    fn hub_time(&self) -> Option<(u64, u64)> {
+        self.tells_time.get().then(|| (crate::lock(&self.hub).now_ms(), learning_skills_store::now_ms()))
+    }
+
     fn reads_chats(&self) -> Result<bool, TransportError> {
         if self.faults.borrow().offline {
             return Err(TransportError::Offline);
@@ -202,7 +210,7 @@ impl Transport for FakeTransport {
         if f.offline {
             return Err(TransportError::Offline);
         }
-        let r = self.hub.lock().unwrap().push(changes).map_err(TransportError::Permanent)?;
+        let r = self.hub.lock().unwrap().push(changes)?;
         if std::mem::take(&mut f.drop_push_answer) {
             return Err(TransportError::Offline);
         }

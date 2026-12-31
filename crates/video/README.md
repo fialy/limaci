@@ -1,6 +1,6 @@
 # video (`learning_skills_video`)
 
-A YouTube link clicked in a note, played by YouTube's own player inside the app. **The player is macOS only;** reading a link is plain Rust. The web view can reach nothing of the app: no message bridge, no files, and nothing it stores outlives it. What it plays is read from its page title, and it's told only the crate's own words, with a number at most.
+A YouTube link opened with Open in Shadowing Window (its right-click menu; a click opens the browser), played by YouTube's own player inside the app. **The player is macOS only;** reading a link is plain Rust. The web view can reach nothing of the app: no message bridge, no files, and nothing it stores outlives it. What it plays is read from its page title, and it's told only the crate's own words, with a number at most.
 
 **Never depends on:** any other crate of ours.
 

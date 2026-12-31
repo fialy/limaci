@@ -44,6 +44,15 @@ impl Mark {
     }
 }
 
+/// Which marks the format bar shows as on, asked in one go.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarksOn {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strike: bool,
+}
+
 /// The byte offset of UTF-16 offset `u` in `s`: clamped to the end, and
 /// back to the start of a character it falls inside.
 pub(crate) fn byte_at(s: &str, u: u32) -> usize {
@@ -75,12 +84,31 @@ pub struct BlockEdit {
     assets: std::path::PathBuf,
     /// The kind last saved (or opened): a marker typed since changes it.
     base_kind: BlockKind,
+    /// Opened as a to-do: no step of the edit changes its kind (a marker
+    /// is read only in a paragraph or an empty bullet).
+    opened_todo: bool,
     /// The number the block has, or would have as a numbered item, at its
     /// place when opened (a `1. ` typed into a paragraph says it too).
     number: u32,
 }
 
 impl BlockEdit {
+    /// `b` alone, open in memory, the caret at its start.
+    pub(crate) fn over(uid: String, mut b: learning_skills_core::Block, base: Vec<Run>, assets: std::path::PathBuf, number: u32) -> Self {
+        b.children.clear();
+        b.depth = 0;
+        let (id, base_kind) = (b.id, b.kind.clone());
+        let mut core = Core::new(Document { blocks: vec![b], ..Default::default() });
+        core.sel = Some(Sel::caret(Pos { block: id, offset: 0 }));
+        let opened_todo = matches!(base_kind, BlockKind::Todo { .. });
+        BlockEdit { uid, id, core, base, assets, base_kind, opened_todo, number }
+    }
+
+    /// The block's kind now, as stored.
+    pub(crate) fn stored_kind(&self) -> BlockKind {
+        self.core.doc.blocks[0].kind.clone()
+    }
+
     fn str(&self) -> &str {
         &self.core.doc.blocks[0].text.text
     }
@@ -108,11 +136,13 @@ impl BlockEdit {
     }
 
     /// Select `start..end` (a caret when equal). Moving it forgets a mark
-    /// toggled for the text typed next.
+    /// toggled for the text typed next, and what's typed after it is an
+    /// undo step of its own.
     pub fn select(&mut self, start: u32, end: u32) {
         let sel = Sel { anchor: self.pos(start), caret: self.pos(end) };
         if self.core.sel != Some(sel) {
             self.core.pending_marks = None;
+            self.core.reset_coalesce();
         }
         self.core.sel = Some(sel);
     }
@@ -133,6 +163,8 @@ impl BlockEdit {
     /// Toggle `mark` on the selection, or, at a caret, for the text typed
     /// next.
     pub fn toggle(&mut self, mark: Mark) {
+        // The bold words typed next go in one step, apart from those before.
+        self.core.reset_coalesce();
         self.core.toggle_mark(mark.get(), mark.set());
     }
 
@@ -146,6 +178,91 @@ impl BlockEdit {
             }
             _ => self.core.has_mark(mark.get()),
         }
+    }
+
+    /// Back one step, as ⌘Z on the Mac (core's own undo): the words, their
+    /// marks, the block's kind and the selection together. `false`: nothing
+    /// to undo. The steps are the edit's own, since it was opened. Ask
+    /// `Engine::block_edit_current` first: past another device's change
+    /// they'd bring stale words back.
+    pub fn undo(&mut self) -> bool {
+        self.step(Core::undo)
+    }
+
+    /// Forward one step undone.
+    pub fn redo(&mut self) -> bool {
+        self.step(Core::redo)
+    }
+
+    /// One step that changes something: a step that left the block as it
+    /// was (nothing typed over nothing) isn't one the person made.
+    fn step(&mut self, go: fn(&mut Core) -> bool) -> bool {
+        let was = self.core.doc.clone();
+        while go(&mut self.core) {
+            if self.core.doc != was {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.core.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.core.can_redo()
+    }
+
+    /// `has` for every mark.
+    pub fn marks_on(&self) -> MarksOn {
+        MarksOn { bold: self.has(Mark::Bold), italic: self.has(Mark::Italic), code: self.has(Mark::Code), strike: self.has(Mark::Strike) }
+    }
+
+    /// The link box's Save and Remove: `start..end` links to `target`
+    /// (`None`: it stops being a link), its words and other marks kept. With
+    /// `text`, that goes in its place first (a new link's words, with the
+    /// marks typing there would take) and the caret goes after it; without,
+    /// the selection stays. One undo step.
+    /// `false`, and nothing changed: no words to link, a line break in
+    /// `text`, right after a `!` (Markdown would read a picture), or a new
+    /// target the save would refuse or take off (the gate a typed link goes
+    /// through; no limit on its length but the save's).
+    pub fn set_link(&mut self, start: u32, end: u32, text: Option<&str>, target: Option<&str>) -> bool {
+        let (a, b) = (self.pos(start.min(end)).offset, self.pos(start.max(end)).offset);
+        let block = &self.core.doc.blocks[0];
+        let words = text.unwrap_or(&block.text.text[a..b]);
+        let blank = if target.is_some() || text.is_some() { words.trim().is_empty() } else { words.is_empty() };
+        if matches!(block.kind, BlockKind::Code { .. }) || blank || text.is_some_and(|t| t.contains(['\n', '\r'])) {
+            return false;
+        }
+        let target = target.map(str::trim);
+        if let Some(t) = target {
+            if block.text.text[..a].ends_with('!') {
+                return false;
+            }
+            let there = block.text.spans().any(|(_, m)| m.link.as_deref() == Some(t));
+            let run = Run { text: "x".into(), bold: false, italic: false, code: false, strike: false, link: Some(t.into()), web: false };
+            if !there && (crate::checked_links(&[run], &RichText::default()).is_err() || crate::new_link_refused(&self.assets, t)) {
+                return false;
+            }
+        }
+        let mut marks = self.core.pending_marks.clone().unwrap_or_else(|| block.text.marks_at(a));
+        self.core.reset_coalesce();
+        self.core.checkpoint();
+        let rt = &mut self.core.doc.blocks[0].text;
+        match text {
+            Some(t) => {
+                marks.link = target.map(Into::into);
+                let mut ins = RichText::default();
+                ins.push(t, marks);
+                rt.replace(a..b, &ins);
+                self.core.sel = Some(Sel::caret(Pos { block: self.id, offset: a + t.len() }));
+            }
+            None => rt.update_marks(a..b, |m| m.link = target.map(Into::into)),
+        }
+        self.core.pending_marks = None;
+        true
     }
 
     /// The block's kind now: as opened, or as a marker typed since made it.
@@ -229,6 +346,7 @@ impl BlockEdit {
         self.core.doc.blocks[0].text.replace(start..end, &ins);
         self.core.sel = Some(Sel::caret(Pos { block: self.id, offset: caret }));
         self.core.pending_marks = None;
+        self.core.reset_coalesce();
         true
     }
 }
@@ -238,21 +356,31 @@ impl Engine {
     /// `block_runs` is.
     pub fn open_block_edit(&self, uid: String, block_id: u64) -> Result<BlockEdit, EngineError> {
         let base = self.block_runs(uid.clone(), block_id)?;
-        let mut b = self.read_block(&uid, block_id, |b| b.clone())?;
-        b.children.clear();
-        b.depth = 0;
+        let b = self.read_block(&uid, block_id, |b| b.clone())?;
         let id = b.id;
-        let base_kind = b.kind.clone();
         let number = self.with(|s| {
             let doc = s.lib.get(s.id(&uid)?).ok_or(EngineError::NotFound)?;
             let mut blocks = doc.blocks.clone();
             as_numbered(&mut blocks, id);
             Ok(number_of(&blocks, id).unwrap_or(1))
         })?;
-        let mut core = Core::new(Document { blocks: vec![b], ..Default::default() });
-        core.sel = Some(Sel::caret(Pos { block: id, offset: 0 }));
         let assets = self.with(|s| Ok(s.assets.clone()))?;
-        Ok(BlockEdit { uid, id, core, base, assets, base_kind, number })
+        Ok(BlockEdit::over(uid, b, base, assets, number))
+    }
+
+    /// Whether the stored block is still what `edit` was opened from or
+    /// last saved (a sync hasn't changed its words, marks or kind since).
+    /// The tick of a block opened as a to-do doesn't count: it's ticked
+    /// beside the open field, and a save leaves it as stored. In one a
+    /// marker made here it does: undoing the marker would be a clash with
+    /// the tick, and the save would keep a second copy of the words.
+    /// Asked before an undo, which otherwise could put words from before
+    /// the other device's change back over it.
+    pub fn block_edit_current(&self, edit: &BlockEdit) -> Result<bool, EngineError> {
+        self.read_block(&edit.uid, edit.id.0, |b| {
+            let ticked = edit.opened_todo && matches!(b.kind, BlockKind::Todo { .. });
+            (b.kind == edit.base_kind || ticked) && crate::blocks::same_words(&crate::runs_of(&b.text), &edit.base)
+        })
     }
 
     /// Save the open block: `set_block_runs` against the runs last saved,
@@ -262,7 +390,7 @@ impl Engine {
     /// the same change.
     pub fn save_block_edit(&self, edit: &mut BlockEdit) -> Result<Vec<u64>, EngineError> {
         let runs = edit.runs();
-        let kind = edit.core.doc.blocks[0].kind.clone();
+        let kind = edit.stored_kind();
         let new_kind = (kind != edit.base_kind).then(|| (edit.base_kind.clone(), kind.clone()));
         let ids = self.set_block_runs_and_kind(edit.uid.clone(), edit.id.0, runs.clone(), Some(edit.base.clone()), new_kind)?;
         edit.base = runs;
@@ -292,6 +420,14 @@ fn number_of(blocks: &[learning_skills_core::Block], id: BlockId) -> Option<u32>
 #[cfg(test)]
 #[path = "typed_link_tests.rs"]
 mod typed_link_tests;
+
+#[cfg(test)]
+#[path = "block_edit_undo_tests.rs"]
+mod block_edit_undo_tests;
+
+#[cfg(test)]
+#[path = "set_link_tests.rs"]
+mod set_link_tests;
 
 #[cfg(test)]
 #[path = "typed_marker_tests.rs"]

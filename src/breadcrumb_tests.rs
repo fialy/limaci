@@ -166,7 +166,7 @@ const LONG: &str = "A rather long parent name that goes on for a while";
 #[gpui::test]
 fn the_more_list_has_the_hidden_parents_and_opens_one(cx: &mut TestAppContext) {
     let _g = guard("more");
-    let (ws, cx) = open(cx, 700.);
+    let (ws, cx) = open(cx, 760.);
     let titles: Vec<String> = (1..=8).map(|i| format!("{LONG} {i}")).chain(["The note itself, with a long name too".to_string()]).collect();
     let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
     let ids = chain(&ws, &refs, cx);
@@ -248,6 +248,8 @@ fn a_locked_parent_shows_its_lock(cx: &mut TestAppContext) {
     assert!(row.contains(&lock.center()), "in the locked parent's crumb");
     assert_eq!(ws.read_with(cx, |ws, _| super::lock_icon(ws, ids[1])), Some("lock"), "the list row's mark");
     assert_eq!(ws.read_with(cx, |ws, _| super::lock_icon(ws, ids[0])), None);
+    crate::persistence::with_conn(|c| _ = crate::ai_lock_ui::toggle_hands_off_in(c, ids[0]).unwrap());
+    assert_eq!(ws.read_with(cx, |ws, _| super::lock_icon(ws, ids[0])), Some("snail-off"), "a hands-off one's");
     // The lock's room counts: whole, the name is that much wider.
     let fit = ws.read_with(cx, |ws, cx| super::layout(ws, &ids, &super::titles(ws, &ids, cx), cx));
     let plain = cx.update(|_, cx| super::text_width("Private", false, crate::design::shape::ui_text(), cx));
@@ -275,4 +277,22 @@ fn changes_show_in_the_next_frame(cx: &mut TestAppContext) {
     let a = cx.update(|_, cx| super::text_width("Here", true, 13., cx));
     let b = cx.update(|_, cx| super::text_width("Here", true, 14., cx));
     assert!(b > a, "{a} {b}");
+}
+
+/// A cut name's box ends with its words: "/" is as far from it as from a
+/// whole one.
+#[gpui::test]
+fn a_cut_names_box_ends_with_its_words(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        for semibold in [false, true] {
+            for room in [40., 57., 64., 91.] {
+                let cut = super::cut_to(LONG, room, semibold, 14., cx);
+                let w = super::text_width(&cut, semibold, 14., cx);
+                assert!(w <= room && cut.ends_with('\u{2026}') && !cut.ends_with(" \u{2026}"), "{cut:?} {w} in {room}");
+                let n = cut.chars().count();
+                assert!(super::text_width(&LONG.chars().take(n + 1).chain(['\u{2026}']).collect::<String>(), semibold, 14., cx) > room, "the longest that fits");
+            }
+        }
+        assert_eq!(super::cut_to("\u{e9}t\u{e9}", 1., false, 14., cx), "\u{2026}");
+    });
 }

@@ -5,7 +5,7 @@
 //! a list whose edge the pointer is near, and opens a folded row rested on
 //! for `DWELL`. The line or wash and the dragged row's ghost are drawn over
 //! everything (`drag_overlay`); the release commits through
-//! `Workspace::move_doc_to`.
+//! `Workspace::move_docs_to`.
 //!
 //! The panels give their measured areas (`Zones`) and their lists' scroll
 //! handles; a release outside both cancels, as Escape does.
@@ -17,7 +17,7 @@
 
 use crate::app::Workspace;
 use crate::design::{alpha, color, icon};
-use crate::sidebar::{CHEVRON_BOX, GROUP_GAP, ICON_GAP, INDENT_UNIT, PITCH, ROW_GAP, ROW_H, ROW_ICON, ROW_PAD, ROW_R, SB_X, Slot, TEXT};
+use crate::sidebar::{CHEVRON_BOX, GROUP_GAP, ICON_GAP, INDENT_UNIT, PITCH, ROW_GAP, ROW_H, ROW_ICON, ROW_PAD, ROW_R, SB_X, Slot, TEXT, Tops};
 
 /// A panel's row geometry: inset from its sides, padding before the
 /// chevron, corner radius.
@@ -29,7 +29,7 @@ fn geometry(panel: Slot) -> (f32, f32, f32) {
 }
 use gpui::*;
 use learning_skills_core::DocId;
-use learning_skills_core::tree_drop::{self, DropAt, Hit, Landing, Mark, Row};
+use learning_skills_core::tree_drop::{self, DropAt, Hit, Mark, Row};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -38,7 +38,9 @@ use std::time::{Duration, Instant};
 /// less is a click.
 const DRAG_THRESHOLD: f32 = 4.;
 /// How far the editor's drop wash sits inside the pane or tab bar.
-const EDITOR_WASH_INSET: f32 = 4.;
+fn editor_wash_inset() -> f32 {
+    if crate::flat::on() { 8. } else { 4. }
+}
 /// How long a dragged row rests on a folded note before it opens (Quiet's
 /// `DWELL`).
 const DWELL: Duration = Duration::from_millis(450);
@@ -60,7 +62,11 @@ const GHOST_MAX_W: f32 = 220.;
 /// release (or Escape).
 #[derive(Debug, Clone)]
 pub struct RowDrag {
+    /// The row pressed.
     pub id: DocId,
+    /// What's dragged: `id`, or the picked rows it's one of (`row_select`),
+    /// top to bottom.
+    pub ids: Vec<DocId>,
     /// The list it was picked up from.
     pub from: Slot,
     /// Where the press was, and where the pointer is now (window coords).
@@ -95,7 +101,7 @@ pub enum DragTarget {
     Ai,
 }
 
-type Area = Rc<Cell<Option<Bounds<Pixels>>>>;
+pub(crate) type Area = Rc<Cell<Option<Bounds<Pixels>>>>;
 /// Each pane's bounds as last painted.
 type PaneAreas = Rc<std::cell::RefCell<Vec<(crate::app::panes::PaneId, Bounds<Pixels>)>>>;
 
@@ -183,7 +189,7 @@ struct Panel {
 fn panel(ws: &Workspace, slot: Slot, cx: &App) -> Option<Panel> {
     match slot {
         Slot::Subtree => {
-            let root = ws.current?;
+            let root = ws.subtree_root(cx)?;
             Some(Panel {
                 scroll: ws.subtree_list_scroll.0.borrow().base_handle.clone(),
                 rows: crate::subtree::flat_descendants(ws.lib(cx), &ws.sh(cx).subtree_collapsed, root),
@@ -238,6 +244,9 @@ fn edge_scroll(scroll: &ScrollHandle, pos: Point<Pixels>, window: &mut Window) {
 pub(crate) fn project_drag(ws: &mut Workspace, window: &mut Window, cx: &mut App) {
     let Some(d) = ws.row_drag.as_ref().filter(|d| d.started) else { return };
     let (id, from, pos, press, start_depth) = (d.id, d.from, d.pos, d.press, d.start_depth);
+    let ids = d.ids.clone();
+    // In the tree, those under another go with it.
+    let moving = crate::row_select::tops(ws.lib(cx), &ids);
     let zones = ws.drop_zones.clone();
     let inside = |a: &Area| a.get().is_some_and(|b| b.contains(&pos));
     let over = if inside(&zones.notes) {
@@ -276,14 +285,14 @@ pub(crate) fn project_drag(ws: &mut Workspace, window: &mut Window, cx: &mut App
             let pinned = crate::sidebar::shown_pinned(ws, cx);
             let i = ((y - f32::from(b.top())) / PITCH).round().clamp(0., pinned.len() as f32) as usize;
             // Right before or after where it's pinned already: where it is.
-            let stays = pinned.iter().position(|&p| p == id).is_some_and(|c| i == c || i == c + 1);
+            let stays = ids.len() == 1 && pinned.iter().position(|&p| p == id).is_some_and(|c| i == c || i == c + 1);
             return (!stays).then_some(DragTarget::Pin(i));
         }
         if slot == Slot::Subtree
             && let (Some(root), Some(h)) = (p.root, zones.subtree_header.get())
             && h.contains(&pos)
         {
-            let ok = matches!(tree_drop::resolve(ws.lib(cx), id, DropAt::Into(root)), Landing::Move { .. });
+            let ok = crate::row_select::can_drop(ws.lib(cx), &moving, DropAt::Into(root));
             return ok.then_some(DragTarget::Header(root));
         }
         if y < f32::from(list.top()) {
@@ -302,8 +311,10 @@ pub(crate) fn project_drag(ws: &mut Workspace, window: &mut Window, cx: &mut App
             ((x - f32::from(list.left()) - inset - pad - CHEVRON_BOX) / INDENT_UNIT).floor()
         }
         .max(0.) as usize;
+        // The tree's gaps between top-level notes aren't rows.
+        let in_list = if slot == Slot::Tree { Tops::of(&p.rows).even(in_list) } else { in_list };
         let hit = tree_drop::hit(&p.rows, in_list, PITCH, desired, p.root);
-        matches!(tree_drop::resolve(ws.lib(cx), id, hit.at), Landing::Move { .. })
+        crate::row_select::can_drop(ws.lib(cx), &moving, hit.at)
             .then_some(DragTarget::Rows { panel: slot, hit })
     });
 
@@ -352,7 +363,7 @@ pub(crate) fn project_drag(ws: &mut Workspace, window: &mut Window, cx: &mut App
 fn tab_strip(ws: &Workspace, pane: crate::app::panes::PaneId, bar: Bounds<Pixels>) -> (f32, f32, f32, usize) {
     let (n, strip_w, scrolled) = ws.tab_strip_of(pane);
     let (w, _) = crate::tabs::widths(n, crate::tabs::strip_avail(strip_w));
-    let left = f32::from(bar.left()) + crate::app::TAB_AREA_PAD;
+    let left = f32::from(bar.left()) + crate::app::tab_area_pad() + crate::flat::lead();
     (left, scrolled, w, n)
 }
 
@@ -401,7 +412,7 @@ fn editor_mark(ws: &Workspace, at: DragTarget, selector: Option<&'static str>) -
                 Some(Side::Left) => Bounds::new(b.origin, half),
                 Some(Side::Right) => Bounds::new(point(b.left() + half.width, b.top()), half),
             };
-            let area = area.dilate(px(-EDITOR_WASH_INSET));
+            let area = area.dilate(px(-editor_wash_inset()));
             Some(float(
                 area.origin,
                 div()
@@ -417,9 +428,9 @@ fn editor_mark(ws: &Workspace, at: DragTarget, selector: Option<&'static str>) -
             let bar = ws.drop_zones.tab_bars.borrow().iter().find(|(p, _)| *p == pane).map(|(_, b)| *b)?;
             let (left, scrolled, w, _) = tab_strip(ws, pane, bar);
             let x = left - scrolled + crate::tabs::tab_x(i, w) - crate::tabs::TAB_GAP / 2.;
-            let h = bar.size.height - px(2. * EDITOR_WASH_INSET);
+            let h = bar.size.height - px(2. * editor_wash_inset());
             Some(float(
-                point(px(x - LINE_W / 2.), bar.top() + px(EDITOR_WASH_INSET)),
+                point(px(x - LINE_W / 2.), bar.top() + px(editor_wash_inset())),
                 div().w(px(LINE_W)).h(h).rounded_full().bg(color::primary()),
             ))
         }
@@ -431,7 +442,8 @@ fn editor_mark(ws: &Workspace, at: DragTarget, selector: Option<&'static str>) -
 /// over its own pane's middle, or its only tab over its own pane's edge.
 pub(crate) fn tab_drag_target(ws: &Workspace, d: &crate::app::TabDrag, pos: Point<Pixels>) -> Option<DragTarget> {
     if ws.drop_zones.ai.get().is_some_and(|b| b.contains(&pos)) {
-        return Some(DragTarget::Ai);
+        // An empty new tab has no note to ask about.
+        return (d.id != crate::tabs::NEW_TAB).then_some(DragTarget::Ai);
     }
     let t = editor_target(ws, &ws.drop_zones, pos)?;
     match t {
@@ -439,15 +451,6 @@ pub(crate) fn tab_drag_target(ws: &Workspace, d: &crate::app::TabDrag, pos: Poin
         DragTarget::Pane { pane, split: Some(_) } if pane == d.pane && ws.tab_strip_of(pane).0 <= 1 => None,
         t => Some(t),
     }
-}
-
-/// Whether a drop on the AI panel now would take something: a dragged
-/// note row or tab over it, or files from the Finder (`files_over_ai`,
-/// only while that drag lasts).
-pub(crate) fn ai_drop_shown(ws: &Workspace, cx: &App) -> bool {
-    let row = ws.row_drag.as_ref().is_some_and(|d| d.started && d.at == Some(DragTarget::Ai));
-    let drag = cx.has_active_drag() && (ws.tab_drop == Some(DragTarget::Ai) || ws.files_over_ai);
-    row || drag
 }
 
 /// While a tab drags: where it would go (a gap bar or a wash).
@@ -504,17 +507,18 @@ pub(crate) fn drag_overlay(ws: &Workspace, cx: &App) -> Vec<AnyElement> {
             let row_w = list.size.width - px(2. * inset);
             let rows_top = list.top() + scroll.offset().y;
             // On screen only: the list clips its rows.
+            let tops = (panel != Slot::Subtree).then(|| Tops::of(&crate::sidebar::flat_rows(ws, cx)));
             let shown = |y: Pixels| y >= list.top() - px(LINE_DOT) && y <= list.bottom() + px(LINE_DOT);
             match hit.mark {
                 Mark::Line { gap, depth } => {
                     // Centred on the 1pt gap between the rows.
-                    let y = rows_top + px(gap as f32 * PITCH - ROW_GAP / 2.);
+                    let y = rows_top + px(tops.as_ref().map_or(gap as f32 * PITCH - ROW_GAP / 2., |t| t.line(gap, depth)));
                     if shown(y) {
                         out.push(line(row_x, row_w, y, depth, pad));
                     }
                 }
                 Mark::Row(i) => {
-                    let y = rows_top + px(i as f32 * PITCH);
+                    let y = rows_top + px(tops.as_ref().map_or(i as f32 * PITCH, |t| t.top(i)));
                     if shown(y) && shown(y + px(ROW_H)) {
                         out.push(wash(Bounds::new(point(row_x, y), size(row_w, px(ROW_H))), radius));
                     }
@@ -533,7 +537,7 @@ pub(crate) fn drag_overlay(ws: &Workspace, cx: &App) -> Vec<AnyElement> {
             }
         }
         Some(t @ (DragTarget::Pane { .. } | DragTarget::TabAt { .. })) => out.extend(editor_mark(ws, t, Some("row-drop-mark"))),
-        // The panel draws its own wash (`ai_drop_shown`).
+        // The panel's message box shows it (`agent_drop`).
         Some(DragTarget::Ai) | None => {}
     }
     let title = ws
@@ -542,6 +546,7 @@ pub(crate) fn drag_overlay(ws: &Workspace, cx: &App) -> Vec<AnyElement> {
         .map(|doc| learning_skills_core::format::markdown::strip_markdown(&doc.title.text))
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "Untitled".into());
+    let title = if d.ids.len() > 1 { format!("{} notes", d.ids.len()) } else { title };
     out.push(
         deferred(
             anchored().position(point(d.pos.x + px(GHOST_DX), d.pos.y - px(ROW_H / 2.))).child(
@@ -571,12 +576,14 @@ pub(crate) fn drag_overlay(ws: &Workspace, cx: &App) -> Vec<AnyElement> {
 impl Workspace {
     /// A press on a doc row arms a drag; it lifts once the pointer moves.
     /// Not while a rename or a row menu is open: the press is theirs.
-    pub(crate) fn arm_row_drag(&mut self, id: DocId, from: Slot, at: Point<Pixels>, depth: usize) {
-        if self.renaming.is_some() || self.row_menu.is_some() {
+    pub(crate) fn arm_row_drag(&mut self, id: DocId, from: Slot, at: Point<Pixels>, depth: usize, cx: &App) {
+        if self.renaming.is_some() && !self.new_tab_title_waits() || self.row_menu.is_some() {
             return;
         }
+        let ids = self.picked_with(id, from, cx).unwrap_or_else(|| vec![id]);
         self.row_drag = Some(RowDrag {
             id,
+            ids,
             from,
             press: at,
             pos: at,
@@ -629,35 +636,48 @@ impl Workspace {
         if !d.started {
             return;
         }
-        if self.row_drag_focus.is_focused(window) {
+        // Dropped: the picked rows are let go. Cancelled: they stay, with
+        // the keys.
+        if drop && d.at.is_some() {
+            self.unpick(cx);
+        }
+        if self.row_drag_focus.is_focused(window) && !self.keys_to_picks(window, cx) {
             self.refocus_editor(window, cx);
         }
         if drop {
             match d.at {
                 Some(DragTarget::Rows { panel, hit }) => {
-                    self.move_doc_to(d.id, hit.at, panel, cx);
+                    self.move_docs_to(&d.ids, hit.at, panel, cx);
                 }
                 Some(DragTarget::Header(root)) => {
-                    self.move_doc_to(d.id, DropAt::Into(root), Slot::Subtree, cx);
+                    self.move_docs_to(&d.ids, DropAt::Into(root), Slot::Subtree, cx);
                 }
-                Some(DragTarget::Pin(i)) => self.pin_at(d.id, i, cx),
+                Some(DragTarget::Pin(i)) => self.pin_many_at(&d.ids, i, cx),
                 Some(DragTarget::Pane { pane, split }) => {
                     if pane != self.panes.focused {
                         self.focus_pane(pane, window, cx);
                     }
+                    let (first, rest) = (d.ids[0], &d.ids[1..]);
                     match split {
-                        Some(side) => self.split_with(d.id, side, window, cx),
-                        None => self.open_in_new_tab(d.id, false, window, cx),
+                        Some(side) => self.split_with(first, side, window, cx),
+                        None => self.open_in_new_tab(first, false, window, cx),
                     }
+                    rest.iter().for_each(|&id| self.open_in_new_tab(id, true, window, cx));
                 }
                 Some(DragTarget::TabAt { pane, at }) => {
                     if pane != self.panes.focused {
                         self.focus_pane(pane, window, cx);
                     }
-                    self.open_tab_at(d.id, at, window, cx)
+                    // One with a tab already stays at it.
+                    let mut at = at;
+                    for &id in &d.ids {
+                        let new = self.tabs.index_of(id).is_none();
+                        self.open_tab_at(id, at, window, cx);
+                        at += usize::from(new);
+                    }
                 }
                 // Refused (a locked note) as Ask About This Note is.
-                Some(DragTarget::Ai) => self.ask_about(d.id, window, cx),
+                Some(DragTarget::Ai) => d.ids.iter().for_each(|&id| self.ask_about(id, window, cx)),
                 // Nowhere it can go: nothing moves.
                 None => {}
             }

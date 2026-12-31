@@ -6,6 +6,8 @@
 //! - `study`: study sessions.
 //! - `log`: the change log a save fills once sync is on, and the per-note
 //!   sync state the sync engine reads and writes.
+//! - `format`: the file's format number, so an older build refuses a
+//!   newer one's library.
 //! - `frac`, `hlc`, `change`: order keys, clocks and change payloads.
 
 pub mod ai_marks;
@@ -15,7 +17,10 @@ pub mod backups;
 pub mod block_row;
 pub mod change;
 pub mod chat;
+pub mod chat_steps;
+pub mod clock;
 pub mod files;
+pub mod format;
 pub mod frac;
 pub mod hlc;
 pub mod library_io;
@@ -34,15 +39,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Open the database at `path` (creating it and its folder if needed) and
 /// bring its schema up to date. Before a migration that rewrites existing
-/// notes (`log::migrate_ids`), the file is copied next to itself.
+/// notes (`log::migrate_ids`), the file is copied next to itself. A newer
+/// build's library is refused, unchanged (`format`).
 pub fn open_at(path: &Path) -> rusqlite::Result<Connection> {
+    open_as(path, format::FORMAT)
+}
+
+/// `open_at`, as a build whose newest format is `known`.
+fn open_as(path: &Path, known: i64) -> rusqlite::Result<Connection> {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
     let conn = Connection::open(path)?;
+    // First of all: nothing is written to a library this build can't keep.
+    format::check(&conn, known)?;
     // WAL mode keeps writes concurrent with reads and halves commit latency.
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
     init(&conn)?;
+    // After the migrations: the copies they make first stay openable by
+    // the older build they are for.
+    format::mark(&conn, known)?;
     Ok(conn)
 }
 
@@ -129,16 +145,41 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
 /// `f` inside one transaction, rolled back on error. Inside a transaction
 /// already (a caller's), `f` just runs in it.
 pub fn in_tx(conn: &Connection, f: impl FnOnce() -> rusqlite::Result<()>) -> rusqlite::Result<()> {
+    in_tx_begun(conn, "BEGIN", f)
+}
+
+/// The same, no other connection writing from its start: what `f` reads
+/// is still so when it writes.
+pub fn in_write_tx(conn: &Connection, f: impl FnOnce() -> rusqlite::Result<()>) -> rusqlite::Result<()> {
+    in_tx_begun(conn, "BEGIN IMMEDIATE", f)
+}
+
+fn in_tx_begun(conn: &Connection, begin: &str, f: impl FnOnce() -> rusqlite::Result<()>) -> rusqlite::Result<()> {
     if !conn.is_autocommit() {
         return f();
     }
-    conn.execute_batch("BEGIN")?;
-    match f() {
-        Ok(()) => conn.execute_batch("COMMIT"),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
+    conn.execute_batch(begin)?;
+    // A COMMIT that fails can leave the transaction open: what's read then,
+    // and every save after it, would look stored and not be.
+    let r = f().and_then(|()| conn.execute_batch("COMMIT"));
+    if r.is_err() && !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    r
+}
+
+#[cfg(test)]
+mod in_tx_tests {
+    /// A commit refused (here by a key checked only then) is undone.
+    #[test]
+    fn a_commit_that_fails_leaves_nothing_open() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE a (id INTEGER PRIMARY KEY); CREATE TABLE b (a INTEGER REFERENCES a(id) DEFERRABLE INITIALLY DEFERRED);").unwrap();
+        assert!(super::in_tx(&c, || c.execute("INSERT INTO b VALUES (1)", []).map(|_| ())).is_err());
+        assert!(c.is_autocommit(), "still open");
+        assert_eq!(c.query_row("SELECT count(*) FROM b", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        super::in_tx(&c, || c.execute("INSERT INTO a VALUES (1)", []).map(|_| ())).unwrap();
+        assert!(c.is_autocommit());
     }
 }
 

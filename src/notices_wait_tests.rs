@@ -32,7 +32,7 @@ fn open<'a>(name: &str, cx: &'a mut TestAppContext) -> (impl Sized + use<>, Enti
 }
 
 fn round(changed: bool, conflicts: Vec<(DocId, String, BlockId, String)>, titles: Vec<(DocId, String, String, String)>) -> Round {
-    Round { changed, study: false, conflicts, from: vec![], titles, merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false }
+    Round { no_room: false, changed, conflicts, from: vec![], titles, merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false, clock: None }
 }
 
 fn clash(id: DocId) -> Vec<(DocId, String, BlockId, String)> {

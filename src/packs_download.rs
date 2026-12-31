@@ -46,7 +46,7 @@ pub struct DownloadSheet {
     error: Option<String>,
     /// The raw error behind the error's Copy Details, if it has one.
     error_details: Option<String>,
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
 }
 
 /// "Downloaded to **Maths**. 42 notes.": before, the bold part, after.
@@ -54,6 +54,8 @@ pub struct Toast {
     before: String,
     bold: String,
     after: String,
+    /// Undo beside it: the author to unhide.
+    unhide: Option<String>,
     /// Which toast, so an old timer doesn't hide a newer one.
     n: u64,
 }
@@ -69,7 +71,7 @@ impl Toast {
 pub(crate) fn show_toast(ws: &mut Workspace, before: String, bold: String, after: String, cx: &mut Context<Workspace>) {
     ws.packs.toasts += 1;
     let n = ws.packs.toasts;
-    ws.packs.toast = Some(Toast { before, bold, after, n });
+    ws.packs.toast = Some(Toast { before, bold, after, unhide: None, n });
     cx.spawn(async move |this, cx| {
         cx.background_executor().timer(TOAST_FOR).await;
         let _ = this.update(cx, |ws, cx| {
@@ -81,6 +83,13 @@ pub(crate) fn show_toast(ws: &mut Workspace, before: String, bold: String, after
     })
     .detach();
     cx.notify();
+}
+
+/// Undo on the toast just shown: `author_id` isn't hidden any more.
+pub(crate) fn offer_unhide(ws: &mut Workspace, author_id: String) {
+    if let Some(t) = ws.packs.toast.as_mut() {
+        t.unhide = Some(author_id);
+    }
 }
 
 /// A row of the list: where the copy goes.
@@ -131,14 +140,18 @@ pub(crate) fn not_added(e: learning_skills_packs::PackError) -> (String, Option<
     if e == learning_skills_packs::PackError::NoSuchNote {
         return ("That note isn't there any more. Choose another place.".into(), None);
     }
-    let raw = e.to_string();
+    not_saved(&e.to_string())
+}
+
+/// `not_added`, for a raw error: nothing of the pack is in the library.
+fn not_saved(raw: &str) -> (String, Option<String>) {
     let full = raw.contains("No space left on device") || raw.contains("os error 28") || raw.contains("database or disk is full");
     let shown = if full {
         "The pack couldn't be added, so nothing was changed. Check there's room on the disk, then try again."
     } else {
         "The pack couldn't be added, so nothing was changed. Try again."
     };
-    (shown.into(), Some(crate::feedback::details("Adding a pack", &raw)))
+    (shown.into(), Some(crate::feedback::details("Adding a pack", raw)))
 }
 
 pub(crate) fn plural(n: usize, one: &str) -> String {
@@ -222,6 +235,15 @@ impl Workspace {
         .detach();
     }
 
+    /// The sheet stays, saying why nothing was added (`not_added`).
+    fn download_refused(&mut self, (shown, details): (String, Option<String>), cx: &mut Context<Self>) {
+        if let Some(s) = self.packs.download.as_mut() {
+            s.error = Some(shown);
+            s.error_details = details;
+        }
+        cx.notify();
+    }
+
     fn finish_download(&mut self, r: Result<(Pack, u32), String>, window: &mut Window, cx: &mut Context<Self>) {
         // Closed meanwhile: nothing is added.
         let Some(s) = self.packs.download.as_mut() else { return };
@@ -237,6 +259,20 @@ impl Workspace {
         };
         let under = s.target;
         let origin = Origin { id: s.detail.id.clone(), version };
+        let place = under.map(|u| (u, self.lib(cx).slug(u).unwrap_or_default().to_string()));
+        // Asked before the save too, which would write a note deleted
+        // meanwhile back, without its lock, if it has unsaved words. A note
+        // never saved has no row yet.
+        if let Some((u, slug)) = &place
+            && self.lib(cx).saved_card(*u).is_some()
+        {
+            let mut here = true;
+            crate::persistence::with_conn(|c| here = crate::ai_lock_ui::still_here_in(c, *u, slug).unwrap_or(true));
+            if !here {
+                self.download_refused(not_added(learning_skills_packs::PackError::NoSuchNote), cx);
+                return;
+            }
+        }
         let assets = crate::persistence::assets_dir();
         let got = self.shared.update(cx, |sh, cx| {
             cx.notify();
@@ -245,12 +281,7 @@ impl Workspace {
         let got = match got {
             Ok(g) => g,
             Err(e) => {
-                if let Some(s) = self.packs.download.as_mut() {
-                    let (shown, details) = not_added(e);
-                    s.error = Some(shown);
-                    s.error_details = details;
-                }
-                cx.notify();
+                self.download_refused(not_added(e), cx);
                 return;
             }
         };
@@ -263,10 +294,30 @@ impl Workspace {
                 }
             }
         });
-        self.shared.update(cx, |sh, cx| {
+        // The copy and its locks: one save. If it fails there's no copy,
+        // never one under a locked note that could be moved out and read.
+        let mut locked = false;
+        self.take_given_titles(cx);
+        let saved = self.shared.update(cx, |sh, cx| {
             cx.notify();
-            crate::persistence::save_changes(&mut sh.library)
+            let saved = crate::persistence::save_changes_then(&mut sh.library, |c| {
+                locked = crate::ai_lock_ui::lock_under_in(c, place.as_ref().map(|(u, slug)| (*u, slug.as_str())), &got.notes)?;
+                Ok(())
+            });
+            match &saved {
+                Ok(()) => crate::persistence::saved_ok(&sh.library),
+                Err(_) => sh.library.remove(got.root),
+            }
+            saved
         });
+        if let Err(e) = saved {
+            eprintln!("learning-skills-app: a pack's copy wasn't saved: {e}");
+            self.download_refused(not_saved(&e), cx);
+            return;
+        }
+        if locked {
+            crate::ai_lock_ui::after_duplicate(crate::ai_lock::List::Locked);
+        }
 
         // The way to the copy opens in the sidebar.
         let opened = self.shared.update(cx, |sh, cx| {
@@ -369,7 +420,7 @@ pub fn render_sheet(ws: &Workspace, window: &mut Window, cx: &mut Context<Worksp
                 .rounded(px(shape::radius()))
                 .text_size(px(shape::ui_text()))
                 .cursor_control()
-                .map(|d| if on { d.bg(color::sidebar_selected()).text_color(color::sidebar_text_on()) } else { d.hover(|h| h.bg(color::sidebar_hover())) })
+                .map(|d| if on { d.bg(color::menu_selected()).text_color(color::sidebar_text_on()) } else { d.hover(|h| h.bg(color::sidebar_hover())) })
                 .on_click(cx.listener(move |ws, _, _, cx| ws.pick_download(target, cx)))
                 .child(div().w(px(16.)).flex_none().children(chevron))
                 .when(r.target.is_some(), |d| d.child(icon("file-text", 13., color::muted_foreground())))
@@ -484,6 +535,8 @@ pub fn render_toast(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyEl
             .right(px(20.))
             .child(
                 crate::design::toast(div().id("packs-toast"))
+                    // A click on it isn't one beside the card under it.
+                    .occlude()
                     .debug_selector(|| "packs-toast".into())
                     .flex()
                     .items_center()
@@ -495,6 +548,20 @@ pub fn render_toast(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyEl
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(t.bold.clone()))
                             .child(t.after.clone()),
                     )
+                    .children(t.unhide.clone().map(|id| {
+                        div()
+                            .id("packs-toast-undo")
+                            .debug_selector(|| "packs-toast-undo".into())
+                            .underline()
+                            .cursor_control()
+                            .on_click(cx.listener(move |ws, _, _, cx| {
+                                if crate::packs_hidden::unhide(&id, cx).is_ok() {
+                                    ws.packs.toast = None;
+                                }
+                                cx.notify();
+                            }))
+                            .child("Undo")
+                    }))
                     .child(
                         div()
                             .id("packs-toast-close")

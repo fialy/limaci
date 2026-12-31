@@ -64,6 +64,14 @@ fn on_with_purpleheart_they_are_the_icons_within_a_hair() {
     let was = theme::accent();
     theme::set_accent(Accent::Purpleheart);
     each_look(|t, dark| {
+        // Paper's dark shows Blue for it, and so do the rings.
+        if (t, dark) == (Theme::Paper, true) {
+            let blue = |tn| super::accent_tone(tn, Accent::Blue, true, crate::design::color::agent_surface());
+            for tn in TONES {
+                assert_eq!(hex(tone(tn)), hex(blue(tn)), "{tn:?}");
+            }
+            return;
+        }
         for tn in TONES {
             let (got, icon) = (hex(tone(tn)), icon_tone(tn, dark));
             if tn == Tone::Outer && dark {

@@ -5,9 +5,9 @@ use crate::design::{Pointer, color};
 use crate::design::text_field::{TextField, TextFieldEvent};
 use crate::design::tooltip::Tipped;
 use crate::editor::Editor;
+use crate::narrow::Front;
 use crate::persistence;
 use crate::sidebar;
-use crate::study;
 use crate::subtree;
 use crate::theme;
 use crate::ui::TitleBarExt;
@@ -31,8 +31,6 @@ actions!(
         NewDoc,
         ToggleSidebar,
         ToggleSubtree,
-        ToggleStudy,
-        ToggleStudySession,
         ToggleAgent,
         ToggleLive,
         ToggleProvider,
@@ -43,7 +41,6 @@ actions!(
         OpenSearch,
         NavBack,
         NavForward,
-        BackKeyMoved,
         TreeParent,
         TreeChild,
         TreeNext,
@@ -89,6 +86,8 @@ actions!(
         AskAboutNote,
         MoveNoteTo,
         DeleteNote,
+        PrintNote,
+        NewNoteUnder,
     ]
 );
 
@@ -99,15 +98,14 @@ pub fn init(cx: &mut App) {
     crate::list_keys::init(cx);
     crate::trash_panel::init(cx);
     focus_keys::init(cx);
+    new_tab::init(cx);
     crate::video_window::init(cx);
     crate::packs_ui::init(cx);
     crate::settings_overlay::init(cx);
-    // Web pictures are downloaded unless turned off (Settings › Privacy).
-    crate::editor::image::set_web_pictures(
-        persistence::read_meta(crate::settings::WEB_PICTURES_KEY).as_deref() != Some("0"),
-    );
-    // Fades unless turned off (Settings › Appearance).
-    crate::design::motion::set_fades(persistence::read_meta(crate::design::motion::FADES_KEY).as_deref() != Some("0"));
+    // Web pictures aren't downloaded unless turned on (Settings › Privacy).
+    crate::editor::image::set_web_pictures(crate::settings::web_pictures_on(persistence::read_meta(crate::settings::WEB_PICTURES_KEY).as_deref()));
+    // Fades only if turned on (Settings › Appearance).
+    crate::design::motion::set_fades(crate::design::motion::saved_on(persistence::read_meta(crate::design::motion::FADES_KEY).as_deref()));
     // The glide's end smoothed unless turned off (Settings › Editor).
     crate::design::pace::set_on(crate::design::pace::saved_on(persistence::read_meta(crate::design::pace::KEY).as_deref()));
     // The rings in the icon's colours unless the accent's are asked for.
@@ -128,14 +126,19 @@ pub mod focus_keys;
 
 #[path = "tree_moves.rs"]
 pub mod tree_moves;
+
+#[path = "new_tab.rs"]
+pub mod new_tab;
+
+#[path = "auto_title.rs"]
+pub mod auto_title;
 pub use focus_keys::PanelKeys;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
     Claude,
     Ollama,
-    /// The owner's own build only (`openrouter.rs`).
-    #[cfg(feature = "openrouter")]
+    /// With the person's own key (`openrouter.rs`).
     OpenRouter,
     /// Another AI on this Mac: LM Studio, llama.cpp's server and the like
     /// (`local_ai`).
@@ -150,13 +153,26 @@ pub enum Provider {
 pub struct ReplyView {
     pub editor: Entity<Editor>,
     source: String,
-    parsed_at: std::time::Instant,
+    pub(crate) parsed_at: std::time::Instant,
     /// Drawn with the caret at its end (`ai_mark::CARET`): while it streams.
     caret: bool,
-    /// Drawn after the reply ended: its SVGs as pictures (`draw_svgs`).
+    /// Drawn after the reply ended.
     done: bool,
-    /// `reply_pictures::generation` when drawn.
-    svgs: u64,
+    /// Drawn while its text was still coming: an ```svg block without its
+    /// closing fence is "Drawing…", not code.
+    writing: bool,
+    /// `reply_pictures::generation` when drawn, and the text's colour then
+    /// (`reply_pictures::ink`): a line drawing is drawn in it.
+    svgs: (u64, String),
+    /// How tall it is (`far_reply`).
+    pub(crate) tall: crate::far_reply::Tall,
+}
+
+impl ReplyView {
+    /// Written to its end, and drawn as it stays.
+    pub(crate) fn settled(&self) -> bool {
+        self.done && !self.caret
+    }
 }
 
 pub struct Workspace {
@@ -183,17 +199,27 @@ pub struct Workspace {
     /// A child just added by a sidebar + (`add_child_in_place`) and being
     /// named: Escape with nothing typed removes it.
     pub(crate) naming_new: Option<DocId>,
-    /// The one-line field every rename (doc, chat, study session) edits.
+    /// What the title's field held when it opened (`title_untouched`).
+    rename_from: String,
+    /// The note's title when something was last typed in that field
+    /// (`keep_name`).
+    rename_over: String,
+    /// The one-line field every rename (doc, chat) edits.
     pub rename_field: Entity<TextField>,
     /// Title-bar toggles for the side panels.
     pub sidebar_open: bool,
     pub subtree_open: bool,
+    /// The note the right panel stays on while others open (its header's
+    /// pin); `None`: it follows the open note. Read `subtree_root`.
+    pub(crate) subtree_pin: Option<DocId>,
     /// The right panel shows the open note's headings (␣ar), not the
     /// notes under it.
     pub(crate) subtree_outline: bool,
     /// The heading the right panel's keys are on, on the outline.
     pub(crate) outline_highlight: Option<learning_skills_core::BlockId>,
     pub agent_open: bool,
+    /// A recording's words, to check, beside its note (`said_pane`).
+    pub said: Option<crate::said_pane::SaidPane>,
     /// Whether the AI panel's helper (Claude Code, Ollama) is there, as
     /// last checked (`check_helper`); the empty panel says it.
     pub helper: (Provider, crate::helper_check::Helper),
@@ -205,17 +231,9 @@ pub struct Workspace {
     /// What the daily update check found (Settings › About offers it).
     pub(crate) update_offer: Option<crate::update_check::Offer>,
     update_task: Option<Task<()>>,
-    /// Which list the sidebar shows (Notes, Chats, Study); remembered as
+    /// Which list the sidebar shows (Notes, Chats); remembered as
     /// `sidebar.tab`.
     pub sidebar_tab: crate::sidebar::SidebarTab,
-    /// Session whose items are expanded in the sidebar's Study list.
-    pub expanded_session: Option<i64>,
-    /// Re-renders once a second while a session runs (for its clock);
-    /// `None` when paused or without a session. Dropping it stops it.
-    pub study_tick: Option<Task<()>>,
-    /// The session being renamed in the Study tab (shares `rename_field`
-    /// with a doc's rename).
-    pub session_renaming: Option<i64>,
     /// Agent panel state: the composer's field, the transcript, and a
     /// handle to the (future) Claude Code subprocess session.
     pub agent_field: Entity<TextField>,
@@ -226,7 +244,7 @@ pub struct Workspace {
     pub chat: Entity<crate::chat::Chat>,
     /// `Chat::mark` and `Chat::shown` when this window last looked: new
     /// content, or another chat shown.
-    chat_seen: (usize, usize),
+    pub(crate) chat_seen: (usize, usize),
     chat_shown: u64,
     /// The provider the composer's placeholder and the helper check are for.
     chat_provider: Provider,
@@ -239,12 +257,15 @@ pub struct Workspace {
     /// send or were at the end when new content came; cleared when you
     /// scroll up to read.
     pub agent_follow: bool,
+    /// Your messages as this window shows them: the last one sent from
+    /// here, held at the top; long ones opened; the lift (`sent_prompt`).
+    pub(crate) sent: crate::sent_prompt::Sent,
     /// `persistence::save_state` as last shown (`save_health`).
     save_seen: u64,
     /// Tries unsaved changes again every `save_health::RETRY`.
     save_retry: Option<Task<()>>,
-    /// The AI panel's activity list is folded out (`ai_activity`).
-    pub activity_open: bool,
+    /// All of the changes from other apps are shown (`ai_activity`).
+    pub other_changes_open: bool,
     /// The AI panel's header and model picker (`ai_panel_header`).
     pub ai_header: crate::ai_panel_header::HeaderState,
     /// `agent_log.len()` at the last render.
@@ -258,27 +279,31 @@ pub struct Workspace {
     /// The reply whose copy button shows a check (for 1.5 s).
     pub copied_reply: Option<usize>,
     copied_task: Option<Task<()>>,
-    /// The panel's width (`agent.width`), and its left edge's live drag:
-    /// (mouse x at the start, width at the start).
+    /// The panel's width (`agent.width`), and its left edge's live drag.
+    /// As drawn: `agent_width_in`.
     pub agent_width: f32,
-    pub agent_drag: Option<(f32, f32)>,
+    pub agent_drag: Option<agent_panel::AgentDrag>,
+    /// What fits in the window (`narrow`).
+    pub(crate) narrow: crate::narrow::Narrow,
     /// The chat being renamed in the sidebar. Shares `rename_field` with a
     /// doc's rename (only one runs at a time).
     pub chat_renaming: Option<i64>,
-    /// Dictation state: active recognizer (held across frames so Drop runs
-    /// on stop) and the input snapshot at dictation start.
-    pub dictation: Option<learning_skills_speech::Recognizer>,
-    pub dictation_prefix: String,
-    /// What the mic last heard, when it's the whole message: sent as it
-    /// is (or nearly), the message counts as spoken (`spoken::is_spoken`).
-    pub dictated: Option<String>,
+    /// Dictation state: the active recognizer, with its number in
+    /// `dictations`: the words heard.
+    /// (Tests have no recognizer.)
+    pub dictation: Option<crate::dictation::Listening>,
+    /// Those that were stopped, their last words still to come.
+    pub(crate) dictations_ending: Vec<crate::dictation::Listening>,
+    pub(crate) dictations: crate::dictation::Dictations,
     /// The spoken quiz's mic, in the window that started it (`quiz`).
     pub(crate) quiz_ear: crate::quiz::Ear,
     /// The notes the next message is about, on chips above it: this
     /// window's, and gone after a quit.
     pub(crate) asking_about: Vec<crate::ask_about::About>,
+    /// A waiting question in the message field, being changed (`waiting`).
+    pub(crate) changing: Option<crate::waiting::Changing>,
     /// The chip just added, lit for a moment (its index, and a count so
-    /// each arrival plays again). None with Reduce Motion or fades off.
+    /// each arrival plays again). None with Reduce Motion.
     pub(crate) about_lit: Option<(usize, u64)>,
     pub(crate) about_scroll: ScrollHandle,
     /// Push-to-talk (⌥Space held), in this window (`voice_commands`).
@@ -293,12 +318,35 @@ pub struct Workspace {
     /// silence timer) or that Live stopped is retired. A retired one's
     /// late final is dropped, not sent a second time.
     pub(crate) live_gen: u64,
+    /// What Live heard for the utterance under way, in the field with
+    /// what's typed there (`dictation`), and its number.
+    pub(crate) live_said: (u64, crate::dictation::Dictations),
     /// The utterance being heard: when it ends (`live_pause`).
     pub(crate) live_utterance: crate::live_pause::Utterance,
     /// The pause that sends it, as set when Live started.
     pub(crate) live_pause: crate::live_pause::Pause,
+    /// The composer's microphone in Live: its bars and its guard.
+    pub(crate) live_sound: crate::live_button::LiveSound,
     /// The recognizer was told to end its audio: its final sends it.
     pub(crate) live_ending: bool,
+    /// Live's recognizer failed this many times in a row (`chat_lines::DEAF_AFTER`).
+    pub(crate) live_errors: u8,
+    /// Live's messages since the last key or click, with an AI that's paid
+    /// for each (`live_paid::UNATTENDED`).
+    pub(crate) live_unattended: u8,
+    /// When Live's recognizer started.
+    pub(crate) live_heard_from: Option<std::time::Instant>,
+    /// The wait after an error, before the next one starts. Live's end
+    /// drops it, and so does the window's.
+    pub(crate) live_again: Option<Task<()>>,
+    /// What was said while an answer was still coming that it mustn't
+    /// touch, each with the note that was open then: in the field, and
+    /// sent one by one as the answers end (`live_wait`).
+    pub(crate) live_due: Vec<LiveDue>,
+    pub(crate) live_due_task: Option<Task<()>>,
+    /// The last words heard, still in the field, and the note that was open
+    /// then: the one they're about, though another is opened before they go.
+    pub(crate) live_note: Option<LiveDue>,
     pub live_session: Option<std::sync::Arc<crate::live::LiveSession>>,
     pub live_recognizer: Option<learning_skills_speech::Recognizer>,
     /// Last time a partial transcript arrived in live mode. A background
@@ -317,7 +365,7 @@ pub struct Workspace {
     /// ⌘Z right after an import, for the next render (`md_import`).
     /// This window, for what an editor's event starts that needs it (the
     /// import's undo), run after the event rather than in `render`.
-    own_window: Option<gpui::AnyWindowHandle>,
+    pub(crate) own_window: Option<gpui::AnyWindowHandle>,
     /// The last import's notes as they were made: ⌘Z takes back only
     /// those still so (`md_import`).
     pub(crate) last_import: Vec<crate::md_import::Made>,
@@ -344,7 +392,10 @@ pub struct Workspace {
     pub(crate) previous_tab: Option<DocId>,
     /// Ask About Selection's text and its note, from the editor: put on a
     /// chip at the next frame (it needs the window).
-    pending_ask_selection: Option<(DocId, crate::editor::Picked)>,
+    /// And whether the keys go to the message field then.
+    pending_ask_selection: Option<(DocId, crate::editor::Picked, bool)>,
+    /// A picture to ask about: its note, its file, its name.
+    pending_ask_picture: Option<(DocId, std::path::PathBuf, String)>,
     /// Picture files being stored for a paste, one paste at a time.
     pub(crate) picture_jobs: crate::paste_pictures::Jobs,
     /// Highlighted sidebar row for keyboard navigation (not necessarily
@@ -364,6 +415,9 @@ pub struct Workspace {
     /// The panel got the keys by a mouse click: no ring is drawn until a
     /// key is pressed there (the ring is the keyboard's).
     pub panel_keys_by_click: bool,
+    /// ⌥L last came back from the AI panel, not the right panel: it goes
+    /// there again.
+    right_side_ai: bool,
     /// Held while a panel has the keys: its j / k / Return / Escape.
     pub panel_focus: FocusHandle,
     /// Where the row with the keys was drawn, for its ⇧F10 menu.
@@ -408,8 +462,8 @@ pub struct Workspace {
     pub row_drag: Option<crate::tree_drag::RowDrag>,
     /// Where a dragged tab would go, for its mark.
     pub(crate) tab_drop: Option<crate::tree_drag::DragTarget>,
-    /// Files from the Finder are dragged over the AI panel (its wash).
-    pub(crate) files_over_ai: bool,
+    /// What's dragged over the AI panel, and what its field says of it.
+    pub(crate) over_ai: crate::agent_drop::Over,
     /// Where the panes were drawn, for their tab strips in the title row.
     pub(crate) title_strips: std::rc::Rc<panes::StripGeom>,
     /// A started drag holds the keys, so Escape reaches it.
@@ -418,6 +472,10 @@ pub struct Workspace {
     /// (Enter and Space open it), by its first step's line. Never pruned:
     /// one small handle per line that ever had a fold, in this window.
     pub(crate) edit_fold_focus: std::cell::RefCell<std::collections::HashMap<usize, FocusHandle>>,
+    /// The running turn's pill as this window shows it.
+    pub(crate) step_pill: crate::step_pill::Held,
+    /// The assistant's mark where the pill isn't.
+    pub(crate) mark_beside: crate::line_mark::Beside,
     /// The doc tree's list and the subtree panel's: their bounds and
     /// scroll, for a drag's hit-testing and edge scrolling, and to bring a
     /// moved row into view.
@@ -431,9 +489,19 @@ pub struct Workspace {
     pub move_picker: Option<crate::move_picker::MovePicker>,
     /// The last move you made here, for its notice's Undo (`move_undo`).
     pub(crate) last_move: Option<crate::move_undo::LastMove>,
+    /// The same for the last move of several notes; at most one of the two
+    /// is there.
+    pub(crate) last_moves: Option<crate::row_select::LastMoves>,
+    /// The rows picked together in one list (`row_select`).
+    pub(crate) row_sel: Option<crate::row_select::RowSel>,
+    /// The uids of each late delete: its Undo, known by the first, brings
+    /// them all back (`undo_is_for`).
+    pub(crate) last_deleted: Vec<Vec<String>>,
     pub(crate) tab_picker: Option<crate::tab_picker::TabPicker>,
     /// The packs sheet open in this window (`packs_ui`).
     pub packs: crate::packs_ui::PacksState,
+    /// Settings › Account's own state (`account_page`).
+    pub(crate) account_page: crate::account_page::AccountPage,
     /// The "Sync with iPhone" card is open.
     pub phone_panel: bool,
     /// Navigation history for the back/forward arrows. The current doc is
@@ -451,20 +519,24 @@ pub struct Workspace {
     /// This workspace's entity, once made: `leave_for_good` asks the
     /// other windows what they show.
     pub(crate) me: Option<gpui::EntityId>,
+    /// It closed, or the app quits: what it shows holds no blank note back.
+    pub(crate) left: bool,
     /// The other panes, and how the window is split (`panes`).
     pub(crate) panes: panes::Panes,
     /// The title last given to the window (its note's).
     pub(crate) window_title: String,
     /// Tabs opened in the background, which fade in.
     pub(crate) tabs_faded: std::collections::HashSet<DocId>,
-    /// ⌘T: the note picked in the search opens in a new tab.
-    search_new_tab: bool,
+    /// The new tab page, or the note made from it (`new_tab`).
+    pub(crate) new_tab: new_tab::NewTab,
+    /// The search was opened with Settings open: it's in front of it.
+    search_over_settings: bool,
     /// A backlink ⌘-clicked: opened in a background tab on the next render.
     pending_tab: Option<DocId>,
     /// The tabs as last written (`tabs::META_KEY`).
     tabs_written: String,
     /// What the View menu was last built for.
-    menus_shown: Option<crate::Shown>,
+    pub(crate) menus_shown: Option<crate::Shown>,
     /// The tab strip: its scroll, its width as last laid out, what the
     /// active tab was last scrolled into view for, and the tab hovered.
     pub(crate) tab_scroll: ScrollHandle,
@@ -479,6 +551,10 @@ pub struct Workspace {
     pub search: crate::search_overlay::Search,
     /// The ⌘, settings popup.
     pub settings: crate::settings_overlay::SettingsState,
+    /// A reply's picture, large, while it's open, and one to open at the
+    /// next frame (its `src`, and where the keys go after).
+    pub(crate) viewer: Option<crate::picture_viewer::Viewer>,
+    pub(crate) viewer_next: Option<(String, Option<FocusHandle>)>,
     /// "Take photo": the camera card, while it's open.
     pub camera: Option<crate::camera_overlay::CameraState>,
     focused_once: bool,
@@ -490,6 +566,16 @@ pub struct Workspace {
     /// and ~0.5 s after the window last moved.
     session_task: Option<Task<()>>,
     window_task: Option<Task<()>>,
+}
+
+/// What goes while a name is still being typed (`keep_name`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Goes {
+    /// Only the note: the window stays.
+    Note,
+    /// This window, with others still open.
+    Window,
+    App,
 }
 
 impl Workspace {
@@ -533,6 +619,8 @@ impl Workspace {
         if let Some(msg) = persistence::take_cut_not_closed() {
             self.editor.update(cx, |ed, cx| ed.queue_notice(msg, cx));
         }
+        // Titles typed as the app quit, with a newer one there already.
+        self.say_titles_dropped(cx);
         // The AI's Undo list couldn't be read at launch.
         if let Some(msg) = crate::ai_journal::take_load_notice() {
             self.editor.update(cx, |ed, cx| ed.queue_notice(msg, cx));
@@ -542,40 +630,40 @@ impl Workspace {
     /// `another`: `None` for the window the app opens with (the session
     /// restored), `Some(note)` for a New Window.
     fn build(another: Option<Option<DocId>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        theme::sync_dark(window);
-        cx.observe_window_appearance(window, |ws, window, cx| {
-            if theme::sync_dark(window) {
+        theme::sync_dark(cx);
+        cx.observe_window_appearance(window, |ws, _, cx| {
+            if theme::sync_dark(cx) {
                 ws.editor.update(cx, |_, cx| cx.notify());
                 cx.notify();
+                // One look for the app, and only the first window to hear
+                // of it sees a change.
+                cx.refresh_windows();
             }
         })
         .detach();
-        // The Mac's own sleep pauses a running study session; its wake
-        // resumes it (each window hears both; the shared state acts once).
-        let me = cx.entity().downgrade();
-        cx.on_system_sleep(move |cx| _ = me.update(cx, |ws, cx| ws.system_sleep(cx))).detach();
-        let me = cx.entity().downgrade();
-        cx.on_system_wake(move |cx| _ = me.update(cx, |ws, cx| ws.system_wake(cx))).detach();
         let mut ws = Self::new(cx);
+        ws.narrow = crate::narrow::Narrow::new(f32::from(window.viewport_size().width));
         ws.me = Some(cx.entity_id());
         match another {
             None => {
-                ws.restore_session(cx);
                 // Every window left open last time (`app_windows`).
                 ws.bring_back_windows(window, cx);
                 // The AI's note tools reach the app here (`mcp_bridge`).
                 ws.start_mcp_bridge(cx);
-                // A brand-new library's sign-in page, at launch only.
+                // A brand-new library's welcome screen, at launch only.
                 if ws.library_error.is_none() {
                     crate::packs_ui::first_run(&mut ws, window, cx);
                     ws.launch_notices(cx);
+                    // Once the other windows are back too, with their notes.
+                    let me = cx.weak_entity();
+                    cx.defer(move |cx| _ = me.update(cx, crate::first_steps::at_start));
                 }
             }
             Some(note) => ws.show_in_new_window(note, cx),
         }
-        // What another window changes shows here too (windows.md §1.1),
-        // the study clock included.
+        // What another window changes shows here too (windows.md §1.1).
         cx.observe(&ws.shared.clone(), |ws, _, cx| {
+            ws.new_tab_title_changed_elsewhere(cx);
             // A note moved under a locked one (any window, the AI's tool, a
             // restore): what a lock does to the open chat and Live.
             if crate::ai_lock::take_cut_by_move() {
@@ -587,9 +675,9 @@ impl Workspace {
             if !opened.is_empty() {
                 crate::ai_lock_ui::after_opened(ws, &opened, cx);
             }
-            ws.follow_study_clock(cx);
             ws.leave_gone_notes(cx);
             ws.end_recording_if_gone(cx);
+            crate::first_steps::follow(ws, cx);
             cx.notify();
         })
         .detach();
@@ -610,6 +698,8 @@ impl Workspace {
         window.on_window_should_close(cx, move |window, cx| {
             let last = cx.windows().into_iter().filter(|w| w.downcast::<Workspace>().is_some()).count() <= 1;
             let Some(ws) = me.upgrade() else { return true };
+            // First: this may be the save that fails.
+            ws.update(cx, |ws, cx| ws.name_before_leaving(if last { Goes::App } else { Goes::Window }, window, cx));
             if !last || !crate::save_health::must_ask_before_quitting(ws.read(cx).lib(cx).is_clean()) {
                 return true;
             }
@@ -621,7 +711,11 @@ impl Workspace {
         cx.on_app_quit(|ws, cx| {
             ws.end_recording_interrupted(cx);
             ws.stop_ai_for_good(cx);
+            // A quit from outside comes straight here.
+            ws.keep_name(Goes::App, cx);
+            ws.settle_title(cx);
             ws.leave_for_good(cx);
+            ws.save_once_more(cx);
             ws.save_session(cx);
             crate::reply_pictures::remove_ours();
             // The files he handed over: their copies go (one sitting).
@@ -634,6 +728,7 @@ impl Workspace {
         cx.on_release(|ws, cx| {
             ws.end_recording_with_last_window(cx);
             ws.stop_ai_with_last_window(cx);
+            ws.drop_change(cx);
             ws.drop_window_clips(cx);
             ws.leave_for_good(cx);
             ws.save_session(cx);
@@ -658,6 +753,13 @@ impl Workspace {
                 let handle = window.window_handle();
                 ws.shared.update(cx, |sh, _| sh.last_active = Some(handle));
             }
+            if !window.is_window_active() {
+                ws.editor.update(cx, |ed, cx| ed.drop_leader(cx));
+                // Not halfway an accent or a word being composed.
+                if ws.editor.read(cx).composing().is_none() {
+                    ws.settle_title(cx);
+                }
+            }
             if window.is_window_active() && ws.agent_open {
                 ws.check_helper(cx);
             }
@@ -678,21 +780,40 @@ impl Workspace {
             TextFieldEvent::Changed => {
                 // What wasn't taken is said until he types again.
                 ws.chat.update(cx, |c, _| c.file_refusals.clear());
+                // Words that waited in Live, changed: they're new words.
+                if !ws.live_due.is_empty() && !ws.agent_text(cx).starts_with(&live_due_text(&ws.live_due)) {
+                    ws.live_due.clear();
+                }
+                // So are heard ones: about the note open when they go.
+                if ws.live_note.as_ref().is_some_and(|n| !ws.agent_text(cx).contains(&n.words)) {
+                    ws.live_note = None;
+                }
                 cx.notify()
             }
             // Esc in the AI panel's field stops the AI.
             TextFieldEvent::Cancel => {
-                ws.stop_ai(cx);
+                if ws.changing.is_some() {
+                    ws.cancel_change(cx);
+                } else {
+                    ws.stop_ai(cx);
+                }
             }
         })
         .detach();
         cx.subscribe_in(&ws.rename_field, window, |ws, _, ev: &TextFieldEvent, window, cx| match ev {
-            TextFieldEvent::Submit { .. } => ws.commit_rename(window, cx),
+            // The new tab page's empty title: on to its text.
+            TextFieldEvent::Submit { .. } if ws.naming_on_new_tab(cx) => ws.write_on_new_tab(window, cx),
+            TextFieldEvent::Submit { .. } => ws.title_done(window, cx),
             TextFieldEvent::Cancel => ws.cancel_rename(window, cx),
-            TextFieldEvent::Changed => {}
+            TextFieldEvent::Changed => {
+                ws.new_tab_title_typed(cx);
+                crate::quit_request::title_typed(ws.renaming.is_some_and(|r| r != crate::tabs::NEW_TAB));
+                ws.rename_over = ws.name_now(cx).unwrap_or_default();
+            }
         })
         .detach();
         crate::search_overlay::watch(&ws.search, window, cx).detach();
+        crate::account_page::watch(&mut ws, window, cx);
         for s in crate::settings_overlay::watch(&ws.settings, window, cx) {
             s.detach();
         }
@@ -713,6 +834,7 @@ impl Workspace {
         cx.on_blur(&ws.panel_focus.clone(), window, |ws, _, cx| ws.panel_keys_gone(cx)).detach();
         // A key pressed in a panel that was clicked into: its ring shows.
         cx.observe_keystrokes(|ws, _, window, cx| {
+            ws.live_unattended = 0;
             if ws.panel_keys_by_click && ws.panel_focus.is_focused(window) {
                 ws.panel_keys_by_click = false;
                 cx.notify();
@@ -741,11 +863,13 @@ impl Workspace {
             self.chat_shown = shown;
             self.reply_views.clear();
             self.copied_reply = None;
+            self.sent = Default::default();
             self.agent_follow = true;
             self.agent_scroll.scroll_to_bottom();
             self.agent_pace.stop();
+            self.change_left_behind(cx);
         } else if mark != self.chat_seen {
-            self.agent_follow = agent_panel::follow_after_change(self.agent_follow, agent_panel::at_bottom(&self.agent_scroll));
+            self.agent_follow = self.follows_after_change(cx);
         }
         self.chat_seen = mark;
         if provider != self.chat_provider {
@@ -753,11 +877,26 @@ impl Workspace {
             self.refresh_placeholder(cx);
             self.check_helper(cx);
         }
+        crate::first_steps::follow(self, cx);
+        self.send_waiting(false, cx);
     }
 
     /// A line in the one chat (live mode, dictation, recording).
-    pub(crate) fn chat_line(&self, line: agent_panel::Line, cx: &mut Context<Self>) {
+    pub(crate) fn chat_line(&mut self, line: agent_panel::Line, cx: &mut Context<Self>) {
+        self.follow_own_line(cx);
         self.chat.update(cx, |c, cx| c.push(line, cx));
+    }
+
+    /// `chat_line` with the app's own `text`, unless the last line drawn
+    /// says just that already.
+    pub(crate) fn chat_notice(&mut self, text: String, cx: &mut Context<Self>) {
+        let line = agent_panel::Line::System(text);
+        if self.chat.read(cx).agent_log.iter().rfind(|l| !crate::chat_lines::hidden(l)) == Some(&line) {
+            self.follow_own_line(cx);
+            cx.notify();
+        } else {
+            self.chat_line(line, cx);
+        }
     }
 
     /// The agent composer's text.
@@ -781,14 +920,16 @@ impl Workspace {
     /// The AI panel open, the keys left where they are (a chip sent to it:
     /// he may add more, his report on 932).
     pub(crate) fn open_agent(&mut self, cx: &mut Context<Self>) {
-        if !self.agent_open {
+        self.close_sidebar_over();
+        if !self.fit().ai {
             self.agent_open = true;
+            self.panel_to_front(Front::Ai, cx);
             self.check_helper(cx);
             self.session_touched(cx);
         }
     }
 
-    fn focus_agent(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_agent(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = self.agent_field.focus_handle(cx);
         window.focus(&focus, cx);
     }
@@ -796,13 +937,16 @@ impl Workspace {
     /// Start editing `text` in the rename field, sized as the sidebar's
     /// rows or (`title`) the editor's title, with the keys in it.
     fn begin_rename(&self, text: &str, title: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let fresh = self.renaming.is_some_and(|r| r == crate::tabs::NEW_TAB || self.new_tab.made == Some(r));
         self.rename_field.update(cx, |f, cx| {
             if title {
                 f.set_style(TITLE_SIZE, TITLE_LINE, FontWeight::SEMIBOLD, cx);
                 // An untitled note's field still says so, the caret before it.
-                f.set_placeholder("Untitled", cx);
+                f.set_placeholder(if fresh { "New note" } else { "Untitled" }, cx);
+                f.quiet_placeholder(true);
             } else {
                 f.set_placeholder("", cx);
+                f.quiet_placeholder(false);
                 f.set_style(crate::sidebar::TEXT, 20., FontWeight::NORMAL, cx);
             }
             // In a row: the row's own text colour, all of it selected.
@@ -835,7 +979,7 @@ impl Workspace {
         if persistence::read_meta(crate::editor::BLOCK_DRAG_KEY).as_deref() == Some("0") {
             editor.update(cx, |ed, cx| ed.set_block_drag(false, cx));
         }
-        // Vim mode is off unless turned on (⌘⇧J).
+        // Vim mode is off unless turned on (Settings).
         if persistence::read_meta(crate::editor::vim::META_KEY).as_deref() == Some("1") {
             editor.update(cx, |ed, cx| ed.set_vim(true, false, cx));
         }
@@ -868,7 +1012,10 @@ impl Workspace {
         // Notifies with no edit (the caret moving, a repaint) write nothing.
         cx.observe(&editor, |ws, ed, cx| {
             ws.in_pane_of(ed.entity_id(), cx, |ws, cx| {
+                ws.new_tab_text_typed(cx);
+                ws.title_from_typing(cx);
                 ws.flush_current(cx);
+                ws.title_after_typing(cx);
                 // The caret may have moved: your place is saved after a pause.
                 ws.session_touched(cx);
             })
@@ -929,14 +1076,17 @@ impl Workspace {
                 library,
                 made_here: Default::default(),
                 was_under: Default::default(),
-                study: persistence::load_study(),
-                active_session: None,
-                sleep_paused: None,
+                kept_undo: Default::default(),
+                auto_titles: Default::default(),
                 chats: persistence::list_chats(),
                 phone_hub: None,
+                round_start: Default::default(),
+                quit_without: false,
                 recording: None,
+                cut_off: crate::recording::cut_off(),
                 clips: Vec::new(),
                 clip_clock: None,
+                said: Vec::new(),
                 pinned,
                 collapsed,
                 subtree_collapsed,
@@ -948,6 +1098,7 @@ impl Workspace {
                 }),
                 last_active: None,
                 account: crate::packs_ui::initial_account(cx),
+                account_sync: Default::default(),
             }
         });
         let sidebar_width_pref = persistence::read_meta("sidebar.width")
@@ -963,11 +1114,11 @@ impl Workspace {
         // before the first note is laid out.
         if let Ok(conn) = persistence::open() {
             crate::editor::text::set_look(crate::settings::look_in(&conn));
-            // The Appearance settings' theme and accent.
-            let (theme, accent) = crate::settings::theme_in(&conn);
-            crate::theme::set_theme(theme);
-            crate::theme::set_accent(accent);
         }
+        // One look, whichever theme and accent are saved.
+        crate::theme::set_theme(crate::theme::Theme::SHOWN);
+        crate::theme::set_layout(crate::settings::layout_from_meta(persistence::read_meta(crate::settings::LAYOUT_KEY).as_deref()));
+        crate::theme::set_palette(crate::settings::colours_from_meta(persistence::read_meta(crate::settings::COLOURS_KEY).as_deref()));
         let sidebar_open_pref = persistence::read_meta("sidebar.open")
             .map(|s| s == "1")
             .unwrap_or(true);
@@ -975,6 +1126,11 @@ impl Workspace {
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(SIDEBAR_W)
             .clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+        // (Older versions saved less than the least.)
+        let agent_width_pref = persistence::read_meta("agent.width")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(agent_panel::AGENT_W)
+            .clamp(agent_panel::AGENT_MIN_W, agent_panel::AGENT_MAX_W);
         let subtree_open_pref = persistence::read_meta("subtree.open")
             .map(|s| s == "1")
             .unwrap_or(true);
@@ -1000,6 +1156,7 @@ impl Workspace {
         let backlinks = shown_backlinks(library, current);
         let editor = Self::new_editor(seed_doc, cx);
         editor.update(cx, |ed, _| ed.backlinks = backlinks);
+        crate::kept_undo::back(&shared, &editor, current, cx);
         if let Some(p) = place {
             editor.update(cx, |ed, _| ed.restore_place(p));
         }
@@ -1042,21 +1199,20 @@ impl Workspace {
             rename_field: cx.new(TextField::new),
             sidebar_open: sidebar_open_pref,
             subtree_open: subtree_open_pref,
+            subtree_pin: None,
             subtree_outline: persistence::read_meta("subtree.view").as_deref() == Some("outline"),
             outline_highlight: None,
             sidebar_tab: sidebar_tab_pref,
             agent_open: session.agent_open,
+            said: None,
             // Nothing known yet: "checking…" whichever the provider.
             helper: (Provider::Claude, crate::helper_check::Helper::Checking),
             assistants_found: if cfg!(test) { Default::default() } else { crate::assistants::found() },
             helper_task: None,
             update_offer: None,
             update_task: None,
-            expanded_session: None,
-            study_tick: None,
-            session_renaming: None,
             agent_field: cx.new(|cx| {
-                let mut f = TextField::new(cx).multi_line(6).edit_menu();
+                let mut f = TextField::new(cx).multi_line(crate::field_size::MOST).edit_menu();
                 // Copied files, or a screenshot, are handed to the AI.
                 f.set_takes_files(true);
                 f
@@ -1068,9 +1224,10 @@ impl Workspace {
             agent_pace: crate::design::paced_scroll::PacedScroll::new(&agent_scroll),
             agent_scroll,
             agent_follow: true,
+            sent: Default::default(),
             save_seen: 0,
             save_retry: None,
-            activity_open: false,
+            other_changes_open: false,
             ai_header: crate::ai_panel_header::HeaderState::new(cx),
             agent_seen_len: 0,
             reply_views: Default::default(),
@@ -1078,18 +1235,18 @@ impl Workspace {
             reply_wake: None,
             copied_reply: None,
             copied_task: None,
-            agent_width: persistence::read_meta("agent.width")
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(agent_panel::AGENT_W)
-                .clamp(agent_panel::AGENT_MIN_W, agent_panel::AGENT_MAX_W),
+            agent_width: agent_width_pref,
             divider_hover: None,
             agent_drag: None,
+            // (Its width, once there's a window: `build`.)
+            narrow: crate::narrow::Narrow::new(f32::MAX),
             chat_renaming: None,
             dictation: None,
-            dictation_prefix: String::new(),
-            dictated: None,
+            dictations: Default::default(),
+            dictations_ending: Vec::new(),
             quiz_ear: Default::default(),
             asking_about: Vec::new(),
+            changing: None,
             about_lit: None,
             about_scroll: ScrollHandle::new(),
             ptt: Default::default(),
@@ -1098,7 +1255,16 @@ impl Workspace {
             live_gen: 0,
             live_utterance: Default::default(),
             live_pause: Default::default(),
+            live_sound: Default::default(),
+            live_said: Default::default(),
             live_ending: false,
+            live_errors: 0,
+            live_unattended: 0,
+            live_heard_from: None,
+            live_again: None,
+            live_due: Vec::new(),
+            live_due_task: None,
+            live_note: None,
             live_session: None,
             live_recognizer: None,
             live_last_partial: None,
@@ -1109,8 +1275,11 @@ impl Workspace {
             pending_command: None,
             previous_tab: None,
             pending_ask_selection: None,
+            pending_ask_picture: None,
             picture_jobs: Default::default(),
             naming_new: None,
+            rename_from: String::new(),
+            rename_over: String::new(),
             pending_backlink: None,
             pending_restore: None,
             own_window: None,
@@ -1125,6 +1294,7 @@ impl Workspace {
             tab_highlight: None,
             panel_keys: None,
             panel_keys_by_click: false,
+            right_side_ai: false,
             panel_focus: cx.focus_handle(),
             panel_key_row: Default::default(),
             sidebar_width: sidebar_width_pref,
@@ -1143,28 +1313,36 @@ impl Workspace {
             pinned_folded: pinned_folded_pref,
             row_drag: None,
             tab_drop: None,
-            files_over_ai: false,
+            over_ai: Default::default(),
             title_strips: Default::default(),
             row_drag_focus: cx.focus_handle(),
             edit_fold_focus: Default::default(),
+            step_pill: Default::default(),
+            mark_beside: Default::default(),
             sidebar_list_scroll: UniformListScrollHandle::new(),
             subtree_list_scroll: UniformListScrollHandle::new(),
             outline_scroll: ScrollHandle::new(),
             drop_zones: Default::default(),
             move_picker: None,
             last_move: None,
+            last_moves: None,
+            row_sel: None,
+            last_deleted: Vec::new(),
             tab_picker: None,
             packs: Default::default(),
+            account_page: crate::account_page::AccountPage::new(cx),
             phone_panel: false,
             nav_history,
             nav_cursor,
             tabs,
             tabs_faded: Default::default(),
-            search_new_tab: false,
+            search_over_settings: false,
+            new_tab: Default::default(),
             pending_tab: None,
             tabs_written,
             writes_session: true,
             me: None,
+            left: false,
             window_title: String::new(),
             menus_shown: None,
             tab_scroll: ScrollHandle::new(),
@@ -1181,6 +1359,8 @@ impl Workspace {
                 s
             },
             settings: crate::settings_overlay::SettingsState::new(cx),
+            viewer: None,
+            viewer_next: None,
             camera: None,
             focused_once: false,
             session_writer: crate::session::Writer::knowing(&session),
@@ -1196,6 +1376,7 @@ impl Workspace {
             let id = ws.session.agent_chat.filter(|id| ws.sh(cx).chats.iter().any(|c| c.id == *id));
             ws.chat.update(cx, |c, cx| {
                 c.restored = true;
+                crate::waiting::prune(None);
                 if let Some(id) = id {
                     c.restore(id, note, cx);
                 }
@@ -1205,16 +1386,10 @@ impl Workspace {
         }
         ws.refresh_placeholder(cx);
         if ws.library_error.is_none() {
+            crate::account_sync::launched(cx);
             ws.restore_phone_hub(cx);
         }
         ws
-    }
-
-    pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sidebar_open = !self.sidebar_open;
-        persistence::write_meta("sidebar.open", if self.sidebar_open { "1" } else { "0" });
-        self.refocus_editor(window, cx);
-        cx.notify();
     }
 
     /// Fold or unfold a sidebar section from its heading, and remember it.
@@ -1228,25 +1403,9 @@ impl Workspace {
     }
 
     pub fn toggle_subtree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.subtree_open = !self.subtree_open;
+        self.subtree_open = !self.fit().list;
+        self.panel_to_front(if self.subtree_open { Front::List } else { Front::Note }, cx);
         persistence::write_meta("subtree.open", if self.subtree_open { "1" } else { "0" });
-        self.refocus_editor(window, cx);
-        cx.notify();
-    }
-
-    /// Show the sidebar's Study list (opening the sidebar if it's
-    /// closed), or go back to Notes if Study is already showing.
-    pub fn toggle_study(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::sidebar::SidebarTab;
-        if self.sidebar_open && self.sidebar_tab == SidebarTab::Study {
-            self.set_sidebar_tab(SidebarTab::Notes, cx);
-        } else {
-            if !self.sidebar_open {
-                self.sidebar_open = true;
-                persistence::write_meta("sidebar.open", "1");
-            }
-            self.set_sidebar_tab(SidebarTab::Study, cx);
-        }
         self.refocus_editor(window, cx);
         cx.notify();
     }
@@ -1258,292 +1417,13 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn toggle_session_expanded(&mut self, id: i64) {
-        self.expanded_session = if self.expanded_session == Some(id) {
-            None
-        } else {
-            Some(id)
-        };
-    }
-
-    // ---- live study sessions ----
-
-    /// At launch: carry on with a session left open (running or paused) if
-    /// it started less than 12 hours ago; otherwise end it at its last
-    /// visit (or its start, if it has none).
-    fn restore_session(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = persistence::open_session() else { return };
-        let now = persistence::now();
-        if now - s.started < 12 * 3600 {
-            let visited = self
-                .sh(cx)
-                .study
-                .items
-                .get(&s.id)
-                .into_iter()
-                .flatten()
-                .filter(|it| it.kind == "note")
-                .filter_map(|it| self.lib(cx).id_for_slug(&it.key))
-                .collect();
-            let running = s.paused_at.is_none();
-            self.shared.update(cx, |sh, cx| { cx.notify();
-                sh.active_session = Some(study::ActiveSession {
-                    id: s.id,
-                    name: s.name,
-                    started: s.started,
-                    paused_ms: s.paused_ms,
-                    paused_at: s.paused_at,
-                    visited,
-                })
-            });
-            if running {
-                self.start_study_tick(cx);
-            }
-        } else {
-            let end = persistence::last_item_ts(s.id)
-                .unwrap_or(s.started)
-                .max(s.started);
-            if let Err(e) = persistence::end_session(s.id, end) {
-                eprintln!("end stale session {}: {e}", s.id);
-            }
-            self.shared.update(cx, |sh, cx| { cx.notify(); sh.study = persistence::load_study() });
-        }
-    }
-
-    /// Re-render every second while a session runs; the clock is worked
-    /// out from the session's times on each render, never counted here.
-    fn start_study_tick(&mut self, cx: &mut Context<Self>) {
-        self.study_tick = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(1))
-                    .await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        }));
-    }
-
-    /// Start a session now, named "Study · Mon D, HH:MM". The doc open at
-    /// the time counts as its first visit.
-    pub fn start_session(&mut self, cx: &mut Context<Self>) {
-        if self.sh(cx).active_session.is_some() {
-            return;
-        }
-        let now = persistence::now();
-        let name = study::session_name(now);
-        let id = match persistence::start_session(&name, now) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!("start session: {e}");
-                return;
-            }
-        };
-        self.shared.update(cx, |sh, cx| { cx.notify();
-            sh.active_session = Some(study::ActiveSession {
-                id,
-                name,
-                started: now,
-                paused_ms: 0,
-                paused_at: None,
-                visited: Default::default(),
-            });
-            sh.study = persistence::load_study();
-        });
-        if let Some(doc) = self.current {
-            self.record_visit(doc, cx);
-        }
-        self.start_study_tick(cx);
-        cx.notify();
-    }
-
-    pub fn pause_session(&mut self, cx: &mut Context<Self>) {
-        let paused = self.shared.update(cx, |sh, cx| { cx.notify();
-            let Some(a) = sh.active_session.as_mut() else { return false };
-            if a.paused_at.is_some() {
-                return false;
-            }
-            let now = persistence::now();
-            if let Err(e) = persistence::pause_session(a.id, now) {
-                eprintln!("pause session: {e}");
-            }
-            a.paused_at = Some(now);
-            true
-        });
-        if !paused {
-            return;
-        }
-        self.study_tick = None;
-        cx.notify();
-    }
-
-    pub fn resume_session(&mut self, cx: &mut Context<Self>) {
-        let resumed = self.shared.update(cx, |sh, cx| { cx.notify();
-            let Some(a) = sh.active_session.as_mut() else { return false };
-            let Some(at) = a.paused_at else { return false };
-            let now = persistence::now();
-            if let Err(e) = persistence::resume_session(a.id, now) {
-                eprintln!("resume session: {e}");
-            }
-            a.paused_ms += (now - at).max(0) * 1000;
-            a.paused_at = None;
-            true
-        });
-        if !resumed {
-            return;
-        }
-        self.start_study_tick(cx);
-        cx.notify();
-    }
-
-    /// The Mac goes to sleep (not the screen dimming or locking): a
-    /// running session pauses, noted as sleep's doing.
-    pub(crate) fn system_sleep(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.sh(cx).active_session.as_ref().filter(|a| a.paused_at.is_none()).map(|a| a.id) else { return };
-        self.pause_session(cx);
-        self.shared.update(cx, |sh, _| sh.sleep_paused = Some(id));
-    }
-
-    /// The Mac wakes: the session sleep paused goes on, if it's still the
-    /// one and still paused. Once, whichever window hears it first.
-    pub(crate) fn system_wake(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.shared.update(cx, |sh, _| sh.sleep_paused.take()) else { return };
-        if self.sh(cx).active_session.as_ref().is_some_and(|a| a.id == id && a.paused_at.is_some()) {
-            self.resume_session(cx);
-        }
-    }
-
-    pub fn end_session(&mut self, cx: &mut Context<Self>) {
-        let Some(a) = self.shared.update(cx, |sh, cx| { cx.notify(); sh.active_session.take() }) else { return };
-        if let Err(e) = persistence::end_session(a.id, persistence::now()) {
-            eprintln!("end session: {e}");
-        }
-        self.study_tick = None;
-        self.shared.update(cx, |sh, cx| { cx.notify(); sh.study = persistence::load_study() });
-        cx.notify();
-    }
-
-    /// Start a session with its name ready to type over (the owner on
-    /// 1019): the field has the keys, the whole default name selected;
-    /// Return, Escape or a click elsewhere keeps what's there.
-    pub fn start_session_to_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_session(cx);
-        if let Some(id) = self.sh(cx).active_session.as_ref().map(|a| a.id) {
-            self.start_session_rename(id, window, cx);
-        }
-    }
-
-    /// ⌘⇧S: start a session if none (ready to name), else pause or resume it.
-    pub fn toggle_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paused = self.sh(cx).active_session.as_ref().map(|a| a.paused_at.is_some());
-        match paused {
-            None => self.start_session_to_name(window, cx),
-            Some(true) => self.resume_session(cx),
-            Some(false) => self.pause_session(cx),
-        }
-    }
-
-    /// Note a doc opened during the active session (running or paused),
-    /// once per session: kind `note`, keyed by its slug, labelled by its
-    /// title.
-    fn record_visit(&mut self, doc: DocId, cx: &mut Context<Self>) {
-        self.shared.update(cx, |sh, cx| { cx.notify();
-            let Some(a) = sh.active_session.as_mut() else { return };
-            if !a.visited.insert(doc) {
-                return;
-            }
-            let Some(slug) = sh.library.slug(doc).map(str::to_string) else { return };
-            let label = sh
-                .library
-                .get(doc)
-                .map(|d| learning_skills_core::format::markdown::strip_markdown(&d.title.text))
-                .unwrap_or_default();
-            let ts = persistence::now();
-            if let Err(e) = persistence::add_study_item(a.id, ts, "note", &slug, &label) {
-                eprintln!("record visit: {e}");
-            }
-            sh.study.items.entry(a.id).or_default().push(study::StudyItem {
-                ts,
-                kind: "note".into(),
-                key: slug,
-                label: Some(label),
-            });
-        });
-    }
-
-    /// The sidebar, open on the Study tab (the title bar's session chip).
-    pub fn show_study(&mut self, cx: &mut Context<Self>) {
-        if !self.sidebar_open {
-            self.sidebar_open = true;
-            persistence::write_meta("sidebar.open", "1");
-        }
-        self.set_sidebar_tab(crate::sidebar::SidebarTab::Study, cx);
-    }
-
-    pub fn start_session_rename(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.sh(cx).study.sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()) else { return };
-        if self.sh(cx).study.owners.contains_key(&id) {
-            return;
-        }
-        self.renaming = None;
-        self.chat_renaming = None;
-        self.session_renaming = Some(id);
-        self.begin_rename(&name, false, window, cx);
-        cx.notify();
-    }
-
-    /// Ask, then delete a session and its visits.
-    pub fn delete_session(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        // Only this Mac's own sessions: another device's is read-only.
-        if self.sh(cx).study.owners.contains_key(&id) {
-            return;
-        }
-        let name = self
-            .sh(cx)
-            .study
-            .sessions
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| if s.name.is_empty() { "Untitled".to_string() } else { s.name.clone() })
-            .unwrap_or_default();
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Delete \u{201C}{name}\u{201D}?"),
-            Some("Deleted on this Mac only; your other devices keep it. The session and its list of visited notes are deleted here. This can\u{2019}t be undone."),
-            &delete_buttons(),
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            if chose_delete(answer.await.ok()) {
-                let _ = this.update(cx, |ws, cx| ws.delete_session_now(id, cx));
-            }
-        })
-        .detach();
-    }
-
-    fn delete_session_now(&mut self, id: i64, cx: &mut Context<Self>) {
-        if self.sh(cx).active_session.as_ref().is_some_and(|a| a.id == id) {
-            self.shared.update(cx, |sh, cx| { cx.notify(); sh.active_session = None });
-            self.study_tick = None;
-        }
-        if let Err(e) = persistence::delete_session(id) {
-            eprintln!("delete session {id}: {e}");
-        }
-        if self.expanded_session == Some(id) {
-            self.expanded_session = None;
-        }
-        self.shared.update(cx, |sh, cx| { cx.notify(); sh.study = persistence::load_study() });
-        cx.notify();
-    }
-
     /// ⌘J: open, with the cursor in its field; open with the cursor
     /// elsewhere, to the field; from the field, closed and back to the
     /// note. (The View menu's item, the title bar's button, a voice
     /// command and the AI's own command only show or hide it:
     /// `toggle_agent`.)
     pub fn agent_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.agent_open && !self.agent_field.focus_handle(cx).is_focused(window) {
+        if self.fit().ai && !self.agent_field.focus_handle(cx).is_focused(window) {
             self.panel_keys_gone(cx);
             self.focus_agent(window, cx);
             cx.notify();
@@ -1554,11 +1434,14 @@ impl Workspace {
 
     pub fn toggle_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel_keys_gone(cx);
-        self.agent_open = !self.agent_open;
+        self.agent_open = !self.fit().ai;
+        self.panel_to_front(if self.agent_open { Front::Ai } else { Front::Note }, cx);
         if self.agent_open {
             self.check_helper(cx);
             self.focus_agent(window, cx);
         } else {
+            // Never a microphone that's on out of sight.
+            self.stop_dictation(cx);
             self.refocus_editor(window, cx);
         }
         self.session_touched(cx);
@@ -1586,9 +1469,16 @@ impl Workspace {
         if let Some(cur) = self.current {
             self.remember_place(cur, cx);
         }
-        self.session.note = self.current;
-        let history = self.nav_history.clone();
-        self.session.set_history(&history, self.nav_cursor);
+        if !self.on_new_tab() {
+            self.session.note = self.current;
+            let history = self.nav_history.clone();
+            self.session.set_history(&history, self.nav_cursor);
+        } else if let Some(t) = self.tabs.kept().active_tab() {
+            // An empty new tab isn't kept: the tab beside it opens next
+            // time (with no other tab, the note that was open last).
+            self.session.note = Some(t.id);
+            self.session.set_history(&t.history, t.cursor);
+        }
         self.session.agent_open = self.agent_open;
         self.session.agent_chat = self.chat.read(cx).current_chat;
         let (s, w) = (&self.session, &mut self.session_writer);
@@ -1613,6 +1503,16 @@ impl Workspace {
     /// leave is saved first, and your place in it kept: `open_inner`).
     fn show_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.active_tab().cloned() else { return };
+        self.note_to_front();
+        if tab.is_new() {
+            if self.on_new_tab() {
+                self.save_session(cx);
+                cx.notify();
+            } else {
+                self.show_new_tab(window, cx);
+            }
+            return;
+        }
         self.nav_history = tab.history;
         self.nav_cursor = tab.cursor;
         // Two tabs on one note: only the history differs.
@@ -1695,18 +1595,6 @@ impl Workspace {
         self.tabs = crate::tabs::Tabs::new(note);
         let doc = note.and_then(|id| self.lib(cx).get(id).cloned()).unwrap_or_default();
         self.show_doc(note, doc, cx);
-        self.follow_study_clock(cx);
-    }
-
-    /// The title bar's study clock ticks in every window while a session
-    /// runs, wherever it was started.
-    fn follow_study_clock(&mut self, cx: &mut Context<Self>) {
-        let running = self.sh(cx).active_session.as_ref().is_some_and(|s| s.paused_at.is_none());
-        if running && self.study_tick.is_none() {
-            self.start_study_tick(cx);
-        } else if !running {
-            self.study_tick = None;
-        }
     }
 
     /// ⌘⇧N, and Open in New Window: a window on `note` (or the note you're
@@ -1732,6 +1620,7 @@ impl Workspace {
         // The last window takes the app with it: nothing unsaved goes
         // unasked (`save_health`).
         let last = cx.windows().into_iter().filter(|w| w.downcast::<Workspace>().is_some()).count() <= 1;
+        self.name_before_leaving(if last { Goes::App } else { Goes::Window }, window, cx);
         if last && crate::save_health::must_ask_before_quitting(self.lib(cx).is_clean()) {
             self.before_leaving(window, cx, |window, _| window.remove_window());
             return;
@@ -1758,12 +1647,6 @@ impl Workspace {
         if let Some(i) = self.tabs.numbered(n) {
             self.switch_tab(i, window, cx);
         }
-    }
-
-    /// ⌘T: the search, whose pick opens in a new tab.
-    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_search(window, cx);
-        self.search_new_tab = true;
     }
 
     /// Your place in note `id` (the one the editor shows), remembered.
@@ -1819,8 +1702,6 @@ impl Workspace {
         // takes the place of the one it was listening for.
         self.stop_speaking(cx);
         self.quiz_ear.close();
-        self.dictation_prefix = self.agent_text(cx);
-        self.dictated = None;
         let (rec, rx) = match self.listen(cx) {
             Ok(pair) => pair,
             Err(e) => {
@@ -1829,49 +1710,110 @@ impl Workspace {
                 return;
             }
         };
-        self.dictation = Some(rec);
+        self.dictate(Some(Box::new(rec)), rx, cx);
+    }
+
+    /// What `rec` hears, by `rx`, goes to the composer until it's stopped.
+    pub(crate) fn dictate(&mut self, rec: Option<Box<dyn crate::dictation::Hears>>, rx: async_channel::Receiver<learning_skills_speech::Transcript>, cx: &mut Context<Self>) {
+        // One before it may still be waited for.
+        let waited = self.dictations.slow && self.dictations.waiting();
+        let id = self.dictations.start(self.agent_text(cx));
+        self.dictations.slow = waited || rec.as_ref().is_some_and(|r| r.is_whisper() || r.ends_when_let_go());
+        self.dictation = Some(crate::dictation::Listening { id, rec, rx: rx.clone() });
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             while let Ok(t) = rx.recv().await {
                 let is_final = t.is_final;
-                let is_error = t.text.starts_with("(recognition error:");
-                let _ = this.update(cx, |ws, cx| {
-                    if is_error {
-                        ws.chat_line(agent_panel::Line::System(t.text.clone()), cx);
-                    } else {
-                        // Typed text before it: not a spoken message.
-                        ws.dictated = ws.dictation_prefix.is_empty().then(|| t.text.clone());
-                        let text = if ws.dictation_prefix.is_empty() {
-                            t.text
-                        } else {
-                            format!("{} {}", ws.dictation_prefix, t.text)
-                        };
-                        ws.set_agent_text(&text, cx);
-                    }
-                    if is_final {
-                        ws.dictation = None;
-                    }
-                    cx.notify();
-                });
+                let _ = this.update(cx, |ws, cx| ws.dictation_heard(id, t, cx));
                 if is_final {
-                    break;
+                    return;
                 }
             }
+            let _ = this.update(cx, |ws, cx| ws.dictation_ended(id, cx));
         })
         .detach();
     }
 
-    /// Stop saying a reply out loud (the mic was pressed, Live started).
+    /// Dictation `id` heard `t`. Its last words come after the button is
+    /// let go: what was typed, sent or said since stays as it is.
+    pub(crate) fn dictation_heard(&mut self, id: u64, t: learning_skills_speech::Transcript, cx: &mut Context<Self>) {
+        if t.text.starts_with("(recognition error:") {
+            let off = learning_skills_speech::is_dictation_off(&t.text);
+            let line = agent_panel::Line::System(t.text);
+            // (Nothing was said: what's typed goes as it is.)
+            if !crate::chat_lines::hidden(&line) {
+                // What was said isn't there: nothing goes without it.
+                // (Of one that went already: this one's not it.)
+                if self.dictations.has(id) {
+                    self.dictations.send = false;
+                }
+                if off {
+                    self.chat_notice(crate::chat_lines::RECORDING_DICTATION_OFF.into(), cx);
+                } else {
+                    self.chat_line(line, cx);
+                }
+            }
+        } else {
+            // Typed on since Return: another look at it before it goes.
+            if self.dictations.send && self.dictations.send_as != self.agent_text(cx) {
+                self.dictations.send = false;
+            }
+            if let Some(text) = self.dictations.heard(id, &t.text, t.is_final, &self.agent_text(cx)) {
+                self.set_agent_text(&text, cx);
+                self.dictations.send_as = self.agent_text(cx);
+            }
+        }
+        if t.is_final {
+            self.dictation_ended(id, cx);
+        }
+        cx.notify();
+    }
+
+    /// Dictation `id` is over; what waited for its last words is sent.
+    fn dictation_ended(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.dictation.as_ref().is_some_and(|d| d.id == id) {
+            self.dictation = None;
+        }
+        self.dictations_ending.retain(|d| d.id != id);
+        self.dictations.end(id);
+        if self.dictations.send && !self.dictations.waiting() {
+            self.dictations.send = false;
+            if self.dictations.send_on == self.current && self.dictations.send_as == self.agent_text(cx) {
+                let topic = crate::first_steps::his_topic(self, cx);
+                self.send_composer(cx);
+                crate::first_steps::after_sending(self, topic, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Stop saying a quiz's turn out loud (the mic was pressed, Live started).
     pub fn stop_speaking(&mut self, cx: &mut Context<Self>) {
         self.chat.update(cx, |c, _| c.voice.stop());
     }
 
-    /// Stop dictation (if any). The recognizer's Drop also cleans up, so
-    /// mouse-up/mouse-leave can both call this safely.
+    /// Stop dictation (if any): the microphone closes now, its last words
+    /// still come. Its recognizer is kept for them.
     pub fn stop_dictation(&mut self, cx: &mut Context<Self>) {
-        if let Some(r) = self.dictation.take() {
-            r.stop();
+        if let Some(d) = self.dictation.take() {
+            if let Some(r) = &d.rec {
+                r.stop();
+            }
+            // Something is stuck if its last words never come.
+            let wait = d.rec.as_ref().map_or(std::time::Duration::from_secs(1), |r| r.last_words());
+            let id = d.id;
+            self.dictations_ending.push(d);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |ws, cx| {
+                    if let Some(at) = ws.dictations_ending.iter().position(|d| d.id == id) {
+                        ws.dictations_ending.remove(at).give_up();
+                        ws.dictation_ended(id, cx);
+                    }
+                });
+            })
+            .detach();
             cx.notify();
         }
     }
@@ -1883,22 +1825,50 @@ impl Workspace {
     pub fn toggle_live(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.live_on {
             self.stop_live(cx);
+        } else if self.dictation.is_some() || self.dictations.waiting() || self.recorded_unsent(cx) {
+            // Its words may still be on their way.
+            self.stop_dictation(cx);
+            self.chat_line(agent_panel::Line::System(crate::composer_mic::SEND_FIRST.into()), cx);
+            cx.notify();
         } else {
+            if self.changed_elsewhere(cx) {
+                return;
+            }
             // Live has its own voice: a reply still being said stops.
             self.stop_speaking(cx);
             self.start_live(cx);
         }
     }
 
+    /// Asked with no assistant chosen: an empty panel lists them already; a
+    /// chat says it, once.
+    pub(crate) fn choose_first(&mut self, cx: &mut Context<Self>) {
+        let last = self.chat.read(cx).agent_log.last().cloned();
+        match last {
+            None => {}
+            Some(agent_panel::Line::Error(t)) if t == crate::helper_check::CHOOSE_FIRST => {}
+            Some(_) => self.chat_line(agent_panel::Line::Error(crate::helper_check::CHOOSE_FIRST.into()), cx),
+        }
+        cx.notify();
+    }
+
     fn start_live(&mut self, cx: &mut Context<Self>) {
+        // What's heard goes in the field: his own message is back in it.
+        self.settle_change(cx);
+        self.dictations.send = false;
         // Only Claude needs the long-running stream-json subprocess.
         // Ollama is one HTTP POST per utterance — no session to spawn.
         let provider = self.chat.read(cx).provider;
         if provider == Provider::Nobody {
-            self.chat_line(agent_panel::Line::Error(crate::helper_check::CHOOSE_FIRST.into()), cx);
-            cx.notify();
+            self.choose_first(cx);
             return;
         }
+        // On in another window too: one session, with one limit.
+        if provider != Provider::OpenRouter || !self.any_live(cx) {
+            let purse = (provider == Provider::OpenRouter).then(crate::live_paid::Purse::as_set);
+            self.chat.update(cx, |c, _| c.live_purse = purse);
+        }
+        self.live_unattended = 0;
         if provider == Provider::Claude {
             let (ev_tx, ev_rx) = async_channel::unbounded::<crate::live::LiveEvent>();
             let mcp = persistence::mcp_config_path();
@@ -1918,22 +1888,31 @@ impl Workspace {
             };
             let note = self.current_uid(cx).and_then(|uid| prompt_note(&uid, self.lib(cx)));
             let screen = self.on_screen(cx);
+            if let Some(PromptNote::Shown { id, markdown, .. }) = &note {
+                crate::mcp::known::given(session.turn(), *id, markdown);
+            }
             session.send_user(&compose_prompt(note.as_ref(), screen.as_deref(), "(starting a voice session)", PromptMode::Fresh { history: None, web: web.is_on() }));
+            self.live_begins(&session, cx);
             self.live_session = Some(session);
             self.spawn_live_claude_pump(ev_rx, cx);
         }
         self.live_on = true;
-        if !self.agent_open {
-            self.agent_open = true;
-        }
-        let label = provider_label(provider);
-        self.chat_line(agent_panel::Line::System(format!("Live started, with {label}.")), cx);
+        self.chat.update(cx, |c, _| c.hold_waiting(crate::waiting::Held::Live));
+        self.agent_open = true;
+        self.panel_to_front(Front::Ai, cx);
+        // Its greeting: an empty chat's first words are this one's.
+        self.chat.update(cx, |c, _| {
+            if provider == Provider::Claude {
+                c.asks_alone(provider);
+            }
+        });
+        self.live_errors = 0;
         cx.notify();
 
         // Start the first recognizer; the recv loop restarts it on every
         // `is_final` so dictation stays continuous.
-        self.live_pause = crate::live_pause::pause();
-        self.start_live_recognizer(cx);
+        self.live_pause = crate::live_paid::pause_with(provider);
+        self.start_live_recognizer(true, cx);
         // The pause watchdog: ends an utterance when the room has been
         // quiet for the set pause (`live_pause`).
         self.spawn_silence_watchdog(cx);
@@ -1950,7 +1929,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.chat.update(cx, |c, _| c.web_run = crate::web_pages::Web::now());
+        // The session these come from.
+        let of = self.live_session.as_ref().map(|s| s.turn());
+        let chosen = self.live_session.as_ref().map(|s| s.chosen.clone()).unwrap_or_default();
         cx.spawn(async move |this, cx| {
+            // Who writes the answer under way.
+            let mut by = None;
+            // Its greeting is a line of its own, after what the chat ended
+            // with. (An answer to a question has its empty line already.)
+            let mut begun = false;
             loop {
                 // Tests: looked for on a timer the test moves, so the Live
                 // reader thread (its sends, and its sender dropped last
@@ -1970,12 +1957,19 @@ impl Workspace {
                 // With whatever else is waiting: one change, one redraw.
                 let batch = crate::chat::waiting(first, &ev_rx);
                 let _ = this.update(cx, |ws, cx| {
+                    // Another session took its place (`live_afresh`).
+                    if of.is_some() && ws.live_session.as_ref().is_some_and(|s| Some(s.turn()) != of) {
+                        return;
+                    }
                     for ev in batch {
                         match ev {
                             crate::live::LiveEvent::AssistantText(t) => ws.chat.update(cx, |c, cx| {
                                 c.calls_made();
-                                if !matches!(c.agent_log.last(), Some(agent_panel::Line::Assistant(_))) {
+                                c.it_got_there();
+                                let first = !std::mem::replace(&mut begun, true);
+                                if !matches!(c.agent_log.last(), Some(agent_panel::Line::Assistant(a)) if a.is_empty() || !first) {
                                     c.agent_log.push(agent_panel::Line::Assistant(String::new()));
+                                    c.line_providers.insert(c.agent_log.len() - 1, Provider::Claude);
                                 }
                                 if let Some(agent_panel::Line::Assistant(buf)) = c.agent_log.last_mut() {
                                     buf.push_str(&t);
@@ -2000,12 +1994,16 @@ impl Workspace {
                             crate::live::LiveEvent::Web(seen) => {
                                 if ws.chat.update(cx, |c, _| c.web_seen(seen)) {
                                     crate::mcp_bridge::stop_calls();
-                                    ws.stop_live(cx);
+                                    ws.stop_live_saying(None, cx);
                                     ws.chat_line(agent_panel::Line::Error(crate::web_pages::WENT_AROUND.into()), cx);
                                     return;
                                 }
                             }
+                            crate::live::LiveEvent::AnsweredBy(model) => by = Some(model),
                             crate::live::LiveEvent::Result => {
+                                if let Some(by) = by.take() {
+                                    ws.chat.update(cx, |c, _| c.live_answered(by, &chosen));
+                                }
                                 ws.chat.update(cx, |c, cx| c.finish_reply(cx));
                             }
                             crate::live::LiveEvent::Error(m) => {
@@ -2018,62 +2016,323 @@ impl Workspace {
                     cx.notify();
                 });
             }
+            // Its Claude Code has gone. Ended by Live, or another one in
+            // its place: that's known already.
+            let _ = this.update(cx, |ws, cx| {
+                if of.is_some() && ws.live_on && ws.live_session.as_ref().map(|s| s.turn()) == of {
+                    let why = crate::chat_lines::with_words_left(crate::chat_lines::LIVE_CLOSED, &ws.agent_text(cx));
+                    ws.stop_live_saying(Some(why), cx);
+                }
+            });
         })
         .detach();
     }
 
-    /// Route a committed utterance through the currently-selected
-    /// provider. Live mode's silence-timer and is_final paths both call
-    /// this; each one has already pushed the YOU line before calling.
-    pub(crate) fn dispatch_live_utterance(&mut self, text: String, cx: &mut Context<Self>) {
-        self.chat.update(cx, |c, _| c.opened_steps.clear());
-        match self.chat.read(cx).provider {
+    /// Said in Live: `words` go to the assistant with the notes on the
+    /// chips and the files handed over, as Send's do (`Chat::outgoing`).
+    /// What isn't sent keeps its chips, and its words stay: in the field,
+    /// or as their line where nobody could take them.
+    pub(crate) fn dispatch_live_utterance(&mut self, words: String, cx: &mut Context<Self>) {
+        // One was locked or deleted since: it says so, nothing goes.
+        let Ok(about) = self.about_now(cx) else { return self.set_agent_text(&words, cx) };
+        let provider = self.chat.read(cx).provider;
+        // Each message is paid for: is anyone still there?
+        let paid = provider == Provider::OpenRouter;
+        // Over already, and the watchdog hasn't looked yet: nothing more.
+        let over = self.chat.read(cx).live_purse.clone().filter(|p| paid && p.over() && self.live_on);
+        if let Some(purse) = over {
+            self.set_agent_text(&words, cx);
+            // (An answer under way ends first: `live_tick`.)
+            if !self.chat.read(cx).busy() {
+                self.live_over(&purse, cx);
+            }
+            return;
+        }
+        if paid && self.live_unattended >= crate::live_paid::UNATTENDED {
+            self.set_agent_text(&words, cx);
+            if self.live_unattended == crate::live_paid::UNATTENDED {
+                self.live_unattended += 1;
+                self.chat_line(agent_panel::Line::System(crate::live_paid::STILL_THERE.into()), cx);
+            }
+            cx.notify();
+            return;
+        }
+        let session = self.live_session.clone().filter(|_| provider == Provider::Claude);
+        if session.as_ref().is_some_and(|s| !s.running()) {
+            self.set_agent_text(&words, cx);
+            self.stop_live_saying(Some(crate::chat_lines::with_words_left(crate::chat_lines::LIVE_CLOSED, &words)), cx);
+            return;
+        }
+        // As a typed turn (`Chat::start_turn`): a chat from before a launch
+        // whose lock check failed isn't continued, and a cut the chat
+        // hasn't caught is made now. A Claude that knows what was before
+        // the cut isn't asked again.
+        if crate::ai_lock::chat_paused(self.chat.read(cx).current_chat) {
+            self.set_agent_text(&words, cx);
+            self.stop_live(cx);
+            self.chat_line(agent_panel::Line::Error(crate::ai_lock::READ_RULE_UNSAVED.into()), cx);
+            return;
+        }
+        self.chat.update(cx, |c, _| c.catch_cut());
+        // Claude Code keeps what it was started with, and the chat it was
+        // started in. When either has changed, this question gets a new
+        // one; never in the middle of an answer. Nor is an answer told of
+        // another note: it would take it for its own “this note”.
+        let mut due = self.live_parts(&words, cx);
+        self.live_note = None;
+        let first = due.remove(0);
+        let now = crate::live::Told { note: first.note.clone(), ..self.live_told_now(cx) };
+        let about_id = now.note.as_ref().and_then(|uid| self.lib(cx).id_for_slug(uid));
+        let told = session.as_ref().map(|s| s.told(&now));
+        let old = session.as_ref().zip(told.as_ref()).is_some_and(|(s, t)| s.is_old() || (t.chat, t.cut) != (now.chat, now.cut));
+        let moved = told.is_some_and(|t| t.note != now.note);
+        let answering = (session.is_some() || paid) && self.live_answering(cx);
+        // An answer that's paid for is never stopped by what's said next.
+        if answering && (paid || old || moved || !due.is_empty()) {
+            due.insert(0, first);
+            self.live_wait(due, cx);
+            return;
+        }
+        let (all, words) = (words, first.words);
+        let session = match session.filter(|_| old) {
+            None => self.live_session.clone().filter(|_| provider == Provider::Claude),
+            Some(s) => match self.live_afresh(&s, cx) {
+                Ok(fresh) => Some(fresh),
+                Err(e) => {
+                    self.set_agent_text(&all, cx);
+                    self.stop_live(cx);
+                    self.push_error(LIVE_FAILED, "Live voice", e.to_string(), cx);
+                    return;
+                }
+            },
+        };
+        let goes = match provider {
+            Provider::Claude => session.is_some(),
+            Provider::Ollama | Provider::Local | Provider::OpenRouter => true,
+            Provider::Nobody => false,
+        };
+        if goes {
+            self.chat.update(cx, |c, _| c.files_may_go(true));
+        }
+        let quote = goes.then(|| self.chat.read(cx).quote_of(&about, &words)).flatten();
+        let (shown, model, given) = if goes {
+            // Live's Claude has the note's text as it was when it was told.
+            let open = self.current_uid(cx).filter(|_| session.is_none());
+            self.chat.read(cx).outgoing(&about, open.as_deref(), &words, words.clone())
+        } else {
+            (words.clone(), words, Vec::new())
+        };
+        self.chat.update(cx, |c, _| {
+            c.opened_steps.clear();
+            // Only a new session is told the chat so far (`live_message`).
+            match provider {
+                _ if !goes => {}
+                Provider::Claude if !old => c.asks_alone(provider),
+                _ => c.asks(provider),
+            }
+        });
+        self.chat_line(agent_panel::Line::User(shown), cx);
+        self.chat.update(cx, |c, _| c.keep_quote(quote));
+        self.chat_line(agent_panel::Line::Assistant(String::new()), cx);
+        let mut turn = session.as_ref().map(|s| s.turn());
+        match provider {
             Provider::Claude => {
-                if let Some(session) = self.live_session.clone() {
+                if let Some(session) = session {
                     self.chat.update(cx, |c, cx| {
                         c.agent_streaming = true;
                         c.activity = crate::chat::Activity::Thinking;
                         cx.notify();
                     });
-                    session.send_user(&text);
+                    // Its edits where the cursor is are for this note alone,
+                    // or one the answer under way has opened itself.
+                    if !answering {
+                        crate::mcp_bridge::question_about(session.turn(), about_id);
+                    }
+                    let model = self.live_message(&session, old, now, model, cx);
+                    live_says(&session, &model);
                 } else {
                     self.chat_line(agent_panel::Line::System(
-                        "no claude session (toggle provider while live was on?)".into(),
+                        crate::chat_lines::LIVE_NOT_SENT.into(),
                     ), cx);
                 }
             }
-            Provider::Ollama => {
-                let note = self.current_uid(cx).and_then(|uid| prompt_note(&uid, self.lib(cx)));
-                self.chat.update(cx, |c, cx| {
+            Provider::Ollama | Provider::Local | Provider::OpenRouter => {
+                if paid {
+                    self.live_unattended += 1;
+                }
+                let note = now.note.and_then(|uid| prompt_note(&uid, self.lib(cx)));
+                turn = Some(self.chat.update(cx, |c, cx| {
                     // A number of its own (not the last typed turn's,
                     // which may be a stopped one's); the utterance before
                     // it, still answering, is stopped.
                     c.begin_live_run();
-                    c.send_via_ollama(text, note.as_ref(), cx)
-                });
-            }
-            #[cfg(feature = "openrouter")]
-            Provider::OpenRouter => {
-                self.chat_line(agent_panel::Line::System("Live doesn't work with OpenRouter yet: choose Claude Code or Ollama for it.".into()), cx);
-            }
-            Provider::Local => {
-                let note = self.current_uid(cx).and_then(|uid| prompt_note(&uid, self.lib(cx)));
-                self.chat.update(cx, |c, cx| {
-                    c.begin_live_run();
-                    c.send_via_local(text, note.as_ref(), cx)
-                });
+                    crate::mcp_bridge::question_about(c.journal_turn, about_id);
+                    match provider {
+                        Provider::Ollama => c.send_via_ollama(model, note.as_ref(), cx),
+                        Provider::OpenRouter => {
+                            // Never without a limit for the session.
+                            c.live_purse.get_or_insert_with(crate::live_paid::Purse::as_set);
+                            c.send_via_openrouter(model, note.as_ref(), cx)
+                        }
+                        _ => c.send_via_local(model, note.as_ref(), cx),
+                    }
+                    c.journal_turn
+                }));
             }
             // Live doesn't start without one (`start_live`).
             Provider::Nobody => {}
         }
+        if let Some(turn) = turn.filter(|_| goes) {
+            given.iter().for_each(|(id, md)| crate::mcp::known::given(turn, *id, md));
+            self.chat.update(cx, |c, _| c.files_sent());
+            self.asking_about.clear();
+        }
+        // What was said after it, about another note, waits for this answer.
+        self.live_wait(due, cx);
+        cx.notify();
     }
 
+    /// `words` as they go: what waits already (`live_due`), each part with
+    /// its own note, then what was said since, about the note open as it
+    /// was heard (typed: now). Changed in the field since, it's one
+    /// message, about that note.
+    fn live_parts(&self, words: &str, cx: &App) -> Vec<LiveDue> {
+        let note = self.live_note.clone().map_or_else(|| self.current_uid(cx), |n| n.note);
+        let whole = || vec![LiveDue { words: words.to_string(), note: note.clone() }];
+        if self.live_due.is_empty() {
+            return whole();
+        }
+        let Some(since) = words.strip_prefix(live_due_text(&self.live_due).as_str()) else { return whole() };
+        if !since.is_empty() && !since.starts_with(char::is_whitespace) {
+            return whole();
+        }
+        let mut parts = self.live_due.clone();
+        let since = since.trim();
+        if !since.is_empty() {
+            match parts.last_mut().filter(|p| p.note == note) {
+                Some(p) => p.words = format!("{} {since}", p.words),
+                None => parts.push(LiveDue { words: since.to_string(), note }),
+            }
+        }
+        parts
+    }
+
+    /// The chat and the open note, as a session is told of them.
+    /// Live's Claude starts with the note open now: told of it, and its
+    /// edits where the cursor is kept to it, from the greeting on.
+    pub(crate) fn live_begins(&self, session: &crate::live::LiveSession, cx: &App) {
+        let now = self.live_told_now(cx);
+        crate::mcp_bridge::question_about(session.turn(), now.note.as_ref().and_then(|uid| self.lib(cx).id_for_slug(uid)));
+        session.tell(now);
+    }
+
+    pub(crate) fn live_told_now(&self, cx: &App) -> crate::live::Told {
+        let chat = self.chat.read(cx);
+        crate::live::Told { chat: chat.shown, cut: chat.cut_at(), note: self.current_uid(cx) }
+    }
+
+    /// A new session in `old`'s place, which ends. Listening goes on.
+    fn live_afresh(&mut self, old: &crate::live::LiveSession, cx: &mut Context<Self>) -> std::io::Result<std::sync::Arc<crate::live::LiveSession>> {
+        let (tx, rx) = async_channel::unbounded();
+        let fresh = std::sync::Arc::new(old.again(tx)?);
+        self.live_session = Some(fresh.clone());
+        self.spawn_live_claude_pump(rx, cx);
+        Ok(fresh)
+    }
+
+    /// `model`, as `session` gets it. A `fresh` one is told everything a
+    /// typed turn is, with the chat's earlier turns (its question and the
+    /// empty reply are in the log already). One that goes on is told when
+    /// another note is open: “this note” is that one from then on.
+    fn live_message(&mut self, session: &crate::live::LiveSession, fresh: bool, now: crate::live::Told, model: String, cx: &mut Context<Self>) -> String {
+        let moved = session.told(&now).note != now.note;
+        let uid = now.note.clone();
+        let here = uid == self.current_uid(cx);
+        session.tell(now);
+        if !fresh && !moved {
+            return model;
+        }
+        let model = if here { model } else { format!("{}\n\n{model}", if uid.is_some() { ELSEWHERE } else { NONE_THEN }) };
+        let note = uid.and_then(|uid| prompt_note(&uid, self.lib(cx)));
+        // What's on screen is about the note open now.
+        let screen = if here { self.on_screen(cx) } else { None };
+        if let Some(PromptNote::Shown { id, markdown, .. }) = &note {
+            crate::mcp::known::given(session.turn(), *id, markdown);
+        }
+        if !fresh {
+            return another_note_open(note.as_ref(), screen.as_deref(), &model);
+        }
+        let history = agent_panel::conversation_section(&self.chat.read(cx).earlier(), agent_panel::HISTORY_BUDGET);
+        compose_prompt(note.as_ref(), screen.as_deref(), &model, PromptMode::Fresh { history, web: session.web.is_on() })
+    }
+
+    /// `due` waits in the field, and goes once the answers under way are
+    /// over, if it's still there as it was said and nobody is speaking
+    /// (then it goes with what's said).
+    fn live_wait(&mut self, due: Vec<LiveDue>, cx: &mut Context<Self>) {
+        self.live_due = due;
+        self.live_due_task = None;
+        if self.live_due.is_empty() {
+            return;
+        }
+        self.set_agent_text(&live_due_text(&self.live_due), cx);
+        self.live_due_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LIVE_DUE_AFTER).await;
+                let goes = this.update(cx, |ws, cx| {
+                    if !ws.live_on || ws.live_due.is_empty() {
+                        return None;
+                    }
+                    let busy = ws.live_answering(cx) || ws.live_last_partial.is_some() || ws.live_ending;
+                    Some(!busy && live_due_text(&ws.live_due) == ws.agent_text(cx))
+                });
+                match goes {
+                    Err(_) | Ok(None) => return,
+                    Ok(Some(true)) => break,
+                    Ok(Some(false)) => {}
+                }
+            }
+            // On its own: sending may put the rest in line, and this task
+            // away with it.
+            cx.spawn(async move |cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.live_due.is_empty() || live_due_text(&ws.live_due) != ws.agent_text(cx) {
+                        return;
+                    }
+                    // The recogniser goes on listening: what it has heard
+                    // and not said yet is newer than these words.
+                    ws.live_said = Default::default();
+                    let words = ws.take_agent_text(cx);
+                    ws.dispatch_live_utterance(words, cx);
+                });
+            })
+            .detach();
+        }));
+    }
+
+    /// Live's Claude is answering, or its last words aren't in the chat yet.
+    fn live_answering(&self, cx: &App) -> bool {
+        self.chat.read(cx).busy() || self.live_session.as_ref().is_some_and(|s| s.answering())
+    }
+
+    /// He turned it off here: he knows, nothing is said.
     pub(crate) fn stop_live(&mut self, cx: &mut Context<Self>) {
+        self.stop_live_saying(None, cx);
+    }
+
+    /// `stop_live`, with `why` as its line. What's in the field, heard or
+    /// typed, stays there, and so do the files and the notes.
+    pub(crate) fn stop_live_saying(&mut self, why: Option<String>, cx: &mut Context<Self>) {
         self.live_gen += 1;
         self.live_recognizer = None;
+        self.live_again = None;
         self.live_session = None;
         self.live_on = false;
         self.live_last_partial = None;
+        self.live_said = Default::default();
+        self.live_ending = false;
+        self.live_due.clear();
+        self.live_note = None;
         // An utterance Ollama or the AI on this Mac still answers goes
         // with Live: stopped, not left running where Stop can't find it. A
         // typed turn under way is not Live's: it goes on, and stays
@@ -2087,11 +2346,56 @@ impl Workspace {
             if c.running.is_none() {
                 c.mark_running_step_failed();
             }
+            c.drop_unwritten_reply();
         });
-        self.chat_line(agent_panel::Line::System("live session stopped".into()), cx);
+        if let Some(why) = why {
+            self.chat_notice(why, cx);
+        }
+        self.live_paid_ends(cx);
         // A live Claude reply still pending never finishes now.
         self.chat.update(cx, |c, cx| c.finish_reply(cx));
         cx.notify();
+    }
+
+    /// Live is off: with an AI that's paid for each question, what the
+    /// session cost. (Over its limit, that's said already.) On in another
+    /// window still, the session goes on there.
+    fn live_paid_ends(&mut self, cx: &mut Context<Self>) {
+        if self.chat.read(cx).live_purse.is_none() {
+            return;
+        }
+        // Later: another window may be the one that ends it, in the middle
+        // of its own update, and can't be looked at now.
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |ws, cx| {
+                if ws.any_live(cx) {
+                    return;
+                }
+                let purse = ws.chat.update(cx, |c, _| c.live_purse.take());
+                if let Some(words) = purse.filter(|p| !p.over()).and_then(|p| p.end_words()) {
+                    ws.chat_line(agent_panel::Line::System(words), cx);
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// A step didn't fit in the session's price limit: Live is off in every
+    /// window, and the chat, which they share, says so once.
+    fn live_over(&mut self, purse: &crate::live_paid::Purse, cx: &mut Context<Self>) {
+        self.stop_live_saying(Some(purse.over_words()), cx);
+        let this = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |_, cx| {
+                let me = cx.entity_id();
+                crate::shared::for_other_windows(cx, me, |ws, _, cx| {
+                    if ws.live_on {
+                        ws.stop_live_saying(None, cx);
+                    }
+                });
+            });
+        });
     }
 
     /// Commit whatever partial is in the composer as a user turn, drop
@@ -2105,12 +2409,15 @@ impl Workspace {
         self.live_utterance = Default::default();
         let pending = self.take_agent_text(cx);
         let pending = self.live_words(&pending);
+        // Only typed: about the note open now.
+        if !self.live_said.1.heard_words() {
+            self.live_note = None;
+        }
         self.live_last_partial = None;
+        self.live_said = Default::default();
         if pending.is_empty() {
             return;
         }
-        self.chat_line(agent_panel::Line::User(pending.clone()), cx);
-        self.chat_line(agent_panel::Line::Assistant(String::new()), cx);
         self.dispatch_live_utterance(pending, cx);
         // Drop the old recognizer now so its AVAudioEngine releases the
         // input hardware before we spin a new one. Without a small gap,
@@ -2123,7 +2430,7 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |ws, cx| {
                 if ws.live_on && ws.live_recognizer.is_none() {
-                    ws.start_live_recognizer(cx);
+                    ws.start_live_recognizer(false, cx);
                 }
             });
         })
@@ -2159,18 +2466,35 @@ impl Workspace {
     /// One tick of the pause watchdog at `now`, the mic at `level`: the
     /// utterance ends when it's been quiet for the set pause.
     pub(crate) fn live_tick(&mut self, now: std::time::Instant, level: Option<f32>, cx: &mut Context<Self>) {
+        self.live_level(now, level, cx);
+        // A step didn't fit in the session's price limit: Live ends, once
+        // the chat has said so.
+        if self.live_on {
+            let c = self.chat.read(cx);
+            let over = c.live_purse.clone().filter(|p| p.over() && !c.busy());
+            if let Some(purse) = over {
+                self.live_over(&purse, cx);
+                return;
+            }
+        }
         if !self.live_on || self.live_ending {
             return;
         }
-        if self.live_utterance.tick(now, level, self.live_pause) == crate::live_pause::Decision::End {
+        if self.live_utterance.tick(now, level, self.live_pause) == crate::live_pause::Decision::End && !self.live_waits_for_send(cx) {
             self.end_live_utterance(cx);
         }
+    }
+
+    /// Sent once he's done, and he has changed the words himself: he may
+    /// still be at it, so only Send or Return sends them.
+    fn live_waits_for_send(&self, cx: &App) -> bool {
+        self.live_pause == crate::live_pause::Pause::WhenDone && !self.live_said.1.unchanged(&live_due_text(&self.live_due), &self.agent_text(cx))
     }
 
     /// The utterance is over (its pause, a spoken "send", or Return): the
     /// recognizer ends its audio and its final sends the words, last ones
     /// included (SpeechAnalyzer gives them only then). If no final comes
-    /// in `LAST_WORDS`, what's in the composer goes.
+    /// in `voice_commands::last_words`, what's in the composer goes.
     pub(crate) fn end_live_utterance(&mut self, cx: &mut Context<Self>) {
         let Some(rec) = self.live_recognizer.as_ref() else {
             self.commit_live_pending(cx);
@@ -2178,9 +2502,10 @@ impl Workspace {
         };
         self.live_ending = true;
         rec.stop();
+        let wait = crate::voice_commands::last_words(rec);
         let generation = self.live_gen;
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(crate::voice_commands::LAST_WORDS).await;
+            cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |ws, cx| {
                 if ws.live_gen == generation {
                     ws.commit_live_pending(cx);
@@ -2190,32 +2515,77 @@ impl Workspace {
         .detach();
     }
 
+    /// Whether the end of a recognizer sends what's in the field, `text`:
+    /// always, but with "When I press Send" only after Return, Send or a
+    /// spoken "send", and with "When I'm done" only after its quiet or Send.
+    fn live_sends(&self, text: &str) -> bool {
+        use crate::live_pause::Pause;
+        match self.live_pause {
+            Pause::OnlyOnSend => self.live_ending || crate::live_pause::spoken_send(text).is_some(),
+            Pause::WhenDone => self.live_ending,
+            _ => true,
+        }
+    }
+
+    /// A recognizer has said its last: with its words `sent`, the next
+    /// one's start a message; otherwise they come after them.
+    fn live_utterance_over(&mut self, sent: bool) {
+        if sent {
+            self.live_said = Default::default();
+        } else {
+            self.live_said.1.end(self.live_said.0);
+        }
+    }
+
     /// The words of an utterance as sent: without a closing spoken "send"
     /// when that's what sends.
     fn live_words(&self, text: &str) -> String {
         let text = text.trim();
+        // What waits was sent already: its last word isn't the one that
+        // sends.
+        if !self.live_due.is_empty() && text == live_due_text(&self.live_due) {
+            return text.to_string();
+        }
         match self.live_pause {
             crate::live_pause::Pause::OnlyOnSend => crate::live_pause::spoken_send(text).unwrap_or_else(|| text.to_string()),
             _ => text.to_string(),
         }
     }
 
-    fn start_live_recognizer(&mut self, cx: &mut Context<Self>) {
+    /// `first`: he just turned Live on.
+    fn start_live_recognizer(&mut self, first: bool, cx: &mut Context<Self>) {
+        self.live_again = None;
         let (rec, rx) = match self.listen(cx) {
             Ok(pair) => pair,
             Err(e) => {
-                let msg = e.plain.clone();
                 // NotAuthorized on the very first click means the consent
-                // prompts fired — tell the user to tap again, don't kill
-                // the live session yet so they can retry.
-                let is_auth_pending = e.details.contains("NotAuthorized");
-                self.chat_line(agent_panel::Line::System(if is_auth_pending {
-                    "approve the mic + speech prompts, then press 🎧 again".into()
-                } else {
-                    msg
-                }), cx);
+                // prompts fired: he presses again after them.
+                let why = match first {
+                    true if e.details.contains("NotAuthorized") => crate::chat_lines::NOT_ALLOWED_YET.into(),
+                    true => e.plain,
+                    false => crate::chat_lines::cant_listen(&e),
+                };
                 self.live_on = false;
-                self.live_session = None;
+                // The one before may still listen (after a silence). Nor
+                // does anything it still says count: Live is off.
+                self.live_gen += 1;
+                self.live_ending = false;
+                self.live_recognizer = None;
+                // A reply of its Claude still under way never finishes now
+                // (as `stop_live_saying`).
+                if self.live_session.take().is_some() {
+                    self.chat.update(cx, |c, cx| {
+                        if c.running.is_none() {
+                            c.mark_running_step_failed();
+                        }
+                        c.drop_unwritten_reply();
+                        c.finish_reply(cx);
+                    });
+                }
+                self.chat_notice(why, cx);
+                self.live_paid_ends(cx);
+                self.live_due.clear();
+                self.live_note = None;
                 cx.notify();
                 return;
             }
@@ -2223,8 +2593,14 @@ impl Workspace {
         self.live_gen += 1;
         let generation = self.live_gen;
         self.live_ending = false;
-        self.live_utterance = Default::default();
+        let field = self.agent_text(cx);
+        let before = std::mem::take(&mut self.live_utterance);
+        // Its words weren't sent, and the quiet after them still counts.
+        if self.live_pause == crate::live_pause::Pause::WhenDone && self.live_said.1.heard_words() && !field.trim().is_empty() {
+            self.live_utterance = before.goes_on(std::time::Instant::now(), &field);
+        }
         self.live_recognizer = Some(rec);
+        self.live_heard_from = Some(std::time::Instant::now());
         cx.notify();
         cx.spawn(async move |this, cx| {
             while let Ok(t) = rx.recv().await {
@@ -2236,6 +2612,47 @@ impl Workspace {
         .detach();
     }
 
+    /// Live's recognizer started only just now.
+    fn live_quick(&self) -> bool {
+        self.live_heard_from.is_none_or(|t| t.elapsed() < crate::chat_lines::QUICK_ERROR)
+    }
+
+    /// Live's recognizer has ended, however: one that listened for a while
+    /// worked, and the errors before it don't count any more.
+    fn live_listened(&mut self) {
+        if !self.live_quick() {
+            self.live_errors = 0;
+        }
+    }
+
+    /// The recognizer failed: the next one starts after a moment, as one
+    /// right away would likely fail too (the Mac wakes, the Wi-Fi drops).
+    fn live_listens_again(&mut self, cx: &mut Context<Self>) {
+        // Done with: nothing more of it counts, its wait for the last
+        // words (`end_live_utterance`) either.
+        self.live_gen += 1;
+        self.live_recognizer = None;
+        self.live_ending = false;
+        // The next one takes the words anew (`start_live_recognizer`); with
+        // words it goes on with, it can't learn the room's sound again.
+        let before = std::mem::take(&mut self.live_utterance);
+        if self.live_pause == crate::live_pause::Pause::WhenDone {
+            self.live_utterance = before.only_room();
+        }
+        self.live_again = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(crate::chat_lines::AFTER_AN_ERROR).await;
+            // On its own: the start drops this task.
+            cx.spawn(async move |cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.live_on && ws.live_again.is_some() {
+                        ws.start_live_recognizer(false, cx);
+                    }
+                });
+            })
+            .detach();
+        }));
+    }
+
     /// One transcript from Live recognizer `generation`: false when that
     /// recognizer is done with (its final came, or it was retired).
     pub(crate) fn live_heard(&mut self, generation: u64, t: learning_skills_speech::Transcript, cx: &mut Context<Self>) -> bool {
@@ -2243,58 +2660,98 @@ impl Workspace {
             return false;
         }
         let ws = self;
-        if t.text.starts_with("(recognition error:") {
+        if t.text.starts_with(crate::chat_lines::HEARD_WRONG) {
             let is_silence = t.text.contains("No speech detected");
             if t.is_final {
-                // Silence closes the utterance. If we accumulated
-                // a partial in the input, commit it now — this
-                // is the path "pause → send to Claude" takes
-                // when the recognizer exits via error instead
-                // of a proper is_final result.
-                let pending = ws.take_agent_text(cx);
-                let pending = pending.trim().to_string();
+                ws.live_last_partial = None;
+                // Silence closes the utterance: what was heard before it
+                // goes. Only typed words wait for what's said next.
+                // (Only on Send: nothing goes, `live_sends`.)
+                let sends = ws.live_sends("");
+                let heard = ws.live_said.1.heard_words();
+                ws.live_utterance_over(sends);
+                let pending = if sends && (heard || ws.live_ending) { ws.take_agent_text(cx).trim().to_string() } else { String::new() };
                 if !pending.is_empty() {
-                    if let Some(session) = ws.live_session.clone() {
-                        ws.chat.update(cx, |c, cx| {
-                            c.opened_steps.clear();
-                            c.agent_log.push(agent_panel::Line::User(pending.clone()));
-                            c.agent_log.push(agent_panel::Line::Assistant(String::new()));
-                            c.agent_streaming = true;
-                            c.activity = crate::chat::Activity::Thinking;
-                            cx.notify();
-                        });
-                        session.send_user(&pending);
-                    }
-                } else if !is_silence {
-                    ws.chat_line(agent_panel::Line::System(t.text.clone()), cx);
+                    ws.dispatch_live_utterance(pending, cx);
+                }
+                // It starts again by itself; one that keeps failing as it
+                // starts ends Live. (A quick silence tells nothing.)
+                ws.live_listened();
+                if !is_silence && ws.live_quick() {
+                    ws.live_errors += 1;
+                }
+                if ws.live_on && learning_skills_speech::is_dictation_off(&t.text) {
+                    // The next one would fail the same way.
+                    let why = crate::chat_lines::with_words_left(crate::chat_lines::LIVE_DICTATION_OFF, &ws.agent_text(cx));
+                    ws.stop_live_saying(Some(why), cx);
+                } else if ws.live_on && ws.live_errors >= crate::chat_lines::DEAF_AFTER {
+                    let why = crate::chat_lines::with_words_left(crate::chat_lines::LIVE_DEAF, &ws.agent_text(cx));
+                    ws.stop_live_saying(Some(why.clone()), cx);
+                    // The recognizer's own error, behind Copy Details.
+                    ws.chat.update(cx, |c, _| {
+                        if let Some(at) = c.agent_log.iter().rposition(|l| *l == agent_panel::Line::System(why.clone())) {
+                            c.error_details.insert(at, crate::feedback::details("Live", &t.text));
+                        }
+                    });
                 }
                 if ws.live_on {
-                    ws.start_live_recognizer(cx);
+                    if is_silence { ws.start_live_recognizer(false, cx) } else { ws.live_listens_again(cx) }
                 }
                 cx.notify();
                 return false;
             }
             return true;
         }
+        if !t.text.trim().is_empty() {
+            ws.live_errors = 0;
+        }
+        // Typed words are never written over: what's said joins them, and
+        // they go as one message.
+        // What he changed, in the words heard too, stays, and what's said
+        // after it comes after it.
+        let field = ws.agent_text(cx);
+        if !ws.live_said.1.waiting() {
+            ws.live_said.0 = ws.live_said.1.start_after(&live_due_text(&ws.live_due), field.clone());
+        }
+        let id = ws.live_said.0;
+        let mut whole = field.clone();
+        if let Some(text) = ws.live_said.1.heard_after(id, &t.text, t.is_final, &whole) {
+            ws.set_agent_text(&text, cx);
+            whole = text;
+        }
+        // New words, about the note open now. (Ones he has deleted aren't
+        // new, and the final says again what was heard already.)
+        if whole != field && !whole.trim().is_empty() {
+            let said = t.text.trim();
+            let words = if whole.contains(said) { said } else { whole.trim() }.to_string();
+            let note = match ws.live_note.take() {
+                Some(n) if t.is_final => n.note,
+                _ => ws.current_uid(cx),
+            };
+            ws.live_note = Some(LiveDue { words, note });
+        }
         if !t.is_final {
-            ws.set_agent_text(&t.text, cx);
             ws.live_last_partial = Some(std::time::Instant::now());
-            ws.live_utterance.heard_words(std::time::Instant::now(), &t.text);
+            ws.live_utterance.heard_words(std::time::Instant::now(), &whole);
         } else {
-            ws.set_agent_text("", cx);
             ws.live_last_partial = None;
-            // SFSpeechRecognizer's one-minute cap ends a recognizer on its
-            // own: that final sends too, even under "only when I say send"
-            // (a known limit; keeping it would need text held across
-            // recognizers).
-            let text = ws.live_words(&t.text);
-            if !text.is_empty() {
-                ws.chat_line(agent_panel::Line::User(text.clone()), cx);
-                ws.chat_line(agent_panel::Line::Assistant(String::new()), cx);
-                ws.dispatch_live_utterance(text, cx);
+            ws.live_listened();
+            // A recognizer ends on its own too (SFSpeechRecognizer's
+            // one-minute cap): with "When I press Send" its words stay, and
+            // the next one's come after them. Return sends typed words with
+            // nothing said.
+            let sends = ws.live_sends(&whole);
+            let heard = ws.live_said.1.heard_words();
+            ws.live_utterance_over(sends);
+            if sends && (heard || ws.live_ending) {
+                let text = ws.take_agent_text(cx);
+                let text = ws.live_words(&text);
+                if !text.is_empty() {
+                    ws.dispatch_live_utterance(text, cx);
+                }
             }
             if ws.live_on {
-                ws.start_live_recognizer(cx);
+                ws.start_live_recognizer(false, cx);
             }
         }
         cx.notify();
@@ -2307,6 +2764,10 @@ impl Workspace {
         let doc = match self.current.and_then(|id| self.lib(cx).get(id).cloned()) {
             Some(doc) => doc,
             None => {
+                // The new tab page stays: it never had a note.
+                if self.on_new_tab() {
+                    return;
+                }
                 // Current doc was deleted — fall back to the first root.
                 self.current = self.lib(cx).roots().first().copied();
                 self.current
@@ -2329,6 +2790,21 @@ impl Workspace {
     /// Switch the panel to `to` (the setting is saved by the caller).
     pub fn switch_provider_to(&mut self, to: Provider, cx: &mut Context<Self>) {
         let name = provider_named(to);
+        // Live talks with the one it was turned on for: it ends, in every
+        // window, before the switch. What was heard and isn't sent yet
+        // stays in the field: neither of the two gets it unasked.
+        if self.chat.read(cx).provider != to {
+            let why = |field: String| Some(crate::chat_lines::with_words_left(crate::chat_lines::LIVE_SWITCHED, &field));
+            if self.live_on {
+                self.stop_live_saying(why(self.agent_text(cx)), cx);
+            }
+            let me = cx.entity_id();
+            crate::shared::for_other_windows(cx, me, |ws, _, cx| {
+                if ws.live_on {
+                    ws.stop_live_saying(why(ws.agent_text(cx)), cx);
+                }
+            });
+        }
         self.chat.update(cx, |c, cx| c.switch_to(to, &name, cx));
         self.chat_changed(cx);
         cx.notify();
@@ -2344,8 +2820,11 @@ impl Workspace {
     /// the main thread, silent when it fails. A newer version is shown once
     /// as a notice and stays offered in Settings › About.
     pub fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        use crate::update_check::{CHECKED_KEY, UPDATE_URL, due, fetch, notice_text, offer};
+        use crate::update_check::{CHECKED_KEY, UPDATE_URL, asks, due, fetch, notice_text, offer};
         if self.library_error.is_some() || self.update_task.is_some() {
+            return;
+        }
+        if !std::env::current_exe().is_ok_and(|exe| asks(&exe, cfg!(debug_assertions), crate::sandbox::on())) {
             return;
         }
         let now = persistence::now();
@@ -2387,12 +2866,19 @@ impl Workspace {
         if !cfg!(test) {
             self.assistants_found = crate::assistants::found();
         }
+        // None chosen: what's known of each, for its row.
+        let looks = provider == Provider::Nobody && crate::ai_first::may_look();
+        if provider == Provider::Nobody {
+            self.ai_header.first.openrouter = crate::settings_overlay::openrouter_settings::used();
+            self.ai_header.local_host = crate::settings::local_target().0;
+        }
         cx.notify();
         self.helper_task = Some(cx.spawn(async move |this, cx| {
-            let got = cx
+            let (got, look) = cx
                 .background_executor()
                 .spawn(async move {
-                    match provider {
+                    let look = looks.then(|| crate::ai_first::look(fake.clone(), ask));
+                    let got = match provider {
                         Provider::Claude => {
                             crate::helper_check::claude_state(fake.or_else(crate::claude_bin::find), ask)
                         }
@@ -2400,23 +2886,36 @@ impl Workspace {
                             let (host, model) = crate::settings::ollama_target();
                             check_ollama(&host, &model)
                         }
-                        #[cfg(feature = "openrouter")]
                         Provider::OpenRouter => {
-                            if crate::openrouter::key().is_some() { crate::helper_check::Helper::Ready } else { crate::helper_check::Helper::OpenRouterNoKey }
+                            crate::openrouter::load_key();
+                            match crate::openrouter::kept() {
+                                _ if crate::openrouter::key().is_some() => crate::helper_check::Helper::Ready,
+                                crate::openrouter::Kept::ReadRefused(_) => crate::helper_check::Helper::OpenRouterKeyRefused,
+                                _ => crate::helper_check::Helper::OpenRouterNoKey,
+                            }
                         }
                         Provider::Local => {
                             let (host, model) = crate::settings::local_target();
                             crate::local_ai::check(&host, &model)
                         }
                         Provider::Nobody => crate::helper_check::Helper::NoChoice,
-                    }
+                    };
+                    (got, look)
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                if look.is_some() {
+                    ws.ai_header.first.look = look;
+                }
                 if ws.chat.read(cx).provider == provider {
                     ws.helper = (provider, got);
                     ws.helper_task = None;
                     cx.notify();
+                    // Where its model runs may be known now: every window's
+                    // notice above the field.
+                    if provider == Provider::Ollama {
+                        ws.chat.update(cx, |_, cx| cx.notify());
+                    }
                 }
             });
         }));
@@ -2425,16 +2924,34 @@ impl Workspace {
     /// Send the current input to the selected provider, in the one chat
     /// (`Chat::start`), about this window's open note. While a turn runs
     /// (from any window) nothing is sent and the text stays.
-    pub fn send_agent_message(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn send_agent_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let topic = crate::first_steps::before_sending(self, window, cx);
+        self.send_composer(cx);
+        crate::first_steps::after_sending(self, topic, cx);
+    }
+
+    fn send_composer(&mut self, cx: &mut Context<Self>) {
         // Live: Return (or Send) ends what's being said, and it goes the
         // Live way.
         if self.live_on {
+            self.live_unattended = 0;
             if !self.live_ending {
                 self.end_live_utterance(cx);
             }
             return;
         }
-        if self.chat.read(cx).busy() {
+        // A quiz's answers wait for its question.
+        if self.chat.read(cx).busy() && self.chat.read(cx).quiz.is_some() {
+            return;
+        }
+        // Still recording, or Whisper's last words are still to come: it's
+        // sent with them (Return again: without).
+        if (self.dictations.slow || self.dictation.is_some()) && self.dictations.waiting() && !self.dictations.send {
+            self.dictations.send = true;
+            self.dictations.send_on = self.current;
+            self.dictations.send_as = self.agent_text(cx);
+            self.stop_dictation(cx);
+            cx.notify();
             return;
         }
         let msg = self.agent_text(cx);
@@ -2445,44 +2962,65 @@ impl Workspace {
         // In a quiz, what's sent is an answer.
         if self.chat.read(cx).quiz.is_some() {
             self.set_agent_text("", cx);
-            self.dictated = None;
+            self.dictations.sent();
             self.quiz_heard(msg, cx);
             return;
         }
         // No assistant chosen yet: his text stays, and it says what to do.
         if self.chat.read(cx).provider == Provider::Nobody {
-            let said = matches!(self.chat.read(cx).agent_log.last(), Some(agent_panel::Line::Error(t)) if t == crate::helper_check::CHOOSE_FIRST);
-            if !said {
-                self.chat_line(agent_panel::Line::Error(crate::helper_check::CHOOSE_FIRST.into()), cx);
-            }
-            cx.notify();
+            self.choose_first(cx);
             return;
+        }
+        // Kept with its files, not sent: `send_waiting` looks at them then.
+        if self.changing.is_some() {
+            return self.put_change_back(cx);
+        }
+        // Its files too, as they may go now. (His text stays.)
+        if !self.chat.update(cx, |c, cx| {
+            cx.notify();
+            c.files_may_go(false)
+        }) {
+            return;
+        }
+        if self.changed_elsewhere(cx) {
+            return;
+        }
+        // The AI is busy: it waits for its turn.
+        if self.chat.read(cx).busy() {
+            return self.wait_in_line(cx);
         }
         // About other notes (`ask_about`): as they are now, if they still may be.
         let Ok(about) = self.about_now(cx) else { return };
-        let spoken = crate::settings::speak_replies() && crate::spoken::is_spoken(self.dictated.as_deref(), &msg);
         let note = self.current_uid(cx);
         let screen = self.on_screen(cx);
-        if self.chat.update(cx, |c, cx| c.start_about(about, msg, note, screen, spoken, cx)).is_err() {
+        // Where the chat is now, as it goes from there (`sent_lift`).
+        let from = self.lift_from(cx);
+        if self.chat.update(cx, |c, cx| c.start_about(about, msg, note, screen, cx)).is_err() {
             // Not sent: his text and the chips stay.
             return;
         }
         self.set_agent_text("", cx);
-        self.dictated = None;
+        self.dictations.sent();
         self.asking_about.clear();
-        // Sending goes to the end, and follows the reply: what was just
-        // added is seen here.
+        self.message_went(from, cx);
+    }
+
+    /// A message just went: it's shown, and held at the room's top.
+    pub(crate) fn message_went(&mut self, from: Option<crate::sent_lift::Start>, cx: &mut Context<Self>) {
+        self.unmark_found(cx);
+        // Sending puts the message at the room's top, and the view stays
+        // there while the answer grows under it: what was just added is
+        // seen here.
         self.chat_seen = self.chat.read(cx).mark();
-        self.agent_follow = true;
-        self.agent_scroll.scroll_to_bottom();
-        self.agent_pace.stop();
+        self.hold_sent(from, cx);
         cx.notify();
     }
 
-    /// What was just sent is seen here, and the reply is followed (as
-    /// `send_agent_message` does): for the quiz's turns.
+    /// What was just sent is seen here, and the reply is followed: for the
+    /// quiz's turns (a message of yours is held instead, `hold_sent`).
     pub(crate) fn follow_the_reply(&mut self, cx: &mut Context<Self>) {
         self.chat_seen = self.chat.read(cx).mark();
+        self.sent.let_go();
         self.agent_follow = true;
         self.agent_scroll.scroll_to_bottom();
         self.agent_pace.stop();
@@ -2495,11 +3033,14 @@ impl Workspace {
     /// The views are this window's, over the one chat's lines.
     fn sync_reply_views(&mut self, cx: &mut Context<Self>) {
         const EVERY: std::time::Duration = std::time::Duration::from_millis(100);
-        let (log, streaming) = {
+        // (`quoted`: a message with quotes above it, as its bubble has it.)
+        let (log, streaming, quoted) = {
             let c = self.chat.read(cx);
-            (c.agent_log.clone(), c.agent_streaming)
+            let quoted: std::collections::HashMap<usize, String> = c.agent_log.iter().enumerate().filter_map(|(i, l)| if let agent_panel::Line::User(t) = l { Some((i, c.quoted(i, t)?.seen.clone())) } else { None }).collect();
+            (c.agent_log.clone(), c.agent_streaming, quoted)
         };
         self.reply_views.retain(|i, _| matches!(log.get(*i), Some(agent_panel::Line::Assistant(_) | agent_panel::Line::User(_))));
+        self.sent.keep(&log);
         // Insert into Note is greyed with no note open in this pane.
         let note_open = self.current.is_some();
         for v in self.reply_views.values() {
@@ -2522,10 +3063,11 @@ impl Workspace {
         // on how fast the machine is).
         let now = cx.background_executor().now();
         let caret_on = crate::ai_mark::caret_shown(self.chat.read(cx));
+        let ink = crate::reply_pictures::ink();
         for (i, line) in log.iter().enumerate() {
             let (text, mine) = match line {
                 agent_panel::Line::Assistant(t) => (t, false),
-                agent_panel::Line::User(t) => (t, true),
+                agent_panel::Line::User(t) => (quoted.get(&i).unwrap_or(t), true),
                 _ => continue,
             };
             if text.is_empty() {
@@ -2534,17 +3076,23 @@ impl Workspace {
             // Your message: as typed, not read as Markdown.
             if mine {
                 if !self.reply_views.get(&i).is_some_and(|v| v.source == *text) {
+                    // As saved: with the line that names notes, which he
+                    // didn't type.
+                    if let agent_panel::Line::User(saved) = line {
+                        crate::web_pages::typed(saved);
+                    }
                     let blocks = message_blocks(text);
                     match self.reply_views.get_mut(&i) {
                         Some(v) => {
                             v.editor.update(cx, |ed, cx| ed.set_blocks(blocks, cx));
                             v.source = text.clone();
+                            self.sent.fold(i);
                         }
                         None => {
                             let editor = self.message_view(blocks, cx);
                             // In the bubble's colour, as before it could be selected.
                             editor.update(cx, |ed, _| ed.text_color = Some(crate::design::color::foreground));
-                            self.reply_views.insert(i, ReplyView { editor, source: text.clone(), parsed_at: now, caret: false, done: true, svgs: 0 });
+                            self.reply_views.insert(i, ReplyView { editor, source: text.clone(), parsed_at: now, caret: false, done: true, writing: false, svgs: Default::default(), tall: Default::default() });
                         }
                     }
                     changed = true;
@@ -2553,36 +3101,42 @@ impl Workspace {
             }
             // The text as drawn: with the caret while it streams.
             let caret = caret_on && i + 1 == log.len();
-            let shown = || if caret { format!("{}{}", text.trim_end(), crate::ai_mark::CARET) } else { text.clone() };
-            // Ended: its SVGs are drawn (never while it streams).
             let done = Some(i) != streaming;
-            let svgs = crate::reply_pictures::generation();
+            // More of it can still come (nothing came after it, a tool say).
+            let writing = !done && i + 1 == log.len();
+            let svgs = (crate::reply_pictures::generation(), ink.clone());
             match self.reply_views.get_mut(&i) {
-                Some(v) if v.source == *text && v.caret == caret && v.done == done && v.svgs == svgs => {}
+                Some(v) if v.source == *text && v.caret == caret && v.done == done && v.writing == writing && v.svgs == svgs => {}
                 Some(v) if Some(i) == streaming && now.saturating_duration_since(v.parsed_at) < EVERY => wait = true,
                 Some(v) => {
-                    let (blocks, drawn) = reply_blocks_drawn(&shown(), done);
+                    let (blocks, drawn) = reply_blocks_drawn(text, writing, caret);
                     v.editor.update(cx, |ed, cx| {
                         ed.set_blocks(blocks, cx);
+                        ed.drawing = drawn.drawing;
                         ed.insertable = done;
                     });
                     v.source = text.clone();
+                    v.tall.set(None);
                     v.caret = caret;
                     v.done = done;
+                    v.writing = writing;
                     v.svgs = svgs;
                     v.parsed_at = now;
-                    crate::reply_pictures::check_drawn(drawn, cx);
+                    crate::reply_pictures::check_drawn(drawn.ask, cx);
                     changed = true;
                 }
                 None => {
-                    let (blocks, drawn) = reply_blocks_drawn(&shown(), done);
+                    let (blocks, drawn) = reply_blocks_drawn(text, writing, caret);
                     let editor = self.message_view(blocks, cx);
-                    editor.update(cx, |ed, _| ed.insertable = done);
+                    editor.update(cx, |ed, _| {
+                        ed.insertable = done;
+                        ed.drawing = drawn.drawing;
+                    });
                     self.reply_views.insert(
                         i,
-                        ReplyView { editor, source: text.clone(), parsed_at: now, caret, done, svgs },
+                        ReplyView { editor, source: text.clone(), parsed_at: now, caret, done, writing, svgs, tall: Default::default() },
                     );
-                    crate::reply_pictures::check_drawn(drawn, cx);
+                    crate::reply_pictures::check_drawn(drawn.ask, cx);
                     changed = true;
                 }
             }
@@ -2608,6 +3162,7 @@ impl Workspace {
         let editor = cx.new(|cx| {
             let mut ed = Editor::read_only(blocks, cx);
             ed.insert_note_open = note_open;
+            ed.reply = true;
             ed
         });
         cx.subscribe(&editor, |ws, view, ev: &crate::editor::EditorEvent, cx| match ev {
@@ -2630,13 +3185,9 @@ impl Workspace {
                     Some(i) => ws.insert_reply(i, part.clone(), cx),
                     None => Err(commands::REPLY_GONE.into()),
                 };
-                let e = done.unwrap_or_else(|e| e);
-                let mut msg: String = e.chars().take(1).flat_map(char::to_uppercase).chain(e.chars().skip(1)).collect();
-                if !msg.ends_with('.') {
-                    msg.push('.');
-                }
-                ws.editor.update(cx, |ed, cx| ed.show_notice(msg, cx));
+                ws.say_inserted(done, cx);
             }
+            crate::editor::EditorEvent::Picture(act) => ws.picture_act(act, cx),
             // "Show Source" under a reply's drawn SVG: its code under it, or
             // hidden again; the replies are drawn again.
             crate::editor::EditorEvent::SvgSource(hash) => {
@@ -2649,15 +3200,28 @@ impl Workspace {
         editor
     }
 
-    /// The copy button under reply or message `i`: a reply's Markdown
-    /// source, or your message as you typed it (without the line naming
-    /// other notes), to the clipboard, and a check on the button for 1.5 s.
+    /// The copy button under an answer, its last piece line `last`: all of
+    /// its text to the clipboard.
+    pub fn copy_answer(&mut self, last: usize, cx: &mut Context<Self>) {
+        if let Some(text) = agent_panel::answer_markdown(&self.chat.read(cx).agent_log, last) {
+            self.copied(last, text, cx);
+        }
+    }
+
+    /// Message `i` (its copy button, and Copy Message in the menus): a
+    /// piece of an answer's Markdown source, or your message as you typed
+    /// it (without the line naming other notes), to the clipboard.
     pub fn copy_reply(&mut self, i: usize, cx: &mut Context<Self>) {
         let text = match self.chat.read(cx).agent_log.get(i) {
             Some(agent_panel::Line::Assistant(t)) => t.clone(),
             Some(agent_panel::Line::User(t)) => learning_skills_store::chat::own_words(t).to_string(),
             _ => return,
         };
+        self.copied(i, text, cx);
+    }
+
+    /// `text` is on the clipboard now, and a check on `i`'s button for 1.5 s.
+    fn copied(&mut self, i: usize, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied_reply = Some(i);
         self.copied_task = Some(cx.spawn(async move |this, cx| {
@@ -2672,32 +3236,42 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The right panel's width, within the sidebar's limits.
-    pub fn right_w(&self) -> f32 {
-        self.right_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
-    }
-
-    /// The widest the agent panel may be in `window`: `AGENT_MAX_W`, and
-    /// never leaving the editor narrower than `EDITOR_MIN_W`.
-    fn agent_max_width(&self, window: &Window) -> f32 {
-        let total = f32::from(window.viewport_size().width);
-        let side = if self.sidebar_open { self.sidebar_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W) } else { 0. };
-        let right = if self.subtree_open { self.right_w() } else { 0. };
-        (total - side - right - agent_panel::EDITOR_MIN_W).min(agent_panel::AGENT_MAX_W).max(agent_panel::AGENT_MIN_W)
-    }
-
     /// The panel's width as drawn in `window`.
-    pub fn agent_width_in(&self, window: &Window) -> f32 {
-        self.agent_width.clamp(agent_panel::AGENT_MIN_W, self.agent_max_width(window))
+    pub fn agent_width_in(&self) -> f32 {
+        match self.agent_room() {
+            Some(room) => self.agent_width.round().min(room.floor()).clamp(agent_panel::AGENT_MIN_W, agent_panel::AGENT_MAX_W),
+            None => self.narrow.w - 2. * crate::design::shape::sheet_gap(),
+        }
     }
 
-    /// Resize the agent panel (its left edge's drag, or a double click);
-    /// `save` remembers it as `agent.width`.
+    /// Resize the agent panel (its left edge's drag); `save` remembers it
+    /// as `agent.width`.
     pub fn set_agent_width(&mut self, w: f32, window: &Window, save: bool) {
-        self.agent_width = w.clamp(agent_panel::AGENT_MIN_W, self.agent_max_width(window));
+        self.narrow.w = f32::from(window.viewport_size().width);
+        let Some(room) = self.agent_room() else { return };
+        let w = w.min(room).clamp(agent_panel::AGENT_MIN_W, agent_panel::AGENT_MAX_W);
+        self.agent_width = w;
         if save {
-            persistence::write_meta("agent.width", &format!("{}", self.agent_width));
+            persistence::write_meta("agent.width", &format!("{w}"));
         }
+    }
+
+    /// The panel's edge let go: the width it was dragged to is kept. A
+    /// press that never moved it leaves the width as it was.
+    pub fn end_agent_drag(&mut self, window: &Window, cx: &App) {
+        if !self.agent_drag.take().is_some_and(|d| d.moved()) {
+            return;
+        }
+        self.set_agent_width(self.agent_width, window, true);
+        app_windows::save_soon(cx);
+    }
+
+    /// A double click on the panel's edge: the width it starts with.
+    pub fn reset_agent_width(&mut self, cx: &App) {
+        self.agent_drag = None;
+        self.agent_width = agent_panel::AGENT_W;
+        persistence::write_meta("agent.width", &format!("{}", self.agent_width));
+        app_windows::save_soon(cx);
     }
 
     /// "New chat": keep the current one, start an empty one, and put the
@@ -2706,10 +3280,12 @@ impl Workspace {
         if !self.chat.update(cx, |c, cx| c.new_chat(cx)) {
             return;
         }
+        self.dictations.send = false;
         if !self.agent_open {
             self.check_helper(cx);
         }
         self.agent_open = true;
+        self.panel_to_front(Front::Ai, cx);
         self.focus_agent(window, cx);
         self.session_touched(cx);
         cx.notify();
@@ -2722,10 +3298,12 @@ impl Workspace {
         if !self.chat.update(cx, |c, cx| c.open_chat(id, note, cx)) {
             return;
         }
+        self.dictations.send = false;
         if !self.agent_open {
             self.check_helper(cx);
         }
         self.agent_open = true;
+        self.panel_to_front(Front::Ai, cx);
         self.focus_agent(window, cx);
         self.session_touched(cx);
         cx.notify();
@@ -2757,13 +3335,17 @@ impl Workspace {
     }
 
     pub fn start_chat_rename(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        // As in `start_rename`: first, as it may be this chat's.
+        self.keep_name(Goes::Note, cx);
         let Some(c) = self.sh(cx).chats.iter().find(|c| c.id == id) else { return };
+        let over = c.title.clone();
         // Its name still on its way: an empty field, as what's shown isn't
         // its title. Nothing typed changes nothing.
         let title = if self.chat.read(cx).name_coming(c) { String::new() } else { c.title.clone() };
         self.renaming = None;
-        self.session_renaming = None;
         self.chat_renaming = Some(id);
+        self.rename_from = title.clone();
+        self.rename_over = over;
         // In the sidebar's row, unless the header says otherwise.
         self.ai_header.renaming_here = false;
         self.begin_rename(&title, false, window, cx);
@@ -2779,70 +3361,111 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if id == crate::tabs::NEW_TAB {
+            return self.focus_new_tab_title(window, cx);
+        }
+        // The one field goes from another name to this one: that's kept.
+        self.keep_name(Goes::Note, cx);
+        if self.current == Some(id) {
+            self.settle_title(cx);
+        }
         self.chat_renaming = None;
-        self.session_renaming = None;
         self.naming_new = None;
         self.renaming = Some(id);
         self.rename_slot = slot;
+        if slot.is_none() {
+            self.note_to_front();
+        }
         let title = self.lib(cx).get(id).map(|d| d.title.text.clone()).unwrap_or_default();
+        self.rename_from = title.clone();
+        self.rename_over = title.clone();
+        if slot.is_none() {
+            self.new_tab_renaming(id, title.is_empty());
+        }
         self.begin_rename(&title, slot.is_none(), window, cx);
         cx.notify();
     }
 
-    pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.session_renaming.take() {
-            let name = self.rename_field.read(cx).text().to_string();
-            let name = name.trim();
-            // An empty name keeps the old one.
-            if !name.is_empty() {
-                if let Err(e) = persistence::rename_session(id, name) {
-                    eprintln!("rename session {id}: {e}");
-                }
-                self.shared.update(cx, |sh, cx| { cx.notify();
-                    if let Some(a) = sh.active_session.as_mut().filter(|a| a.id == id) {
-                        a.name = name.to_string();
-                    }
-                    sh.study = persistence::load_study();
-                });
-            }
-            self.refocus_editor(window, cx);
-            cx.notify();
-            return;
+    /// The title's field is as it was when it opened: nothing of his to
+    /// keep, and the note may have another name by now (the AI's, a sync
+    /// round's). A new tab's first name is saved as it's typed.
+    fn title_untouched(&self, id: DocId, cx: &App) -> bool {
+        id != crate::tabs::NEW_TAB && !self.new_tab.first_name_of(id) && self.rename_field.read(cx).text() == self.rename_from
+    }
+
+    /// The name that what's being named has now.
+    fn name_now(&self, cx: &App) -> Option<String> {
+        if let Some(id) = self.chat_renaming {
+            return self.sh(cx).chats.iter().find(|c| c.id == id).map(|c| c.title.clone());
         }
+        self.renaming.and_then(|id| self.lib(cx).get(id)).map(|d| d.title.text.clone())
+    }
+
+    /// The name typed for a saved chat is kept. `false` if none is being
+    /// named.
+    fn keep_typed_name(&mut self, cx: &mut Context<Self>) -> bool {
+        let name = self.rename_field.read(cx).text().to_string();
+        // An empty name keeps the old one; so does one not typed in (it may
+        // have a newer one by now, from another device).
+        let typed = Some(name.trim()).filter(|n| !n.is_empty() && name != self.rename_from);
         if let Some(id) = self.chat_renaming.take() {
-            let title = self.rename_field.read(cx).text().to_string();
-            let title = title.trim();
-            // An empty name keeps the old one.
-            if !title.is_empty() {
+            if let Some(title) = typed {
                 if let Err(e) = persistence::rename_chat(id, title) {
                     eprintln!("rename chat {id}: {e}");
                 }
                 self.shared.update(cx, |sh, cx| { cx.notify(); sh.chats = persistence::list_chats() });
             }
+        } else {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    pub fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::quit_request::title_typed(false);
+        if self.keep_typed_name(cx) {
             self.refocus_editor(window, cx);
-            cx.notify();
+            return;
+        }
+        // The new tab page's empty title: nothing to keep, and it takes the
+        // typing for as long as it has the keys (another app in front, a
+        // click on a row that takes no keys).
+        if self.renaming == Some(crate::tabs::NEW_TAB) && self.rename_field.focus_handle(cx).is_focused(window) {
             return;
         }
         if let Some(id) = self.renaming.take() {
             self.naming_new = None;
-            let new_title = self.rename_field.read(cx).text().to_string();
+            let untouched = self.title_untouched(id, cx);
+            let first = self.new_tab_named(id);
+            // The keys left that title: no note to name.
+            if id == crate::tabs::NEW_TAB {
+                cx.notify();
+                return;
+            }
             let old_title = self.lib(cx).get(id).map(|d| d.title.text.clone()).unwrap_or_default();
+            let new_title = if untouched { old_title.clone() } else { self.rename_field.read(cx).text().to_string() };
             // The same title: nothing to write, nothing to sync.
             if new_title == old_title {
+                // Saved as it was typed: only the links' words are left.
+                if first && !new_title.is_empty() {
+                    self.retitle_links_to(id, "", &new_title, cx);
+                    self.persist_structure(cx);
+                }
                 self.refocus_editor(window, cx);
                 cx.notify();
                 return;
             }
-            self.shared.update(cx, |sh, cx| { cx.notify(); sh.library.set_title(id, new_title.clone()) });
+            self.shared.update(cx, |sh, cx| { cx.notify(); sh.set_title_by_hand(id, &new_title) });
             // Keep the Editor's in-memory doc in sync so the next
             // keystroke-triggered save_note doesn't revert the rename.
             if self.current == Some(id) {
                 self.editor.update(cx, |ed, cx| {
-                    ed.core.doc.title = learning_skills_core::RichText::plain(new_title.clone());
-                    ed.core.touch();
+                    ed.core.rename(&new_title);
                     cx.notify();
                 });
             }
+            self.title_everywhere(id, &new_title, cx);
             if old_title != new_title {
                 self.retitle_links_to(id, &old_title, &new_title, cx);
             }
@@ -2853,12 +3476,22 @@ impl Workspace {
     }
 
     pub fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::quit_request::title_typed(false);
         if self.escape_new_child(window, cx) {
             return;
         }
+        // The new tab page's empty title keeps the keys (one just cleared
+        // gets its words back, as in any note).
+        let named = self.renaming.and_then(|id| self.lib(cx).get(id)).is_some_and(|d| !d.title.text.is_empty());
+        if self.naming_on_new_tab(cx) && !named {
+            return;
+        }
+        // Its first title is saved as it's typed: kept.
+        if self.new_tab_naming() {
+            return self.commit_rename(window, cx);
+        }
         self.renaming = None;
         self.chat_renaming = None;
-        self.session_renaming = None;
         self.refocus_editor(window, cx);
         cx.notify();
     }
@@ -2871,7 +3504,13 @@ impl Workspace {
             && i != self.tabs.active()
             && self.current != Some(id)
         {
+            // From an empty new tab: that one goes.
+            let empty = self.on_new_tab();
             self.switch_tab(i, window, cx);
+            if empty {
+                self.tabs.drop_new();
+                self.save_session(cx);
+            }
             return;
         }
         self.open_inner(id, true, window, cx);
@@ -2887,31 +3526,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.note_to_front();
         if self.current == Some(id) {
             self.refocus_editor(window, cx);
             return;
         }
-        // Leaving a note saves just it, and only if it was edited.
-        self.finish_note(cx);
-        self.flush_current(cx);
-        let Some(doc) = self.lib(cx).get(id).cloned() else { return };
-        // Your place in the note you leave, and back to the one you had in
-        // the note you open (its top if you hadn't one, or it's gone).
-        if let Some(cur) = self.current {
-            self.remember_place(cur, cx);
-            self.shared.update(cx, |sh, cx| { cx.notify();
-                if drop_if_left_blank(&mut sh.library, &mut sh.made_here, cur) {
-                    persistence::save_changes(&mut sh.library);
-                }
-            });
+        self.keep_new_tab_title(window, cx);
+        self.unpick(cx);
+        if !self.lib(cx).contains(id) {
+            self.finish_note(cx);
+            self.flush_current(cx);
+            return;
         }
+        self.leave_note(cx);
+        let Some(doc) = self.lib(cx).get(id).cloned() else { return };
+        // Back to the place you had in the note you open (its top if you
+        // hadn't one, or it's gone).
         let place = self.session.place(id).map(|p| crate::session::fit_place(&doc, p));
         self.show_doc(Some(id), doc, cx);
         if let Some(p) = place {
             self.editor.update(cx, |ed, _| ed.restore_place(p));
         }
         self.current = Some(id);
-        self.record_visit(id, cx);
         // The search lists it first among the recent notes.
         self.search.recent.push(id);
         persistence::write_meta(crate::search_overlay::RECENT_KEY, &self.search.recent.to_meta());
@@ -2937,17 +3573,194 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Whether note `id`, left here, stays even with nothing in it: another
+    /// group or window shows it, a picture is on its way into it, or the AI
+    /// is making its first notes.
+    fn still_wanted(&self, id: DocId, cx: &mut App) -> bool {
+        crate::first_steps::fills(self, id, cx) || self.picture_jobs.notes().any(|n| n == id) || self.parked_show(id) || self.other_windows_show(cx).contains(&id)
+    }
+
+    /// The pictures for note `id` couldn't be stored: if it was left
+    /// meanwhile and is still blank, it goes now.
+    pub(crate) fn no_picture_came(&mut self, id: DocId, cx: &mut Context<Self>) {
+        // Nor while its title is typed in a list.
+        if self.renaming == Some(id) || self.current == Some(id) || self.still_wanted(id, cx) {
+            return;
+        }
+        self.take_given_titles(cx);
+        self.shared.update(cx, |sh, cx| {
+            if drop_if_left_blank(&mut sh.library, &mut sh.made_here, id) {
+                cx.notify();
+                persistence::save_changes(&mut sh.library);
+            }
+        });
+    }
+
+    /// The note shown is left for another, or for the new tab page: saved
+    /// if it was edited, your place in it kept; a new one still blank goes.
+    fn leave_note(&mut self, cx: &mut Context<Self>) {
+        self.keep_typed_title(cx);
+        self.finish_note(cx);
+        self.settle_title(cx);
+        self.flush_current(cx);
+        if let Some(cur) = self.current {
+            self.remember_place(cur, cx);
+            let wanted = self.still_wanted(cur, cx);
+            if !wanted && self.sh(cx).made_here.contains(&cur) {
+                self.take_given_titles(cx);
+            }
+            self.shared.update(cx, |sh, cx| { cx.notify();
+                if !wanted && drop_if_left_blank(&mut sh.library, &mut sh.made_here, cur) {
+                    persistence::save_changes(&mut sh.library);
+                }
+            });
+        }
+    }
+
+    /// The open note is about to be left while its title is typed, here or
+    /// in a list: what's typed so far is its title. (Losing the keys keeps
+    /// it too, but only at the next drawing: a new note would be blank by
+    /// then, and gone.)
+    pub(crate) fn keep_typed_title(&mut self, cx: &mut Context<Self>) {
+        if self.chat_renaming.is_none() && self.renaming.is_some() && self.renaming == self.current {
+            self.keep_name(Goes::Note, cx);
+        }
+    }
+
+    /// The name being typed here is kept, the open note's title or any
+    /// other's in a list, or a chat's: `goes` is what goes. Not
+    /// over a newer title: one the note got elsewhere since the last key
+    /// here stays, and it's said what was dropped. True if something was
+    /// being named.
+    pub(crate) fn keep_name(&mut self, goes: Goes, cx: &mut Context<Self>) -> bool {
+        if self.renaming.is_some_and(|r| r != crate::tabs::NEW_TAB) {
+            // (Not another window's.)
+            crate::quit_request::title_typed(false);
+        }
+        let now = self.name_now(cx);
+        let typed = self.rename_field.read(cx).text().to_string();
+        if self.chat_renaming.is_some() {
+            let newer = now.filter(|now| *now != self.rename_over && *now != typed.trim() && !typed.trim().is_empty() && typed != self.rename_from);
+            let Some(now) = newer else { return self.keep_typed_name(cx) };
+            self.chat_renaming = None;
+            self.title_dropped(None, crate::phone::renamed_while_typed(&now, typed.trim()), goes, cx);
+            return true;
+        }
+        let Some(id) = self.renaming.filter(|&r| r != crate::tabs::NEW_TAB) else { return false };
+        if now.as_ref().is_some_and(|now| *now == self.rename_over) {
+            self.keep_title_of(id, cx);
+            return true;
+        }
+        if let Some(now) = now.filter(|now| *now != typed && !typed.trim().is_empty() && !self.title_untouched(id, cx)) {
+            self.title_dropped(Some(id), crate::phone::renamed_while_typed(&now, &typed), goes, cx);
+        }
+        self.renaming = None;
+        self.naming_new = None;
+        self.new_tab_named(id);
+        true
+    }
+
+    /// Says `msg`, as a sync round says a title it dropped: here, in
+    /// another window when this one goes, or at the next launch. `id`: the
+    /// note it opens; none for a chat or a session.
+    fn title_dropped(&mut self, id: Option<DocId>, msg: String, goes: Goes, cx: &mut Context<Self>) {
+        match goes {
+            Goes::Note => return self.say_dropped(msg, id, cx),
+            Goes::Window => {
+                let mut msg = Some(msg.clone());
+                let me = cx.entity_id();
+                crate::shared::for_other_windows(cx, me, |ws, _, cx| {
+                    if let Some(m) = msg.take() {
+                        ws.say_dropped(m, id, cx);
+                    }
+                });
+                if msg.is_none() {
+                    return;
+                }
+            }
+            Goes::App => {}
+        }
+        let slug = id.and_then(|id| self.lib(cx).slug(id)).unwrap_or_default().to_string();
+        persistence::title_dropped(slug, msg);
+    }
+
+    /// What `title_dropped` kept as the app was going: at the next launch,
+    /// or now if it stays after all.
+    fn say_titles_dropped(&mut self, cx: &mut Context<Self>) {
+        for (slug, msg) in persistence::take_titles_dropped() {
+            let id = self.lib(cx).id_for_slug(&slug);
+            self.say_dropped(msg, id, cx);
+        }
+    }
+
+    fn say_dropped(&mut self, msg: String, id: Option<DocId>, cx: &mut Context<Self>) {
+        match id {
+            Some(id) => self.notice_of_loss(msg, id, vec![], cx),
+            None => self.editor.update(cx, |ed, cx| ed.queue_loss(msg, None, vec![], cx)),
+        }
+    }
+
+    /// `keep_name`, where the window may stay after all (he's asked about a
+    /// failed save, and cancels): the note has the keys then.
+    pub(crate) fn name_before_leaving(&mut self, goes: Goes, window: &mut Window, cx: &mut Context<Self>) {
+        if self.keep_name(goes, cx) {
+            self.refocus_editor(window, cx);
+        }
+        self.settle_title(cx);
+    }
+
+    /// Note `id`'s new title in whatever else shows it, in this window and
+    /// the others: the next key there would save the old one over it.
+    fn title_everywhere(&mut self, id: DocId, title: &str, cx: &mut Context<Self>) {
+        self.title_in_panes(id, title, false, cx);
+        let me = cx.entity_id();
+        crate::shared::for_other_windows(cx, me, |ws, _, cx| ws.title_in_panes(id, title, true, cx));
+    }
+
+    /// What's typed in the title's field is note `id`'s title now.
+    fn keep_title_of(&mut self, id: DocId, cx: &mut Context<Self>) {
+        let old = self.lib(cx).get(id).map(|d| d.title.text.clone()).unwrap_or_default();
+        let new = if self.title_untouched(id, cx) { old.clone() } else { self.rename_field.read(cx).text().to_string() };
+        self.renaming = None;
+        self.naming_new = None;
+        let first = self.new_tab_named(id);
+        if new == old {
+            // Saved as it was typed: only the links' words are left.
+            if first && !new.is_empty() {
+                self.retitle_links_to(id, "", &new, cx);
+                self.persist_structure(cx);
+            }
+            return;
+        }
+        self.shared.update(cx, |sh, cx| { cx.notify(); sh.set_title_by_hand(id, &new) });
+        if self.current == Some(id) {
+            self.editor.update(cx, |ed, cx| {
+                ed.core.rename(&new);
+                cx.notify();
+            });
+        }
+        self.title_everywhere(id, &new, cx);
+        self.retitle_links_to(id, &old, &new, cx);
+        self.persist_structure(cx);
+    }
+
     /// What the note's editor asks of the Workspace.
     fn on_editor_event(&mut self, ev: &crate::editor::EditorEvent, cx: &mut Context<Self>) {
         use crate::editor::EditorEvent as E;
         match ev {
             // Only a reply's or a message's menu has it.
-            E::CopyMessage | E::InsertMessage(_) | E::PreviewOpen(_) | E::SvgSource(_) => {}
+            E::CopyMessage | E::InsertMessage(_) | E::PreviewOpen(_) | E::SvgSource(_) | E::Picture(_) => {}
             E::StorePictures { paths, place, rev } => self.store_pictures(paths.clone(), *place, *rev, cx),
+            E::PickPictures { place, rev } => self.pick_pictures(*place, *rev, cx),
             // The note it was selected in is the open one here (`in_pane_of`).
-            E::AskAboutSelection(picked) => {
+            E::AskAboutSelection { picked, write } => {
                 let Some(id) = self.current else { return };
-                self.pending_ask_selection = Some((id, picked.clone()));
+                self.pending_ask_selection = Some((id, picked.clone(), *write));
+                cx.notify();
+            }
+            E::AskAboutPicture { file, name } => {
+                let Some(id) = self.current else { return };
+                self.pending_ask_picture = Some((id, file.clone(), name.clone()));
                 cx.notify();
             }
             // Window isn't available in subscribe: opened on the next render.
@@ -3028,6 +3841,7 @@ impl Workspace {
             E::AnchorBlock { doc, block, anchor } => {
                 let has = self.lib(cx).get(*doc).and_then(|d| d.blocks.iter().find(|b| b.id == *block)).map(|b| b.anchor.is_some());
                 if has == Some(false) {
+                    self.take_given_title(*doc, cx);
                     self.shared.update(cx, |sh, cx| { cx.notify();
                         if let Some(d) = sh.library.get_mut(*doc)
                             && let Some(b) = d.blocks.iter_mut().find(|b| b.id == *block)
@@ -3079,16 +3893,19 @@ impl Workspace {
         }
         for d in ids {
             if Some(d) == self.current {
+                // His own typing first; the links' words aren't typing.
+                self.save_current(cx);
                 let (slug, o, o2, n) = (slug.clone(), old.to_string(), old_shown.clone(), new_shown.clone());
                 self.editor.update(cx, |ed, cx| {
                     let a = retitle_links(&mut ed.core.doc.blocks, &slug, &o, &n);
                     let b = retitle_links(&mut ed.core.doc.blocks, &slug, &o2, &n);
                     if a || b {
                         ed.core.touch();
+                        ed.caret_in_text(cx);
                         cx.notify();
                     }
                 });
-                self.save_current(cx);
+                self.save_editor(cx);
             } else if let Some(mut blocks) = self.lib(cx).get(d).map(|doc| doc.blocks.clone()) {
                 let a = retitle_links(&mut blocks, &slug, old, &new_shown);
                 let b = retitle_links(&mut blocks, &slug, &old_shown, &new_shown);
@@ -3098,6 +3915,8 @@ impl Workspace {
                             doc.blocks = blocks;
                         }
                     });
+                    let (slug, o, o2, n) = (slug.clone(), old.to_string(), old_shown.clone(), new_shown.clone());
+                    self.links_in_panes(d, move |blocks| retitle_links(blocks, &slug, &o, &n) | retitle_links(blocks, &slug, &o2, &n), cx);
                 }
             }
         }
@@ -3201,9 +4020,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> DocId {
         let id = self.make_doc(parent, cx);
+        self.note_to_front();
         // A new note starts with its title: the caret is there.
         self.start_rename(id, None, window, cx);
         cx.notify();
+        id
+    }
+
+    /// A new note at the top level in a tab behind: what's in front, and
+    /// being typed in, stays (`ai_waits`).
+    pub(crate) fn note_behind(&mut self, window: &mut Window, cx: &mut Context<Self>) -> DocId {
+        let id = self.new_note(None, None, cx);
+        self.persist_structure(cx);
+        crate::ai_lock_ui::after_create(None, id);
+        self.open_in_new_tab(id, true, window, cx);
         id
     }
 
@@ -3211,8 +4041,9 @@ impl Workspace {
     /// "New note": it never moves your caret). `create_doc` then puts
     /// the caret in its title.
     pub(crate) fn make_doc(&mut self, parent: Option<DocId>, cx: &mut Context<Self>) -> DocId {
+        self.keep_typed_title(cx);
         self.finish_note(cx);
-        self.save_current(cx);
+        self.settle_title(cx);
         let left = self.current;
         let id = self.new_note(parent, left, cx);
         let doc = self.lib(cx).get(id).cloned().unwrap_or_default();
@@ -3224,11 +4055,12 @@ impl Workspace {
         id
     }
 
-    /// A new, empty note under `parent` (⌘N's and the tab row's +). The
+    /// A new, empty note under `parent` (⌘N's and the new tab page's). The
     /// note `left` behind, if new and still blank, goes.
     fn new_note(&mut self, parent: Option<DocId>, left: Option<DocId>, cx: &mut Context<Self>) -> DocId {
         // New docs get a UUID slug; migrated docs keep their Luhmann slug.
         // A parent that's gone meanwhile: at the top level instead.
+        let left = left.filter(|&l| !self.still_wanted(l, cx));
         self.shared.update(cx, |sh, cx| { cx.notify();
             let id = sh
                 .library
@@ -3243,30 +4075,6 @@ impl Workspace {
             }
             id
         })
-    }
-
-    /// The tab row's +: a new top-level note in a new tab of group `pane`,
-    /// with the caret in its title, as ⌘N makes it. If the group shows a
-    /// new note that's still blank, the caret goes to its title instead.
-    /// (A blank new note left goes with its tab: `open_inner`.)
-    pub(crate) fn new_note_tab(&mut self, pane: panes::PaneId, window: &mut Window, cx: &mut Context<Self>) -> DocId {
-        self.focus_pane(pane, window, cx);
-        // Still on a new note that's blank: its title again, not another.
-        if let Some(cur) = self.current
-            && self.shared.read(cx).made_here.contains(&cur)
-            && self.lib(cx).is_blank(cur)
-        {
-            self.start_rename(cur, None, window, cx);
-            cx.notify();
-            return cur;
-        }
-        let id = self.new_note(None, None, cx);
-        self.persist_structure(cx);
-        crate::ai_lock_ui::after_create(None, id);
-        self.open_in_new_tab(id, false, window, cx);
-        self.start_rename(id, None, window, cx);
-        cx.notify();
-        id
     }
 
     pub fn toggle_collapsed(&mut self, id: DocId, cx: &mut Context<Self>) {
@@ -3474,10 +4282,18 @@ impl Workspace {
         if !self.shared.update(cx, |sh, cx| { cx.notify(); sh.library.move_doc(id, parent, index) }) {
             return false;
         }
+        self.show_moved(id, reveal, cx);
+        true
+    }
+
+    /// After `id` was moved in the library: what it's under opened in the
+    /// panel `reveal`, its row highlighted and in view, and the structural
+    /// save (the lock checks).
+    pub(crate) fn show_moved(&mut self, id: DocId, reveal: crate::sidebar::Slot, cx: &mut Context<Self>) {
         let in_subtree = reveal == crate::sidebar::Slot::Subtree;
         let opened = self.shared.update(cx, |sh, cx| { cx.notify();
             let mut opened = false;
-            let mut p = parent;
+            let mut p = sh.library.parent(id);
             while let Some(q) = p {
                 opened |= if in_subtree { sh.subtree_collapsed.remove(&q) } else { sh.collapsed.remove(&q) };
                 p = sh.library.parent(q);
@@ -3492,19 +4308,9 @@ impl Workspace {
             }
         }
         self.sidebar_highlight = Some(id);
-        let (rows, scroll) = match self.current.filter(|_| in_subtree) {
-            Some(root) => (
-                crate::subtree::flat_descendants(self.lib(cx), &self.sh(cx).subtree_collapsed, root),
-                &self.subtree_list_scroll,
-            ),
-            None => (crate::sidebar::flat_rows(self, cx), &self.sidebar_list_scroll),
-        };
-        if let Some(i) = rows.iter().position(|r| r.0 == id) {
-            scroll.scroll_to_item(i, ScrollStrategy::Nearest);
-        }
+        self.scroll_row_into_view(id, if in_subtree { sidebar::Slot::Subtree } else { sidebar::Slot::Tree }, cx);
         self.persist_structure(cx);
         cx.notify();
-        true
     }
 
     /// Pin `id` at shown position `at` among the Pinned rows (moving it
@@ -3522,7 +4328,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn persist_pinned(&self, cx: &App) {
+    pub(crate) fn persist_pinned(&self, cx: &App) {
         let ids: Vec<String> = self.sh(cx).pinned.iter().map(|d| d.0.to_string()).collect();
         persistence::write_meta("sidebar.pinned", &ids.join(","));
     }
@@ -3534,7 +4340,12 @@ impl Workspace {
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The open note's latest edits are searched too.
         self.save_current(cx);
+        let front = self.front_keys(window, cx);
+        // Over Settings, as the tab list and the other cards are.
+        self.search_over_settings = self.settings.open;
         crate::search_overlay::open_search(self, window, cx);
+        let mine = self.search.keys_at(cx);
+        self.keep_front(front, &mine, window, cx);
     }
 
     pub fn open_camera(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3552,8 +4363,7 @@ impl Workspace {
         if let Some(cam) = self.camera.take() {
             cam.close(cx);
         }
-        let focus = self.editor.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        self.refocus_editor(window, cx);
         cx.notify();
     }
 
@@ -3639,6 +4449,7 @@ impl Workspace {
         // no copy, never a more open one of a locked or Hands Off note.
         // The level is read in that save, so an error rolls the copy back.
         let mut level = None;
+        self.take_given_titles(cx);
         let saved = self.shared.update(cx, |sh, cx| {
             cx.notify();
             persistence::save_changes_then(&mut sh.library, |c| {
@@ -3709,6 +4520,7 @@ impl Workspace {
         }
         self.remove_notes_now(&[id], window, cx);
         if let Some((line, uid)) = undo {
+            self.undo_is_for(vec![uid.clone()]);
             self.editor.update(cx, |ed, cx| ed.show_notice_with_undo(line, uid, cx));
         }
         self.refresh_trash_everywhere(cx);
@@ -3720,6 +4532,7 @@ impl Workspace {
     /// (`was_under`), the open note's tab closed if it went, saved. (Its
     /// line and Deleted Notes' refresh are the caller's.)
     pub(crate) fn remove_notes_now(&mut self, ids: &[DocId], window: &mut Window, cx: &mut Context<Self>) {
+        self.unpick(cx);
         // With Deleted Notes off, a delete is for good: the AI's Undo list
         // lets go of their text too (`ai_undo_file`). Read before they go.
         let for_good = (!crate::trash_ui::on()).then(|| {
@@ -3737,6 +4550,7 @@ impl Workspace {
                 sh.was_under.retain(|d, _| !going.contains(d));
                 sh.was_under.extend(under);
             }
+            sh.kept_undo.forget_gone(&sh.library);
         });
         // Only the notes that did go.
         if let Some(for_good) = for_good {
@@ -3752,7 +4566,7 @@ impl Workspace {
             self.sync_tabs(cx);
             self.current = None;
             self.show_active_tab(window, cx);
-            if self.current.is_none() {
+            if self.current.is_none() && !self.on_new_tab() {
                 self.forget_gone_history(cx);
                 match next {
                     Some(next) => self.open_inner(next, true, window, cx),
@@ -3798,8 +4612,15 @@ impl Workspace {
                         // list lets go of their text (`ai_undo_file`). Changed
                         // hides nothing, so nothing is let go.
                         Ok(learning_skills_store::trash::Emptied::Done) => {
-                            let uids: Vec<String> = shown.iter().map(|(u, _)| u.clone()).collect();
-                            crate::ai_journal::forget_for_good(&uids, &[]);
+                            // (One back since he pressed it, by sync or
+                            // Restore, isn't deleted.)
+                            let mut there = None;
+                            persistence::with_conn(|c| there = persistence::notes_by_uid_in(c).ok());
+                            let uids: Vec<String> = shown.iter().map(|(u, _)| u.clone()).filter(|u| there.as_ref().is_some_and(|t| !t.contains_key(u))).collect();
+                            // (None gone: a list kept aside stays too.)
+                            if !uids.is_empty() {
+                                crate::ai_journal::forget_for_good(&uids, &[]);
+                            }
                         }
                         Ok(learning_skills_store::trash::Emptied::Changed) => {
                             ws.trash_panel.note = ws.trash_rows.is_some().then(|| EMPTY_CHANGED.to_string());
@@ -3817,15 +4638,44 @@ impl Workspace {
         .detach();
     }
 
+    /// `lib`, read back from the file, in place of the one in memory
+    /// (everything typed is saved before), and every open view on it.
+    pub(crate) fn take_library(&mut self, lib: learning_skills_core::Library, cx: &mut Context<Self>) {
+        let me = cx.entity_id();
+        let mine = self.open_views(cx);
+        let mut views = std::collections::HashMap::new();
+        crate::shared::for_other_windows(cx, me, |ws, _, cx| {
+            views.insert(cx.entity_id(), ws.open_views(cx));
+        });
+        self.shared.update(cx, |s, cx| {
+            cx.notify();
+            s.library = lib;
+        });
+        let mut done = std::collections::HashSet::new();
+        self.reconcile_panes(mine, &[], &mut done, cx);
+        crate::shared::for_other_windows(cx, me, |ws, _, cx| {
+            if let Some(v) = views.remove(&cx.entity_id()) {
+                ws.reconcile_panes(v, &[], &mut done, cx);
+            }
+        });
+    }
+
     /// The deleted note `uid` and those deleted with it, back where they
     /// were (`trash_ui::restore`): the library read again, the note opened,
     /// and the restore sent to the phones. A failure says why.
     pub(crate) fn restore_deleted(&mut self, uid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_all_deleted(&[uid.to_string()], window, cx);
+    }
+
+    /// `restore_deleted` for several, in one step: all of them or none
+    /// (one restored on its own since is left as it is).
+    pub(crate) fn restore_all_deleted(&mut self, uids: &[String], window: &mut Window, cx: &mut Context<Self>) {
         // Everything typed is saved first: the library is read back after.
         // If that save fails, nothing is restored: reading the library
         // back would drop the words that aren't saved yet. They stay in
         // memory for the next save, and the note stays in Deleted Notes.
         self.save_current(cx);
+        self.take_given_titles(cx);
         let saved = self.shared.update(cx, |sh, cx| {
             cx.notify();
             persistence::save_changes_result(&mut sh.library)
@@ -3839,7 +4689,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let back = match crate::trash_ui::restore(uid) {
+        let back = match crate::trash_ui::restore_all(uids) {
             Ok(back) => back,
             Err(e) => {
                 // The panel stays open, saying why (the notice is under it).
@@ -3859,29 +4709,16 @@ impl Workspace {
             return;
         };
         let me = cx.entity_id();
-        let mine = self.open_views(cx);
-        let mut views = std::collections::HashMap::new();
-        crate::shared::for_other_windows(cx, me, |ws, _, cx| {
-            views.insert(cx.entity_id(), ws.open_views(cx));
-        });
-        self.shared.update(cx, |s, cx| {
-            cx.notify();
-            s.library = lib;
-        });
-        let mut done = std::collections::HashSet::new();
-        self.reconcile_panes(mine, &[], &mut done, cx);
-        crate::shared::for_other_windows(cx, me, |ws, _, cx| {
-            if let Some(v) = views.remove(&cx.entity_id()) {
-                ws.reconcile_panes(v, &[], &mut done, cx);
-            }
-        });
+        self.take_library(lib, cx);
         let opened = back.first().and_then(|u| {
             let conn = persistence::open().ok()?;
             conn.query_row("SELECT id FROM cards WHERE uid = ?1", [u], |r| r.get::<_, i64>(0)).ok()
         });
         // Its delete's Undo notice, in any window, goes with it.
-        self.editor.update(cx, |ed, cx| ed.restored(uid, cx));
-        crate::shared::for_other_windows(cx, me, |ws, _, cx| ws.editor.update(cx, |ed, cx| ed.restored(uid, cx)));
+        for uid in uids {
+            self.editor.update(cx, |ed, cx| ed.restored(uid, cx));
+            crate::shared::for_other_windows(cx, me, |ws, _, cx| ws.editor.update(cx, |ed, cx| ed.restored(uid, cx)));
+        }
         // Restored: this window's panel closes first, then the note opens
         // with the keys (another window's open panel is read again).
         self.close_trash_panel(window, cx);
@@ -3925,6 +4762,13 @@ impl Workspace {
     /// last copied (that marks it dirty); otherwise nothing, not even a
     /// clone.
     pub(crate) fn save_current(&mut self, cx: &mut Context<Self>) {
+        self.title_before_save(cx);
+        self.save_editor(cx);
+    }
+
+    /// `save_current` for what wasn't typed (the AI's words at the
+    /// cursor, a link's new title): it gives the note no title.
+    pub(crate) fn save_editor(&mut self, cx: &mut Context<Self>) {
         let Some(cur) = self.current else { return };
         // Only a real change redraws the other windows: this runs on every
         // editor notify, the caret moving included.
@@ -3985,20 +4829,21 @@ impl Workspace {
 
     /// Quitting or closing the window: the open note, if new and still
     /// blank, is removed (and that saved, so it syncs).
-    fn leave_for_good(&mut self, cx: &mut App) {
+    pub(crate) fn leave_for_good(&mut self, cx: &mut App) {
+        self.left = true;
+        self.drop_emptied_new_tabs(cx);
         let Some(cur) = self.current else { return };
         let renamed = self.finish_note(cx);
+        self.title_before_leaving(cx);
         // A blank note another window still shows stays: that window
         // removes it when it leaves.
-        let mut shown_elsewhere = false;
-        if let Some(me) = self.me {
-            crate::shared::for_other_windows(cx, me, |ws, _, _| shown_elsewhere |= ws.current == Some(cur));
-        }
+        let shown_elsewhere = self.other_windows_show(cx).contains(&cur);
         let dropped = self.shared.update(cx, |sh, cx| {
             cx.notify();
             copy_if_edited(&mut sh.library, cur, &self.editor.read(cx).core, &mut self.synced_rev, persistence::now());
             !shown_elsewhere && drop_if_left_blank(&mut sh.library, &mut sh.made_here, cur)
         });
+        self.take_given_titles(cx);
         // Nothing saves this window's note after this, or hands it on.
         if renamed {
             self.shared.update(cx, |sh, _| persistence::save_note(&mut sh.library, cur));
@@ -4041,6 +4886,7 @@ impl Workspace {
     pub(crate) fn flush_current(&mut self, cx: &mut Context<Self>) {
         self.save_current(cx);
         if let Some(cur) = self.current {
+            self.take_given_title(cur, cx);
             self.shared.update(cx, |sh, _| persistence::save_note(&mut sh.library, cur));
             self.say_unlinked(cx);
         }
@@ -4080,11 +4926,17 @@ impl Workspace {
         if let Some(id) = id {
             tree_moves::seen(self.lib(cx), id);
         }
+        // Another note than the one made from the new tab page.
+        if id.is_none() || self.new_tab.made != id {
+            self.new_tab = Default::default();
+        }
         let backlinks = shown_backlinks(self.lib(cx), id);
+        crate::kept_undo::leave(&self.shared, &self.editor, id, cx);
         self.editor.update(cx, |ed, cx| {
             ed.replace_doc(doc, cx);
             ed.backlinks = backlinks;
         });
+        crate::kept_undo::back(&self.shared, &self.editor, id, cx);
         self.synced_rev = self.editor.read(cx).core.revision();
     }
 
@@ -4096,9 +4948,76 @@ impl Workspace {
         self.editor.update(cx, |ed, cx| ed.finish_note(cx))
     }
 
-    pub(crate) fn refocus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let f = self.editor.read(cx).focus.clone();
-        window.focus(&f, cx);
+    /// The keys' place in what's in front of the note, the topmost first
+    /// (`render`'s order): a sheet, a panel or a list, then Settings, then
+    /// the search it was opened over.
+    pub(crate) fn over_the_note(&self, cx: &App) -> Option<FocusHandle> {
+        self.over_settings(cx)
+            .or_else(|| self.settings.open.then(|| self.settings.focus.clone()))
+            .or_else(|| self.search.open.then(|| self.search.keys_at(cx)))
+    }
+
+    /// The search was opened over Settings: it's drawn there.
+    fn search_in_front(&self) -> bool {
+        self.search.open && self.settings.open && self.search_over_settings
+    }
+
+    /// Before something opens: what's in front, and what in it has the keys.
+    pub(crate) fn front_keys(&self, window: &Window, cx: &App) -> Option<(FocusHandle, FocusHandle)> {
+        let top = self.over_the_note(cx)?;
+        let has = window.focused(cx).filter(|_| top.contains_focused(window, cx));
+        Some((top.clone(), has.unwrap_or(top)))
+    }
+
+    /// Once it's open, taking its keys at `mine`: if it opened behind what
+    /// was in front (`was`, `front_keys`), that keeps them.
+    pub(crate) fn keep_front(&mut self, was: Option<(FocusHandle, FocusHandle)>, mine: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((top, had)) = was
+            && top != *mine
+            && self.over_the_note(cx) == Some(top)
+        {
+            window.focus(&had, cx);
+        }
+    }
+
+    /// Of those, what's drawn over Settings.
+    fn over_settings(&self, cx: &App) -> Option<FocusHandle> {
+        self.packs
+            .keys(cx)
+            .or_else(|| self.tab_picker.as_ref().map(|p| p.keys_at(cx)))
+            .or_else(|| self.move_picker.as_ref().map(|p| p.keys_at(cx)))
+            .or_else(|| self.camera.as_ref().map(|c| c.focus.clone()))
+            .or_else(|| self.viewer.as_ref().map(|v| v.focus.clone()))
+            .or_else(|| (self.trash_rows.is_some() && crate::trash_ui::on()).then(|| self.trash_panel.focus.clone()))
+            .or_else(|| self.search_in_front().then(|| self.search.keys_at(cx)))
+    }
+
+    /// The keys back to the note, or to what's in front of it: the one
+    /// rule for whatever closes. With Settings open the note is out of
+    /// sight, and what's typed there would land unseen.
+    pub(crate) fn refocus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.over_the_note(cx) {
+            // A field in it that has them keeps them.
+            Some(f) if f.contains_focused(window, cx) => {}
+            Some(f) => window.focus(&f, cx),
+            None if self.keys_to_new_tab_title(window, cx) => {}
+            None => {
+                let f = self.editor.read(cx).focus.clone();
+                window.focus(&f, cx);
+            }
+        }
+    }
+
+    /// Settings from a key or a menu. Under an open sheet, that keeps the
+    /// keys.
+    pub(crate) fn show_settings(&mut self, section: Option<crate::settings_overlay::Section>, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_over_settings = false;
+        let typing = self.over_settings(cx).filter(|f| f.contains_focused(window, cx)).and_then(|_| window.focused(cx));
+        crate::settings_overlay::open_settings(self, section, window, cx);
+        match typing {
+            Some(field) => window.focus(&field, cx),
+            None => self.refocus_editor(window, cx),
+        }
     }
 
     /// After a structural change (add, delete, move, reorder, rename):
@@ -4106,6 +5025,7 @@ impl Workspace {
     /// marked dirty. Unchanged notes aren't read or written.
     pub(crate) fn persist_structure(&mut self, cx: &mut Context<Self>) {
         self.save_current(cx);
+        self.take_given_titles(cx);
         self.shared.update(cx, |sh, cx| { cx.notify(); persistence::save_changes(&mut sh.library) });
     }
 }
@@ -4130,18 +5050,49 @@ pub(crate) fn reply_blocks(md: &str) -> Vec<learning_skills_core::Block> {
     blocks
 }
 
-/// `reply_blocks`, with its SVGs drawn once it has ended (after its own
-/// pictures were made safe), and the drawn files the helper is yet to
-/// check.
-fn reply_blocks_drawn(md: &str, done: bool) -> (Vec<learning_skills_core::Block>, Vec<std::path::PathBuf>) {
-    let mut blocks = reply_blocks(md);
-    let drawn = crate::reply_pictures::draw_svgs(&mut blocks, done);
+/// `reply_blocks`, with its SVGs drawn (after its own pictures were made
+/// safe). While it's still being written (`writing`), an ```svg block whose
+/// closing fence hasn't come is shown as being drawn; one cut off there is
+/// code. `caret`: the caret at its end.
+fn reply_blocks_drawn(md: &str, writing: bool, caret: bool) -> (Vec<learning_skills_core::Block>, crate::reply_pictures::Drawn) {
+    use crate::reply_svg::End;
+    const CARET: &str = crate::ai_mark::CARET;
+    if !caret && !writing {
+        let mut blocks = reply_blocks(md);
+        let drawn = crate::reply_pictures::draw_svgs(&mut blocks, None);
+        return (blocks, drawn);
+    }
+    let text = md.trim_end();
+    let with = |s: String| if caret { reply_blocks(&s) } else { reply_blocks(text) };
+    // Without a fence nothing below can be: read once.
+    let fenced = writing && (text.contains("```") || text.contains("~~~"));
+    let mut open = None;
+    let mut blocks = if !fenced {
+        with(format!("{text}{CARET}"))
+    } else {
+        let own = reply_blocks(text);
+        match crate::reply_svg::end_of(text, &own) {
+            End::InSvg(id) => {
+                open = Some(id);
+                own
+            }
+            // The caret would undo the closing fence.
+            End::AfterFence => with(format!("{text}\n\n{CARET}")),
+            End::HalfFence(at) => reply_blocks(&format!("{}{}", &text[..at], if caret { CARET } else { "" })),
+            End::Text => with(format!("{text}{CARET}")),
+        }
+    };
+    let drawn = crate::reply_pictures::draw_svgs(&mut blocks, open);
     (blocks, drawn)
 }
 
-/// The notes linking to the note shown (none when there's none).
+/// The notes linking to the note shown, each once (none when there's none).
 pub(crate) fn shown_backlinks(lib: &Library, id: Option<DocId>) -> Vec<crate::editor::wikilink::Backlink> {
-    id.map(|id| crate::editor::wikilink::backlinks(lib, id)).unwrap_or_default()
+    let mut out = id.map(|id| crate::editor::wikilink::backlinks(lib, id)).unwrap_or_default();
+    // Each note once, by its first block that links here (a note's own
+    // blocks come together, in their order).
+    out.dedup_by_key(|b| b.doc);
+    out
 }
 
 /// How far a new window sits below and right of the one it came from.
@@ -4156,10 +5107,12 @@ pub(crate) fn copy_if_edited(lib: &mut Library, id: DocId, core: &learning_skill
         return false;
     }
     *synced = core.revision();
+    // Undone to before the note was made (`new_tab`): made when it was.
+    let made = lib.get(id).map(|d| d.created_at).filter(|&t| t != 0);
     lib.set_doc(id, core.doc.clone());
     if let Some(d) = lib.get_mut(id) {
         if d.created_at == 0 {
-            d.created_at = now_ts;
+            d.created_at = made.unwrap_or(now_ts);
         }
         d.modified_at = now_ts;
     }
@@ -4187,6 +5140,11 @@ pub(crate) fn prompt_note(uid: &str, lib: &Library) -> Option<PromptNote> {
     Some(crate::ai_lock::open_note_now(lib, Some(id)))
 }
 
+/// For every AI: how to draw in an answer (`reply_pictures`). Short, as
+/// small models on this Mac have little room.
+const DRAW_IN_ANSWER: &str = "Only when a drawing explains it better than words, put one ```svg block in your answer: \
+    a viewBox and no width or height, currentColor for lines and text, fill=\"none\" on outlines, stroke-width 2 or more, system fonts, no files, links or scripts.";
+
 pub(crate) fn compose_prompt(note: Option<&PromptNote>, screen: Option<&str>, user_msg: &str, mode: PromptMode) -> String {
     let mut out = String::new();
     let open = note.unwrap_or(&crate::ai_lock::OpenNote::None);
@@ -4199,13 +5157,18 @@ pub(crate) fn compose_prompt(note: Option<&PromptNote>, screen: Option<&str>, us
     };
     let PromptMode::Fresh { history, web } = mode;
     let (and_web, not_web) = if web { (", and WebSearch and WebFetch for the web", "") } else { ("", "WebSearch, ") };
+    // Only asked for with "Search the web" off: the tools say where it is.
+    let real_one = if web { ", or a real one (a map, a painting, a photo) would explain it better than a drawing" } else { "" };
     out.push_str(&format!(
-        "You are the in-app assistant for Robora, a local Rust notes app. \
-         The ONLY tools you may use are the `mcp__learning-skills-app__*` tools (list_notes, read_note, write_note, append_to_note, insert_after_block, replace_block, create_note, delete_note, search, view_image, add_page, add_svg){and_web}. \
+        "You are the in-app assistant for Limaci, a local Rust notes app. \
+         The ONLY tools you may use are the `mcp__learning-skills-app__*` tools (list_notes, read_note, write_note, append_to_note, insert_after_block, replace_block, create_note, delete_note, search, practice_history, run_command, view_image, add_page, add_svg, find_pictures, add_web_picture){and_web}. \
          For a small change (a line added, a paragraph reworded or removed) use append_to_note, insert_after_block or replace_block, not write_note, which replaces the whole body; block ids come from read_note with `blocks: true`. \
          Pictures in a note (`![](...)` in its markdown) are not text you can read: when they matter, look at them with view_image. \
-         To draw a picture into a note (a figure series, a diagram), use add_svg, look at the drawing it shows you, and fix it if needed. \
-         When trying something out would explain it better than words or a still picture, make a small interactive page with add_page. \
+         {DRAW_IN_ANSWER} \
+         Use add_svg only when the user asks to have a drawing in a note; look at the drawing it shows you, and fix it if needed. \
+         When the user wants a picture in a note{real_one}, use find_pictures, then add_web_picture with the one that fits. \
+         When trying something out would explain it better than words or a still picture, make an interactive page with add_page. \
+         When the user asks for practice problems, for feedback on one, or what practice is still open, call practice_history first and do as its description says; don't call it otherwise. \
          Do NOT use Bash, Read, Write, Edit, {not_web}Task, or any other built-in tool — they are off-limits for this app. \
          Do NOT touch the SQLite file directly. Do NOT use Apple Notes, Obsidian, or any other MCP source. \
          Some notes are locked from you: you won't see them. A link to a note you can't see, or to one that isn't there, shows as `[[link not shown N]]`; keep those exactly as they are when you write a note. Notes marked hands-off can be read but not changed. Deleting always asks the user first, in the app.\n\n",
@@ -4221,7 +5184,45 @@ pub(crate) fn compose_prompt(note: Option<&PromptNote>, screen: Option<&str>, us
              Say where a fact comes from, with a link to the page.\n\n",
         );
     }
+    out.push_str(crate::ai_instructions::CHAT_AND_NOTE);
+    out.push_str(crate::break_skill::RULE);
+    out.push_str(&crate::ai_tools::prompt_line());
+    out.push_str(crate::past_chats::prompt_line());
     screen_line(&mut out);
+    out.push_str(&current_note(open));
+    if let Some(h) = history {
+        out.push_str(&h);
+    }
+    out.push_str("User message:\n");
+    out.push_str(user_msg);
+    out
+}
+
+/// Said with a question about a note that isn't the one on screen any more.
+const ELSEWHERE: &str = "(The user is looking at another note by now. This is about the current note named above: change it by its id, not with a run_command that edits where the cursor is.)";
+
+/// The same, asked with no note open.
+const NONE_THEN: &str = "(The user has opened a note since, but this was said with none open: it isn't about that one. If it needs a note, ask which one.)";
+
+/// What Live's Claude is told with `user_msg` when another note is open
+/// than the one it knows as the current one.
+fn another_note_open(note: Option<&PromptNote>, screen: Option<&str>, user_msg: &str) -> String {
+    let mut out = String::from("# The open note changed\n\nWhat was said before about the current note no longer counts.\n\n");
+    if let Some(s) = screen {
+        out.push_str(&format!("# On screen now (get_context, short): {s}\n\n"));
+    }
+    match note.unwrap_or(&crate::ai_lock::OpenNote::None) {
+        crate::ai_lock::OpenNote::None => out.push_str("No note was open when this was said: if the user says \"this note\", ask which one.\n\n"),
+        open => out.push_str(&current_note(open)),
+    }
+    out.push_str("User message:\n");
+    out.push_str(user_msg);
+    out
+}
+
+/// The open note, as a prompt says it.
+fn current_note(open: &PromptNote) -> String {
+    let mut out = String::new();
     match open {
         crate::ai_lock::OpenNote::Shown { id, slug, title, markdown } => {
             out.push_str(&format!(
@@ -4229,8 +5230,8 @@ pub(crate) fn compose_prompt(note: Option<&PromptNote>, screen: Option<&str>, us
                  - id: {}\n\
                  - slug: {}\n\
                  - title: {}\n\n\
-                 When the user says \"this note\" or \"the current note\", target id `{}` (slug `{}`). \
-                 Pass that id or slug to read_note / write_note / create_note's parent — do not search by title.\n\n\
+                 When the user says \"this note\" or \"the current note\", target `id:{}` (slug `{}`). \
+                 Pass that, as it is, to read_note / write_note / create_note's parent — do not search by title.\n\n\
                  ## Current body (markdown)\n\n",
                 id.0, slug, title, id.0, slug
             ));
@@ -4240,12 +5241,17 @@ pub(crate) fn compose_prompt(note: Option<&PromptNote>, screen: Option<&str>, us
         crate::ai_lock::OpenNote::Locked => out.push_str(&format!("{}\n\n", crate::ai_lock::LOCKED_OPEN)),
         crate::ai_lock::OpenNote::None => {}
     }
-    if let Some(h) = history {
-        out.push_str(&h);
-    }
-    out.push_str("User message:\n");
-    out.push_str(user_msg);
     out
+}
+
+/// An utterance to Live's Claude. It answers them all in one session, so
+/// each begins what `emptying` measures anew (but not words said while a
+/// question of the last one is open).
+fn live_says(session: &crate::live::LiveSession, words: &str) {
+    if !crate::ai_ask::asking() {
+        crate::emptying::forget(session.turn());
+    }
+    session.send_user(words);
 }
 
 /// Short, direct system prompt for Ollama models. Long Claude-style
@@ -4253,24 +5259,51 @@ pub(crate) fn compose_prompt(note: Option<&PromptNote>, screen: Option<&str>, us
 /// using tools. Includes the current note body inline so the model can
 /// answer "summarize this" / "what's this about" without a tool round-trip.
 pub(crate) fn compose_ollama_prompt(note: Option<&PromptNote>) -> String {
+    ollama_prompt(note, true)
+}
+
+/// The same for a model on this Mac, its rules without the note's id: it
+/// needn't read them again for another note (`tool_words::note_last`).
+pub(crate) fn compose_local_prompt(note: Option<&PromptNote>) -> String {
+    ollama_prompt(note, false)
+}
+
+fn ollama_prompt(note: Option<&PromptNote>, named: bool) -> String {
     let (current_id, current_slug, current_title, current_body) = match note.unwrap_or(&crate::ai_lock::OpenNote::None) {
         crate::ai_lock::OpenNote::Shown { id, slug, title, markdown } => (id.0.to_string(), slug.clone(), title.clone(), markdown.clone()),
         crate::ai_lock::OpenNote::Locked => ("-".into(), "-".into(), "(locked)".into(), crate::ai_lock::LOCKED_OPEN.to_string()),
         crate::ai_lock::OpenNote::None => ("-".into(), "-".into(), "(none)".into(), String::new()),
     };
+    let break_skill = crate::break_skill::RULE;
+    let chat_and_note = crate::ai_instructions::CHAT_AND_NOTE;
+    let switched_off = crate::ai_tools::prompt_line() + crate::past_chats::prompt_line();
+    let (it_is, its_id) = if named {
+        (format!("is `id:{current_id}`"), format!("`id:{current_id}`"))
+    } else {
+        ("has its id under \"Current note\"; write it as `id:` and that number".into(), "the current note's id".to_string())
+    };
     format!(
-        "You are a notes assistant for the user's local Robora app.\n\n\
+        "You are a notes assistant for the user's local Limaci app.\n\n\
          Rules:\n\
          1. When the user says \"this note\", \"the current note\", or refers to its contents, \
             the answer is the note shown below under \"Current note\". You already have the full body — \
             answer directly, do NOT ask for an id.\n\
-         2. If and only if the user asks about OTHER notes, call a tool:\n\
+         2. To change a note, call a tool; never only say what you would write:\n\
+            - Add to a note → `append_to_note` (the current note {it_is})\n\
+            - Rewrite a whole note → `write_note`\n\
+            - Make a new note → `create_note`\n\
+         3. Only if the user asks about OTHER notes, look them up:\n\
             - What notes do I have? → `list_notes`\n\
             - Tell me about note X by title → first `search`, then `read_note` with the slug you found\n\
-            - Change / add to a note → `write_note` (for the current note use id `{current_id}`, slug `{current_slug}`)\n\
-            - Make a new note → `create_note`\n\n\
+         4. When the user asks for practice problems, for feedback on one, or what practice is still open → first `practice_history` with note {its_id} \
+            (or the note they name), then do as its description says\n\
+         5. {DRAW_IN_ANSWER} `add_svg` only when the user asks for a drawing in a note\n\
+         6. When the user wants a real picture in a note (a map, a painting, a photo) → `find_pictures`, then `add_web_picture` with the one that fits\n\n\
          Never guess content. Never invent slugs. Never ask the user for an id or slug — \
          you have them below, or get them from `list_notes`/`search`.\n\n\
+         {chat_and_note}\
+         {break_skill}\
+         {switched_off}\
          === Current note ===\n\
          id: {current_id}\n\
          slug: {current_slug}\n\
@@ -4293,7 +5326,9 @@ impl Workspace {
     /// (`save_health`); `then` (the quit, the close) runs unless he
     /// cancels, never silently over a loss.
     pub(crate) fn before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Window, &mut App) + 'static) {
+        self.name_before_leaving(Goes::App, window, cx);
         self.flush_current(cx);
+        self.take_given_titles(cx);
         self.shared.update(cx, |sh, _| persistence::save_changes(&mut sh.library));
         if !crate::save_health::must_ask_before_quitting(self.lib(cx).is_clean()) {
             then(window, cx);
@@ -4301,12 +5336,15 @@ impl Workspace {
         }
         use crate::save_health::{CANCEL, KEEP, QUIT_QUESTION, QUIT_WITHOUT};
         let buttons = [gpui::PromptButton::new(KEEP), gpui::PromptButton::new(QUIT_WITHOUT), gpui::PromptButton::new(CANCEL)];
+        // ⌘Q may come from another window, a page's: not hidden behind it.
+        window.activate_window();
         let answer = window.prompt(PromptLevel::Warning, QUIT_QUESTION, Some(crate::save_health::KEEP_DETAIL), &buttons, cx);
         cx.spawn_in(window, async move |ws, cx| {
             let Ok(i) = answer.await else { return };
             // Read by its label, so a change of order can't change what it means.
             match buttons.get(i).map(|b| b.label().to_string()).as_deref() {
                 Some(QUIT_WITHOUT) => {
+                    let _ = ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| sh.quit_without = true));
                     let _ = cx.update(|window, cx| then(window, cx));
                 }
                 Some(KEEP) => {
@@ -4318,13 +5356,17 @@ impl Workspace {
                         let _ = ws.update(cx, |ws, cx| {
                             ws.say_save_health(cx);
                             ws.editor.update(cx, |ed, cx| ed.show_notice_over_failure(crate::save_health::NOTHING_TO_KEEP.into(), cx));
+                            ws.say_titles_dropped(cx);
                         });
                         return;
                     };
                     let dir = dirs::document_dir().or_else(dirs::home_dir).unwrap_or_default();
-                    let Ok(picked) = cx.update(|_, cx| cx.prompt_for_new_path(&dir, Some("Robora unsaved changes.md"))) else { return };
+                    let Ok(picked) = cx.update(|_, cx| cx.prompt_for_new_path(&dir, Some("Limaci unsaved changes.md"))) else { return };
                     // Cancelled in the panel: nothing quits.
-                    let Ok(Ok(Some(path))) = picked.await else { return };
+                    let Ok(Ok(Some(path))) = picked.await else {
+                        let _ = ws.update(cx, |ws, cx| ws.say_titles_dropped(cx));
+                        return;
+                    };
                     match crate::save_health::keep_as_file(&path, &md) {
                         Ok(()) => {
                             let _ = cx.update(|window, cx| then(window, cx));
@@ -4335,11 +5377,14 @@ impl Workspace {
                             let _ = ws.update(cx, |ws, cx| {
                                 ws.say_save_health(cx);
                                 ws.editor.update(cx, |ed, cx| ed.show_notice_over_failure(format!("Not kept: {e} Nothing was quit."), cx));
+                                ws.say_titles_dropped(cx);
                             });
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    let _ = ws.update(cx, |ws, cx| ws.say_titles_dropped(cx));
+                }
             }
         })
         .detach();
@@ -4347,7 +5392,7 @@ impl Workspace {
 
     /// A failed save is said (and its retries run) until a save works;
     /// then "Saved." (`save_health`).
-    fn say_save_health(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn say_save_health(&mut self, cx: &mut Context<Self>) {
         let state = persistence::save_state();
         if state == self.save_seen {
             return;
@@ -4364,6 +5409,7 @@ impl Workspace {
                     cx.background_executor().timer(crate::save_health::RETRY).await;
                     let again = ws.update(cx, |ws, cx| {
                         ws.flush_current(cx);
+                        ws.take_given_titles(cx);
                         ws.shared.update(cx, |sh, _| persistence::save_changes(&mut sh.library));
                         let failing = persistence::save_failure().is_some();
                         // Said now, not at the next draw (which drops this task
@@ -4397,29 +5443,32 @@ impl Render for Workspace {
         self.say_unlinked(cx);
         // Tabs follow the note shown, however it was opened.
         self.sync_tabs(cx);
+        self.mic_words_in_field(cx);
         // The window's title is its note's (the Window menu, Mission Control).
-        let title = self.current.and_then(|id| self.lib(cx).get(id)).map(|d| d.title.text.trim()).filter(|t| !t.is_empty()).unwrap_or("Untitled");
+        let unnamed = if self.shows_new_tab(cx) { "New tab" } else { "Untitled" };
+        let title = self.current.and_then(|id| self.lib(cx).get(id)).map(|d| d.title.text.trim()).filter(|t| !t.is_empty()).unwrap_or(unnamed);
         // A throwaway run says so, so a screenshot can't pass for the real app.
         let title = crate::sandbox::title(title);
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title;
         }
+        if !self.focused_once {
+            self.focused_once = true;
+            self.refocus_editor(window, cx);
+        }
+        self.settle_narrow(window, cx);
         // The View menu says "Hide" for what's open.
         let shown = crate::Shown {
-            sidebar: self.sidebar_open,
-            agent: self.agent_open,
-            subtree: self.subtree_open,
-            study: self.sidebar_open && self.sidebar_tab == crate::sidebar::SidebarTab::Study,
+            sidebar: self.sidebar_shown(),
+            agent: self.fit().ai,
+            subtree: self.fit().list,
             trash: crate::trash_ui::on(),
+            packs: crate::packs_ui::find_packs_on(cx),
         };
         if self.menus_shown != Some(shown) {
             self.menus_shown = Some(shown);
             cx.defer(move |cx| cx.set_menus(crate::menus(shown)));
-        }
-        if !self.focused_once {
-            self.focused_once = true;
-            self.refocus_editor(window, cx);
         }
         // The editor's index of notes, when they changed.
         let key = (self.lib(cx).revision(), self.lib(cx).len(), self.current);
@@ -4440,8 +5489,10 @@ impl Render for Workspace {
         if let Some((doc, block)) = self.pending_backlink.take() {
             self.open_backlink(doc, block, window, cx);
         }
+        self.drop_hidden_picks(cx);
         if let Some(uid) = self.pending_restore.take() {
-            self.restore_deleted(&uid, window, cx);
+            let uids = self.deleted_with(uid);
+            self.restore_all_deleted(&uids, window, cx);
             self.editor.update(cx, |ed, cx| ed.show_waiting_if_idle(cx));
         }
         if let Some((key, at)) = self.pending_menu.take() {
@@ -4455,18 +5506,24 @@ impl Render for Workspace {
             }
         }
         crate::tree_drag::project_drag(self, window, cx);
+        self.see_over_ai(cx);
         // The drag marks, from where the panels were last drawn: before
         // they're cleared to measure themselves again.
         let drag_marks = crate::tree_drag::drag_overlay(self, cx);
         let tab_mark = crate::tree_drag::tab_drag_overlay(self, cx);
         let strips = panes::title_strips(self, cx);
-        // The AI panel's header, in the title row above the panel.
-        let ai_head = self.agent_open.then(|| crate::ai_panel_header::header(self, cx));
         // The panels measure themselves again as this frame paints; one
         // that isn't shown is no drop zone.
         self.drop_zones.clear();
-        if let Some((id, text)) = self.pending_ask_selection.take() {
+        if let Some((id, text, write)) = self.pending_ask_selection.take() {
+            let before = self.asking_about.len();
             self.ask_about_selection(id, text, window, cx);
+            if write && self.asking_about.len() > before {
+                self.agent_keys_to_field(window, cx);
+            }
+        }
+        if let Some((id, file, name)) = self.pending_ask_picture.take() {
+            self.ask_about_picture(id, file, name, window, cx);
         }
         // As its menu item runs it, from the catalog (`run_command`).
         if let Some((id, arg)) = self.pending_command.take() {
@@ -4483,6 +5540,9 @@ impl Render for Workspace {
             let id = self.create_doc(Some(parent), window, cx);
             self.naming_new = Some(id);
         }
+        if let Some((src, back)) = self.viewer_next.take() {
+            cx.defer_in(window, move |ws, window, cx| ws.open_viewer(src, back, window, cx));
+        }
         // "Take photo" from the slash menu.
         if self.editor.update(cx, |ed, _| std::mem::take(&mut ed.pending_photo)) {
             self.open_camera(window, cx);
@@ -4496,15 +5556,29 @@ impl Render for Workspace {
         }
         self.drop_gone_clips(cx);
         self.mark_recording(cx);
-        if self.agent_open {
+        if self.fit().ai {
+            self.follow_from_the_end();
             self.sync_reply_views(cx);
+            self.mark_found(cx);
+        } else {
+            self.sent.land();
         }
-        let agent_width = self.agent_width_in(window);
-        let sidebar_open = self.sidebar_open;
-        let subtree_open = self.subtree_open;
-        let agent_open = self.agent_open;
+        let agent_width = self.agent_width_in();
+        // What fits of what's open (`narrow`).
+        let fit = self.fit();
+        let (sidebar_open, subtree_open, agent_open) = (fit.sidebar, fit.list, fit.ai);
+        let ai_alone = fit.alone == Some(Front::Ai);
         let live_on = self.live_on;
         let right_open = subtree_open;
+        let said = if fit.alone.is_none() { self.said_pane(window, cx) } else { None };
+        let ai_lone = said.is_some() || fit.alone.is_some();
+        let dividers = crate::divider::all(self, sidebar_open.then(|| self.sidebar_w()), agent_open.then_some(agent_width), right_open.then(|| self.right_w()), agent_open || said.is_none(), cx);
+        let lines = crate::flat::lines(self, sidebar_open.then(|| self.sidebar_w()), agent_open.then_some(agent_width), right_open.then(|| self.right_w()));
+        let list_w = if right_open && fit.alone.is_none() { self.right_w() } else { 0. };
+        // (The list alone is the title row's own ground.)
+        let title_line = crate::flat::title_line(if sidebar_open { self.sidebar_w() } else { 0. }, list_w).filter(|_| fit.alone != Some(Front::List));
+        // In the flat layout the AI panel's header is over it, in the title row.
+        let ai_head = (crate::flat::on() && agent_open).then(|| crate::ai_panel_header::header(self, cx));
         // The top row's tabs, and the view header on top of the editor.
         let shown = header_middle(&self.tabs);
         // The note's title scrolls with it: each group's editor draws its
@@ -4553,6 +5627,8 @@ impl Render for Workspace {
             .bg(theme::window_surface())
             .text_color(color::foreground())
             .key_context("Workspace")
+            // Someone is there (`live_paid`).
+            .capture_any_mouse_down(cx.listener(|ws, _, _, _| ws.live_unattended = 0))
             // A started row drag holds the keys here, so Escape cancels it
             // from either panel. An empty box: a press anywhere else never
             // focuses it (an element that tracks focus takes it when pressed).
@@ -4588,11 +5664,10 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, a: &AskAboutNote, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &MoveNoteTo, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &DeleteNote, window, cx| ws.run_action(a, window, cx)))
+            .on_action(cx.listener(|ws, a: &PrintNote, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &NewDoc, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &ToggleSidebar, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &ToggleSubtree, window, cx| ws.run_action(a, window, cx)))
-            .on_action(cx.listener(|ws, a: &ToggleStudy, window, cx| ws.run_action(a, window, cx)))
-            .on_action(cx.listener(|ws, a: &ToggleStudySession, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &ToggleAgent, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &crate::editor::vim::ToggleVim, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &ToggleLive, window, cx| ws.run_action(a, window, cx)))
@@ -4602,13 +5677,17 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, a: &SidebarFold, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &SidebarUnfold, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &NavBack, window, cx| ws.run_action(a, window, cx)))
-            .on_action(cx.listener(|ws, _: &BackKeyMoved, _, cx| ws.back_key_moved(cx)))
             .on_action(cx.listener(|ws, a: &NewTab, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &CloseTab, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &CloseWindow, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &NewWindow, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &FindPacks, window, cx| ws.run_action(a, window, cx)))
-            .on_action(cx.listener(|ws, _: &crate::md_import::ImportMarkdown, _, cx| ws.pick_markdown(cx)))
+            .on_action(cx.listener(|ws, _: &crate::md_import::ImportMarkdown, _, cx| {
+                // As `run_action`: nothing out of sight.
+                if ws.packs.welcome.is_none() {
+                    ws.pick_markdown(cx);
+                }
+            }))
             .on_action(cx.listener(|ws, a: &ReopenClosedTab, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &NextTab, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &PreviousTab, window, cx| ws.run_action(a, window, cx)))
@@ -4628,11 +5707,21 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, a: &TreePrevious, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &OpenSearch, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &crate::settings_overlay::OpenSettings, window, cx| ws.run_action(a, window, cx)))
+            .on_action(cx.listener(|ws, _: &crate::settings_overlay::OpenPrivacy, window, cx| {
+                // From the search's preview: it would stay open underneath,
+                // with the keys going to the note behind it.
+                if ws.search.open {
+                    crate::search_overlay::close_search(ws, window, cx);
+                }
+                ws.show_settings(Some(crate::settings_overlay::Section::Privacy), window, cx)
+            }))
             .on_action(cx.listener(|ws, a: &crate::SendFeedback, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &crate::About, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &crate::settings_overlay::OpenShortcuts, window, cx| ws.run_action(a, window, cx)))
+            .on_action(cx.listener(|ws, a: &crate::settings_overlay::OpenHelp, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &UndoAiAction, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &StopAi, window, cx| ws.run_action(a, window, cx)))
+            .on_action(cx.listener(|ws, a: &NewNoteUnder, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &NewChat, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &QuizOutLoud, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, a: &PushToTalk, window, cx| ws.run_action(a, window, cx)))
@@ -4642,7 +5731,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, a: &crate::trash_panel::OpenDeletedNotes, window, cx| ws.run_action(a, window, cx)))
             .on_action(cx.listener(|ws, _: &StopAiOnEscape, window, cx| ws.stop_ai_on_escape(window, cx)))
             .child(title_bar(
-                sidebar_open.then(|| self.sidebar_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)),
+                sidebar_open.then(|| self.sidebar_w()),
+                self.sidebar_over(),
                 crate::tree_drag::track(
                     div()
                         .id("tab-area")
@@ -4654,7 +5744,9 @@ impl Render for Workspace {
                         .flex()
                         // Ink: the row over the note is the page's colour.
                         .when_some(theme::title_surface(), |d, c| d.bg(c))
-                        .px(px(TAB_AREA_PAD))
+                        .px(px(tab_area_pad()))
+                        // Flat: the first tab 16 from the sidebar's button.
+                        .when(crate::flat::on() && !sidebar_open, |d| d.ml(px(-4.)))
                         // One pane: its tabs here. More: each group's strip,
                         // above its own column.
                         .children(strips)
@@ -4684,11 +5776,15 @@ impl Render for Workspace {
                     cx,
                 )
                 .into_any_element(),
-                if agent_open { agent_width } else { 0. } + if right_open { self.right_w() } else { 0. },
-                ai_head.map(|h| (h, agent_width, !right_open)),
-                self.sh(cx).active_session
-                    .as_ref()
-                    .map(|a| (a.paused_at.is_none(), a.elapsed(persistence::now()))),
+                match fit.alone {
+                    Some(_) => 0.,
+                    None => (if agent_open { agent_width + crate::design::shape::sheet_gap() } else { 0. }) + (if right_open { self.right_w() } else { 0. }),
+                },
+                list_w,
+                title_line,
+                ai_alone,
+                ai_head,
+                agent_open,
                 subtree_open,
                 live_on,
                 self.sh(cx).phone_hub.is_some() || self.phone_panel,
@@ -4696,40 +5792,72 @@ impl Render for Workspace {
             ))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .when(sidebar_open, |d| d.child(sidebar::render(self, window, cx)))
-                    .child(
+                    .when(fit.alone.is_none(), |d| d.child(
                         // A note dragged from either sidebar opens here
                         // (`tree_drag`).
-                        crate::tree_drag::track(div().id("editor-area"), cx)
+                        // A sheet on the window's ground: up to the sidebar's
+                        // edge, the ground free at its other sides.
+                        div()
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .flex()
-                            .flex_col()
-                            .bg(color::background())
-                            // The note's left edge casts a faint shade over
-                            // the sidebar, so the two read as layers with no
-                            // line between them (Quiet's note plane).
-                            .shadow(crate::design::shadow::plane())
-                            // The panes, each with its view header and editor.
-                            .child(panes::render_area(self, shown.view_header, cx)),
-                    )
-                    .when(agent_open, |d| d.child(agent_panel::render(self, agent_width, window, cx)))
-                    .when(right_open, |d| d.child(right_column(self, window, cx))),
+                            .pr(px(crate::design::shape::sheet_gap()))
+                            .pb(px(crate::design::shape::sheet_gap()))
+                            .when(!sidebar_open, |d| d.pl(px(crate::design::shape::sheet_gap())))
+                            .child(
+                                crate::tree_drag::track(div().id("editor-area").debug_selector(|| "note-sheet".into()), cx)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .bg(color::background())
+                                    .rounded(px(crate::design::shape::sheet_r()))
+                                    .shadow(crate::design::shadow::page())
+                                    // The panes, each with its view header and editor.
+                                    .child(panes::render_area(self, shown.view_header, cx)),
+                            ),
+                    ))
+                    .children(said)
+                    .when(agent_open, |d| {
+                        // The AI's sheet, the ground free at its sides: before
+                        // it that's the note sheet's own gap, where it's there.
+                        let gap = px(crate::design::shape::sheet_gap());
+                        // Beside the list it reaches up into the title row.
+                        let up = px(self.ai_top() - HEADER_H);
+                        let left = if ai_lone { gap } else { px(0.) };
+                        d.child(
+                            div().relative().flex_none().h_full().w(left + px(agent_width) + gap).child(
+                                div().absolute().top(up).bottom(gap).left(left).w(px(agent_width)).child(agent_panel::render(self, agent_width, window, cx)),
+                            ),
+                        )
+                    })
+                    .when(right_open, |d| d.child(right_column(self, window, cx)))
+                    .children(lines)
+                    .children(dividers),
             )
-            .when(self.search.open, |d| d.child(crate::search_overlay::render(self, window, cx)))
+            .children(self.sidebar_overlay(window, cx))
+            .when(self.search.open && !self.search_in_front(), |d| d.child(crate::search_overlay::render(self, window, cx)))
             .when(self.settings.open, |d| d.child(crate::settings_overlay::render(self, window, cx)))
+            // A click on or beside what's over Settings is its own: it
+            // doesn't close Settings too, or press what's there.
+            .when(self.settings.open && self.over_settings(cx).is_some(), |d| d.child(div().absolute().inset_0().occlude()))
+            .when(self.search_in_front(), |d| d.child(crate::search_overlay::render(self, window, cx)))
             .children(crate::trash_panel::render(self, window, cx))
+            .children(crate::picture_viewer::render(self, window, cx))
             .when(self.camera.is_some(), |d| d.child(crate::camera_overlay::render(self, cx)))
             .children(crate::sidebar::row_menu_overlay(self, cx))
             .children(crate::editor::link_preview::panel(window, cx))
             .children(crate::move_picker::render(self, window, cx))
             .children(crate::tab_picker::render(self, window, cx))
             .children(crate::packs_ui::render(self, window, cx))
-            .children(crate::phone::render(self, cx))
+            .children(crate::phone::render(self, window, cx))
             .children(drag_marks)
             .children(tab_mark)
             // A dragged tab: where it would go, as it moves; gone at the release.
@@ -4746,10 +5874,11 @@ impl Render for Workspace {
                 }
             }))
             .children(panes::drag_overlay(self, cx))
-            // A mic that's on is always shown.
+            // A mic that's on is always shown (the AI panel's own: there).
             .children(crate::voice_commands::pill(self, cx))
             .children(crate::export_pdf::bar(self, cx))
             .children(crate::speech_model::card(self, cx))
+            .children(crate::sandbox::BUILT_AS.map(|_| crate::sandbox::mark()))
             // `LSKILLS_FRAME_LOG`, `LSKILLS_SCROLL_TRACE`: painted last, so
             // it ends the frame's time.
             .when(crate::frame_log::on() || crate::scroll_trace::on(), |d| {
@@ -4782,6 +5911,10 @@ impl Render for Workspace {
 /// it's renamed, so the note under it doesn't move as it's clicked into.
 const TITLE_SIZE: f32 = 28.;
 const TITLE_LINE: f32 = 36.;
+/// Above and under the title, and the whole row of a one-line title.
+const TITLE_ABOVE: f32 = 24.;
+const TITLE_UNDER: f32 = 2.;
+const TITLE_ROW_H: f32 = TITLE_ABOVE + TITLE_LINE + TITLE_UNDER;
 
 /// The title row of the editor `editor`: the note of the group it's in
 /// (the focused group's editor is `ws.editor`; the others are parked).
@@ -4795,19 +5928,21 @@ fn editor_note(ws: &Workspace, editor: gpui::EntityId) -> Option<DocId> {
 
 fn editor_title_row(ws: &Workspace, editor: gpui::EntityId, spell: &crate::editor::TitleSpell, cx: &mut Context<Workspace>) -> AnyElement {
     let focused = ws.editor.entity_id() == editor;
-    let parked = if focused { None } else { ws.panes.parked.iter().find(|(_, p)| p.editor.entity_id() == editor).map(|(&pane, p)| (pane, p.current)) };
-    let Some(id) = (if focused { ws.current } else { parked.and_then(|(_, c)| c) }) else {
+    let parked = if focused { None } else { ws.panes.parked.iter().find(|(_, p)| p.editor.entity_id() == editor).map(|(&pane, p)| (pane, p.current, &p.new_tab)) };
+    let (current, page) = parked.map_or((ws.current, &ws.new_tab), |(_, c, page)| (c, page));
+    let Some(id) = current.or(page.open.then_some(crate::tabs::NEW_TAB)) else {
         return div().into_any_element();
     };
-    let pane = parked.map(|(pane, _)| pane);
+    let fresh = current.is_none() || page.made == current;
+    let pane = parked.map(|(pane, ..)| pane);
     let row = div()
         .w_full()
         .px(px(32.))
-        .pt(px(24.))
-        .pb(px(8.));
+        .pt(px(TITLE_ABOVE))
+        .pb(px(TITLE_UNDER));
     // The rename field shows in the focused group only (the one renaming).
     if focused && ws.renaming == Some(id) && ws.rename_slot.is_none() {
-        return row
+        return new_tab::title_keys(ws, row, cx)
             .child(
                 div()
                     .text_size(px(TITLE_SIZE))
@@ -4829,11 +5964,11 @@ fn editor_title_row(ws: &Workspace, editor: gpui::EntityId, spell: &crate::edito
         ..Default::default()
     };
     let marks = if is_empty { vec![] } else { spell.marks_for(&raw) };
-    let shown = if is_empty { "Untitled".to_string() } else { raw };
+    let shown = if is_empty { if fresh { "New note" } else { "Untitled" }.to_string() } else { raw };
     let text = StyledText::new(shown).with_highlights(marks.into_iter().map(|r| (r, wavy)));
     spell.set_layout(text.layout().clone());
     let color = if is_empty {
-        color::muted_foreground()
+        color::quiet_line()
     } else {
         color::page_text()
     };
@@ -4865,14 +6000,13 @@ pub(crate) fn next_provider(p: Provider) -> Provider {
         Provider::Ollama => Provider::Local,
         Provider::Local => Provider::Claude,
         Provider::Nobody => Provider::Local,
-        #[cfg(feature = "openrouter")]
         Provider::OpenRouter => Provider::Claude,
     }
 }
 
 /// Switched to `to`, named `to_name`; the HTTP history cleared. A chat with
 /// lines since its last lock is told, once, where they go now; an empty
-/// one keeps its empty state (the line, help and starter prompts).
+/// one keeps its empty state (the line and help).
 pub(crate) fn switch_provider(provider: &mut Provider, to: Provider, to_name: &str, ollama_history: &mut Vec<serde_json::Value>, chat: &mut Vec<agent_panel::Line>, since_cut: usize) {
     if *provider == to {
         return;
@@ -4885,7 +6019,8 @@ pub(crate) fn switch_provider(provider: &mut Provider, to: Provider, to_name: &s
     }
 }
 
-/// What a switch says in a chat that has lines.
+/// What a switch says in a chat that has lines: for the phone. The Mac has
+/// the notice above the message field (`chat_lines`) and doesn't draw it.
 pub(crate) fn switch_notice(to_name: &str) -> String {
     format!("This chat so far goes to {to_name} with your next message.")
 }
@@ -4897,7 +6032,6 @@ pub(crate) fn provider_named(p: Provider) -> String {
         Provider::Ollama => "Ollama".into(),
         Provider::Local => crate::local_ai::named(&crate::settings::local_target().0),
         Provider::Nobody => "no assistant".into(),
-        #[cfg(feature = "openrouter")]
         Provider::OpenRouter => "OpenRouter".into(),
     }
 }
@@ -4921,19 +6055,6 @@ mod header_middle_tests {
         assert_eq!(header_middle(&t), HeaderMiddle { tabs: true, view_header: true }, "back to one tab");
     }
 
-    /// The title-bar chip's dot follows the Study tab's (purple running,
-    /// amber paused), not the text colour.
-    #[test]
-    fn the_title_bar_chip_dot_is_the_study_tabs() {
-        use crate::theme::{self, Accent, Theme};
-        theme::set_theme(Theme::Paper);
-        theme::set_accent(Accent::Purpleheart);
-        assert_eq!(super::chip_dot(true), crate::design::color::brand(), "running: the accent");
-        assert_eq!(super::chip_dot(false), crate::design::color::warning(), "paused: amber");
-        theme::set_theme(Theme::Default);
-        theme::set_accent(Accent::Purple);
-    }
-
     /// The hairline under the view header: only once the note has
     /// scrolled, none at the top.
     #[test]
@@ -4951,7 +6072,7 @@ mod provider_switch_tests {
     use crate::agent_panel::Line;
 
     /// Switching in an empty chat keeps it empty, so the AI panel still
-    /// shows its state line, help and starter prompts.
+    /// shows its state line and help.
     #[test]
     fn switching_the_provider_leaves_an_empty_chat_empty() {
         let (mut p, mut history, mut chat) = (Provider::Claude, vec![serde_json::json!({"role": "user"})], Vec::new());
@@ -4986,7 +6107,6 @@ pub(crate) fn provider_label(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "claude",
         Provider::Ollama => "ollama",
-        #[cfg(feature = "openrouter")]
         Provider::OpenRouter => "openrouter",
         Provider::Local => "ai on this mac",
         Provider::Nobody => "",
@@ -5015,18 +6135,19 @@ const LIGHTS_RESERVE: f32 = 74. + LIGHTS_GAP;
 #[allow(clippy::too_many_arguments)]
 fn title_bar(
     sidebar_w: Option<f32>,
+    sidebar_over: bool,
     note_part: AnyElement,
     panels_w: f32,
-    ai_head: Option<(AnyElement, f32, bool)>,
-    session: Option<(bool, i64)>,
+    list_w: f32,
+    title_line: Option<AnyElement>,
+    ai_alone: bool,
+    ai_head: Option<AnyElement>,
+    agent_open: bool,
     subtree_open: bool,
     live_on: bool,
     phone_on: bool,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    // The AI button is in the header when there is one, else here: decided
-    // from the header itself, so one frame never draws it twice or not at all.
-    let door_here = ai_head.is_none();
     div()
         .id("title-bar")
         .debug_selector(|| "title-bar".into())
@@ -5036,6 +6157,9 @@ fn title_bar(
         .flex()
         .items_center()
         .title_bar()
+        .relative()
+        // Under everything in the row: the open tab is drawn over it.
+        .children(title_line)
         .child(
             div()
                 .flex_none()
@@ -5044,7 +6168,8 @@ fn title_bar(
                 .items_center()
                 .map(|d| match sidebar_w {
                     Some(w) => d.w(px(w)).pr(px(crate::sidebar::SB_X)),
-                    None => d,
+                    // Over the note then: its colour, as the rest of the row.
+                    None => d.when_some(theme::title_surface(), |d, c| d.bg(c)),
                 })
                 .child(div().w(px(LIGHTS_RESERVE)).flex_none())
                 .when(sidebar_w.is_some(), |d| d.child(div().flex_1()))
@@ -5052,7 +6177,7 @@ fn title_bar(
                     "toggle-sidebar",
                     "panel-left",
                     ("Toggle sidebar", crate::shortcuts::key_of(&ToggleSidebar, cx)),
-                    sidebar_w.is_some(),
+                    sidebar_w.is_some() || sidebar_over,
                     cx,
                     |ws, window, cx| ws.toggle_sidebar(window, cx),
                 )),
@@ -5060,48 +6185,34 @@ fn title_bar(
         // Over the note column: ‹ ›, the breadcrumb or the tabs, ⋯. It ends
         // where the AI or right panel begins; above those, only drag
         // space and the icons.
-        .child(note_part)
-        // Over the side panels: the AI panel's header above it (its own
-        // background, so the panel runs up to the top), then the toggles,
-        // always at the far right, 8pt in. It's exactly as wide as the
-        // panels below and ends at the window's edge, so its lines stand
-        // on theirs (the 8pt was once a spacer after it, which pushed
-        // every line 8pt left).
+        .when(!ai_alone, |d| d.child(note_part))
+        // Over the side panels: only the window's ground, and the toggles at
+        // the far right, 8pt in. It's as wide as the panels below, more if
+        // the toggles need it.
         .child(
             div()
                 .debug_selector(|| "title-panels".into())
+                .map(|d| if ai_alone { d.flex_1().min_w_0() } else { d.flex_none().min_w(px(panels_w)) })
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                // Flat: the AI's header over its panel, up to the list, or
+                // to the buttons. Its name doesn't make it wider. It takes
+                // drops and clicks as the panel under it.
+                .children(ai_head.map(|h| div().w(px(0.)).flex_grow(1.).min_w(px(crate::ai_panel_header::LEAST)).h_full().child(crate::agent_click::watch(crate::agent_drop::drops(crate::tree_drag::track(div().id("flat-ai-header").size_full(), cx), cx), cx).child(h))))
+                .child(div()
                 .flex_none()
-                .map(|d| if ai_head.is_some() { d.w(px(panels_w)) } else { d.min_w(px(panels_w)) })
+                .when(crate::flat::on(), |d| d.min_w(px(list_w)))
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_end()
                 .gap(px(4.))
                 .pr(px(8.))
-                .when(ai_head.as_ref().is_some_and(|h| h.2), |d| d.bg(color::agent_surface()))
-                .when_some(ai_head, |d, (head, w, _)| {
-                    d.child(
-                        div()
-                            .id("ai-strip")
-                            .debug_selector(|| "ai-strip".into())
-                            .flex_shrink(1.)
-                            .flex_basis(px(w))
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .bg(color::agent_surface())
-                            // Hairlines: the note on its left, and the
-                            // right panel's line carried up (owner,
-                            // 2026-12-20), as the panel's below.
-                            .map(|d| agent_panel::column_lines(d, subtree_open))
-                            .no_drag()
-                            .child(head),
-                    )
-                    .child(div().flex_1().h_full())
-                })
-                .children(session.map(|(running, secs)| session_chip(running, secs, cx)))
+                // No panel below: the buttons are over the note, so the row
+                // has its colour up to the edge.
+                .when_some(theme::title_surface().filter(|_| panels_w == 0. && !ai_alone), |d, c| d.bg(c))
                 .child(toggle_button(
                     "toggle-phone",
                     "smartphone",
@@ -5112,22 +6223,21 @@ fn title_bar(
                 ))
                 .child(toggle_button(
                     "toggle-live",
-                    "headphones",
+                    "audio-lines",
                     ("Live voice", crate::shortcuts::key_of(&ToggleLive, cx)),
                     live_on,
                     cx,
                     |ws, window, cx| ws.toggle_live(window, cx),
                 ))
-                // Open, it's in the AI panel's header (`ai_panel_header::door`).
-                .when(door_here, |d| d.child(crate::ai_panel_header::door(false, cx)))
+                .child(crate::ai_panel_header::door(agent_open, cx))
                 .child(toggle_button(
                     "toggle-subtree",
-                    "panel-right",
+                    "list-tree",
                     ("Notes under this one", crate::shortcuts::key_of(&ToggleSubtree, cx)),
                     subtree_open,
                     cx,
                     |ws, window, cx| ws.toggle_subtree(window, cx),
-                )),
+                ))),
         )
         .into_any_element()
 }
@@ -5157,7 +6267,10 @@ fn editor_header(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     let can_back = ws.nav_cursor > 0;
     let can_forward = ws.nav_cursor + 1 < ws.nav_history.len();
 
+    // Both ends are as wide, so the path is centred on the page.
+    let end = px(2. * crate::design::button::TOOL + 2.);
     let arrows = div()
+        .w(end)
         .flex_none()
         .flex()
         .items_center()
@@ -5177,6 +6290,8 @@ fn editor_header(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     // Breadcrumb segments, centred: every parent kept while it can be
     // (`breadcrumb`).
     let crumbs = crate::breadcrumb::crumbs(ws, cx);
+    // A new tab has no name to show, and nothing to print.
+    let new_tab = ws.shows_new_tab(cx);
     // The room the breadcrumb has, measured as laid out (the next frame
     // cuts by it).
     let measured = ws.crumb_w.clone();
@@ -5201,14 +6316,18 @@ fn editor_header(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .child(crumbs)
+        .when(!new_tab, |d| d.child(crumbs))
         .child(measure)
         .into_any_element();
 
-    let options = nav_arrow("ed-opts", "ellipsis", ("More", None), true, cx, |ws, window, cx| {
+    let print_key = crate::shortcuts::key_of(&PrintNote, cx);
+    let print = nav_arrow("ed-print", "printer", ("Print", print_key), ws.current.is_some(), cx, |ws, window, cx| ws.print_note(window, cx));
+    let options = div().relative().w(end).flex_none().flex().items_center().justify_end().gap(px(2.)).when(!new_tab, |d| d.child(print).child(nav_arrow("ed-opts", "ellipsis", ("More", None), true, cx, |ws, window, cx| {
         ws.options_menu = Some(window.mouse_position());
         cx.notify();
-    });
+    })));
+    // Its menu hangs from it: 4 under, their right edges in line.
+    let options = options.children(options_menu(ws, cx).map(|m| div().absolute().right_0().top(px(crate::design::button::TOOL + 4.)).child(m)));
 
     // The view header: on top of the editor, fixed while the note
     // scrolls, in the page's colour; a hairline under it once the note
@@ -5217,30 +6336,34 @@ fn editor_header(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     let line = view_header_line(top.item_ix, f32::from(top.offset_in_item));
     div()
         .flex_none()
-        .h(px(38.))
+        .h(px(crate::design::shape::PATH_H))
         .w_full()
         .flex()
         .items_center()
         .gap(px(6.))
         .px(px(12.))
         .bg(color::background())
+        .rounded_t(px(crate::design::shape::sheet_r()))
         .when(line, |d| d.border_b_1().border_color(color::border()))
         .child(arrows)
         .child(middle)
         .child(options)
-        .children(options_menu(ws, cx))
         .into_any_element()
 }
 
-/// The tabs, in the title bar over the note (Chrome's way, in Studio's
-/// tokens): the active one in the page's colour, joined to the page
-/// below by one painted shape; the others flat, a hairline between two
-/// of them, a fill on hover. They share the room (`tabs::widths`), then
+/// The tabs, in the title bar over the note: the open one a pill in the
+/// open note's colour; the others flat, a hairline between two of them, a
+/// fill on hover. They share the room (`tabs::widths`), then
 /// the row scrolls, its cut edges faded, the active tab kept in view.
-/// "+" (⌘T) follows the last tab and stays at the right while the row
+/// "+" (the new tab page, ⌘T) follows the last tab and stays at the right while the row
 /// scrolls. Empty space drags the window.
 /// The tab area's padding on each side: the strip starts this far in.
-pub(crate) const TAB_AREA_PAD: f32 = 8.;
+const TAB_AREA_PAD: f32 = 8.;
+/// Flat: with the open tab's curve (`flat::lead`), the first tab is 20 from
+/// the sidebar's line.
+pub(crate) fn tab_area_pad() -> f32 {
+    if crate::flat::on() { 10. } else { TAB_AREA_PAD }
+}
 
 /// A tab being dragged (to another place in its row, another pane's row,
 /// or a pane's edge): which pane it's in, where, and its note.
@@ -5280,18 +6403,20 @@ impl Render for TabGhost {
 /// title bar's. `focused`: its shown tab in the full look, else muted.
 pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: bool, cx: &mut Context<Workspace>) -> AnyElement {
     use crate::tabs::{TAB_GAP, scroll_to_show, tab_x, widths};
-    const TAB_H: f32 = 36.;
+    use crate::design::shape::{TAB_H, TAB_R};
     let n = ws.tabs.len();
     let active = ws.tabs.active();
     let view_w = crate::tabs::strip_avail(ws.tab_strip_w.get());
     let (w, scrolls) = widths(n, view_w);
+    // Flat: room at both ends for the open tab's curves.
+    let lead = crate::flat::lead();
     // The active tab in view: on a switch, an open, a close or a resize
     // (not every frame, so the row can still be scrolled by hand).
     let key = (active, n, view_w.round() as i32);
     if ws.tab_view_key.get() != key {
         ws.tab_view_key.set(key);
         let cur = -f32::from(ws.tab_scroll.offset().x);
-        let to = if scrolls { scroll_to_show(cur, view_w, tab_x(active, w), w) } else { 0. };
+        let to = if scrolls { scroll_to_show(cur, view_w + lead, tab_x(active, w), w + 2. * lead) } else { 0. };
         if (to - cur).abs() > 0.5 {
             ws.tab_scroll.set_offset(point(px(-to), px(0.)));
         }
@@ -5309,10 +6434,14 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
         .min_w_0()
         .h_full()
         .flex()
-        .items_end()
+        .items_center()
         .gap(px(TAB_GAP))
         .overflow_x_scroll()
         .track_scroll(&ws.tab_scroll);
+    let end = || div().flex_none().w(px(lead - TAB_GAP)).h_full();
+    if lead > 0. {
+        strip = strip.child(end());
+    }
     for (i, t) in ws.tabs.tabs().iter().enumerate() {
         let id = t.id;
         let is_active = i == active;
@@ -5329,6 +6458,8 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
                 cx.stop_propagation();
                 ws.close_tab(i, window, cx);
             }));
+        let title = ws.tab_title(id, cx);
+        let named = title.clone();
         let body = div()
             .relative()
             .size_full()
@@ -5336,7 +6467,7 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
             .flex()
             .items_center()
             .gap(px(4.))
-            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::tabs::title(ws.lib(cx), id)))
+            .child(div().debug_selector(move || format!("tab-title-{i}-{named}")).flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(title))
             .children(crate::ai_lock_ui::badge(ws, id))
             // The only tab has no ×: closing it would quit the app.
             .when(closable, |d| d.child(close));
@@ -5352,25 +6483,24 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
             .no_drag()
             .map(|d| {
                 if is_active {
-                    // The page's own colour, flowing into the page, with the
-                    // accent's 2pt line on top in the brand themes. In a
-                    // pane that isn't focused, its text a little muted.
-                    d.text_color(if focused { color::foreground() } else { color::muted_foreground() }).child(active_tab_shape()).when_some(color::active_tab_line(), |d, c| {
-                        d.child(div().absolute().top_0().left(px(crate::design::shape::radius().min(8.) / 2.)).right(px(crate::design::shape::radius().min(8.) / 2.)).h(px(2.)).rounded(px(1.)).bg(c))
-                    })
+                    // A pill in the open note's colour. In a pane that isn't
+                    // focused, its text a little muted.
+                    d.text_color(if focused { color::foreground() } else { color::muted_foreground() }).child(
+                        div()
+                            .debug_selector(move || if own { format!("tab-open-{pane}") } else { "tab-open".into() })
+                            .absolute()
+                            .inset_0()
+                            .map(|d| {
+                                if crate::flat::on() {
+                                    d.child(crate::flat::open_tab())
+                                } else {
+                                    d.rounded(px(TAB_R)).bg(color::sidebar_row_selected()).shadow(crate::design::shadow::open())
+                                }
+                            }),
+                    )
                 } else {
                     d.text_color(color::muted_foreground())
-                        // The fill sits inside, 4pt off the top and bottom.
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(4.))
-                                .bottom(px(4.))
-                                .left_0()
-                                .right_0()
-                                .rounded(px(crate::design::shape::radius()))
-                                .when(hovered == Some(i), |d| d.bg(color::hover_on_page())),
-                        )
+                        .child(div().absolute().inset_0().rounded(px(TAB_R)).when(hovered == Some(i), |d| d.bg(color::sidebar_hover())))
                         .hover(|d| d.text_color(color::foreground()))
                 }
             })
@@ -5384,11 +6514,8 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
                     div()
                         .debug_selector(|| "tab-key-ring".into())
                         .absolute()
-                        .top(px(4.))
-                        .bottom(px(4.))
-                        .left_0()
-                        .right_0()
-                        .rounded(px(crate::design::shape::radius()))
+                        // Flat: inside the open tab, which has no edge below.
+                        .map(|d| if is_active && crate::flat::on() { d.inset(px(3.)).rounded(px(6.)) } else { d.inset_0().rounded(px(TAB_R)) })
                         .border_2()
                         .border_color(color::ring())
                         .child(canvas(move |b, _, _| at.set(Some(b)), |_, _, _, _| {}).size_full()),
@@ -5397,7 +6524,7 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
             .debug_selector(move || if own { format!("tab-{pane}-{i}") } else { format!("tab-{i}") })
             // Dragged: to another place, another pane's row, or an edge.
             .on_drag(TabDrag { pane, index: i, id }, {
-                let title: SharedString = crate::tabs::title(ws.lib(cx), id).into();
+                let title: SharedString = ws.tab_title(id, cx).into();
                 move |_, _, _, cx| cx.new(|_| TabGhost(title.clone()))
             })
             .on_hover(cx.listener(move |ws, over: &bool, _, cx| {
@@ -5416,6 +6543,9 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
         } else {
             tab.into_any_element()
         });
+    }
+    if lead > 0. {
+        strip = strip.child(end());
     }
     // The whole row's width, measured as it's laid out (the next frame
     // uses it, less the "+": `tabs::strip_avail`).
@@ -5441,7 +6571,8 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
         div()
             .absolute()
             .top_0()
-            .bottom_0()
+            // Flat: the title row's line runs on under it.
+            .bottom(px(if crate::flat::on() { 1. } else { 0. }))
             .w(px(24.))
             .map(|d| if left { d.left_0() } else { d.right_0() })
             .bg(linear_gradient(if left { 90. } else { 270. }, linear_color_stop(bar, 0.), linear_color_stop(clear, 1.)))
@@ -5451,19 +6582,20 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
         .debug_selector(move || format!("tab-new-{pane}"))
         .flex_none()
         .size(px(crate::tabs::PLUS_W))
-        .mb(px(6.))
+        // As far from the last tab as ever: over the room for its curve.
+        .when(!scrolls, |d| d.ml(px(-lead)))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(crate::design::shape::radius()))
         .cursor_control()
         .no_drag()
-        .hover(|d| d.bg(color::hover_on_page()))
+        .hover(|d| d.bg(color::sidebar_hover()))
         .child(crate::design::icon("plus", 14., color::muted_foreground()))
-        .tip("New Note", crate::shortcuts::key_of(&NewDoc, cx))
+        .tip("New Tab", crate::shortcuts::key_of(&NewTab, cx))
         .on_click(cx.listener(move |ws, _, window, cx| {
             cx.stop_propagation();
-            ws.new_note_tab(pane, window, cx);
+            ws.open_new_tab(pane, window, cx);
         }));
     // Strip and "+" in a row that takes the room; past them, drag space.
     div()
@@ -5472,7 +6604,7 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
         .min_w_0()
         .h_full()
         .flex()
-        .items_end()
+        .items_center()
         .gap(px(crate::tabs::PLUS_GAP))
         .child(
             div()
@@ -5490,44 +6622,11 @@ pub(crate) fn tab_row(ws: &Workspace, pane: panes::PaneId, own: bool, focused: b
         .into_any_element()
 }
 
-/// The active tab's shape: rounded top corners, and small inverse curves
-/// at its foot reaching into the gaps beside it, one path in the page's
-/// colour, flush with the page below.
-fn active_tab_shape() -> AnyElement {
-    const FOOT: f32 = 6.;
-    canvas(
-        |_, _, _| {},
-        |bounds, _, window, _| {
-            let r = crate::design::shape::radius().min(8.);
-            let (x0, y0) = (bounds.left(), bounds.top());
-            let (x1, y1) = (bounds.right(), bounds.bottom());
-            let f = px(FOOT);
-            let r = px(r);
-            let mut p = PathBuilder::fill();
-            p.move_to(point(x0 - f, y1));
-            p.curve_to(point(x0, y1 - f), point(x0, y1));
-            p.line_to(point(x0, y0 + r));
-            p.curve_to(point(x0 + r, y0), point(x0, y0));
-            p.line_to(point(x1 - r, y0));
-            p.curve_to(point(x1, y0 + r), point(x1, y0));
-            p.line_to(point(x1, y1 - f));
-            p.curve_to(point(x1 + f, y1), point(x1, y1));
-            p.close();
-            if let Ok(path) = p.build() {
-                window.paint_path(path, color::background());
-            }
-        },
-    )
-    .absolute()
-    .size_full()
-    .into_any_element()
-}
-
 /// The note's ⋯ menu: "Check spelling" and "Full width" (each on, with its
 /// check, or off), and Delete at the end, as in the sidebar row's.
 fn options_menu(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement> {
     use crate::design::menu::{EDGE, MenuItem, MenuSeparator, Popover};
-    let at = ws.options_menu?;
+    ws.options_menu?;
     let on = crate::spelling::on();
     let item = MenuItem::new("opt-spelling", "Check Spelling").on_click(cx.listener(move |ws, _, _, cx| {
         ws.options_menu = None;
@@ -5557,8 +6656,8 @@ fn options_menu(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElemen
         }
         cx.notify();
     }));
-    let has_caret = ws.current.is_some() && ws.editor.read(cx).core.sel.is_some();
-    let block_link = MenuItem::new("opt-copy-block-link", "Copy Link to Block").disabled(!has_caret).on_click(cx.listener(|ws, _, _, cx| {
+    let has_caret = ws.current.is_some() && ws.editor.read(cx).can_link_block();
+    let block_link = MenuItem::new("opt-copy-block-link", "Copy Link to Block").icon("link").disabled(!has_caret).on_click(cx.listener(|ws, _, _, cx| {
         ws.options_menu = None;
         ws.editor.update(cx, |ed, cx| ed.copy_block_link(cx));
         cx.notify();
@@ -5604,7 +6703,7 @@ fn options_menu(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElemen
         .child(wide.checked(full))
         .child(add_child::open_child_item(ws, "opt-new-child", |ws, _, _| ws.options_menu = None, cx))
         .children(ws.current.map(|id| crate::move_picker::menu_item("opt-move-to", id, |ws, _, _| ws.options_menu = None, cx)))
-        .child(MenuItem::new("opt-import-md", "Import Markdown as Children\u{2026}").icon("file-plus").on_click(cx.listener(|ws, _, _, cx| {
+        .child(MenuItem::new("opt-import-md", "Import Markdown as Children\u{2026}").icon("file-down").on_click(cx.listener(|ws, _, _, cx| {
             ws.options_menu = None;
             ws.pick_markdown(cx);
         })))
@@ -5628,7 +6727,6 @@ fn options_menu(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElemen
     Some(
         deferred(
             anchored()
-                .position(point(at.x, at.y + px(16.)))
                 .anchor(Anchor::TopRight)
                 .snap_to_window_with_margin(px(EDGE))
                 .child(menu),
@@ -5673,11 +6771,11 @@ fn nav_arrow(
     }
 }
 
-/// The right column: the subtree panel. (Study sessions moved to the
-/// sidebar's Study tab.)
+/// The right column: the subtree panel.
 fn right_column(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
     div()
         .debug_selector(|| "right-column".into())
+        .key_context("RightSide RightColumn")
         .relative()
         .w(px(ws.right_w()))
         .flex_none()
@@ -5685,38 +6783,6 @@ fn right_column(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>
         .flex()
         .flex_col()
         .map(|d| if ws.subtree_outline { d.child(crate::outline::render(ws, window, cx)) } else { d.child(subtree::render(ws, window, cx)) })
-        .child(crate::divider::handle(crate::divider::Side::Right, ws, cx))
-        .into_any_element()
-}
-
-/// The chip's dot: as the Study tab's (the accent while running in the
-/// brand themes, amber when paused).
-fn chip_dot(running: bool) -> gpui::Hsla {
-    study::status_color(running)
-}
-
-/// While a study session is on: "● 24:13", the dot as the Study tab's.
-/// Click: the sidebar, open on the Study tab.
-fn session_chip(running: bool, secs: i64, cx: &mut Context<Workspace>) -> AnyElement {
-    div()
-        .id("session-chip")
-        .flex_none()
-        .px(px(10.))
-        .h(px(crate::sidebar::TAB_H))
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .rounded(px(crate::sidebar::TAB_R))
-        .text_size(px(crate::design::shape::ui_text()))
-        .text_color(color::sidebar_text())
-        .font_features(study::tabular_digits())
-        .cursor_control()
-        .hover(|d| d.bg(color::sidebar_hover()))
-        .no_drag()
-        .tip_keeping_name(if running { "Study session running" } else { "Study session paused" }, None)
-        .child(div().size(px(6.)).rounded_full().bg(chip_dot(running)))
-        .child(study::fmt_clock(secs))
-        .on_click(cx.listener(|ws, _, _, cx| ws.show_study(cx)))
         .into_any_element()
 }
 
@@ -5737,8 +6803,10 @@ fn toggle_button(
         .debug_selector(move || id.into())
         .cursor_control()
         .map(|d| {
-            if on {
-                d.bg(color::sidebar_selected())
+            // The sidebar is open nearly always: its button has a fill only
+            // under the pointer.
+            if on && id != "toggle-sidebar" {
+                d.bg(color::sidebar_row_selected())
             } else {
                 d.hover(|s| s.bg(color::sidebar_hover()))
             }
@@ -5763,6 +6831,20 @@ pub(crate) fn delete_question(lib: &learning_skills_core::Library, id: DocId) ->
 
 /// The AI panel's errors, in plain words (the technical text is behind
 /// "Copy details").
+/// Words said in Live that wait, and the note that was open then (its uid).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LiveDue {
+    pub words: String,
+    pub note: Option<String>,
+}
+
+/// What waits, as it stands in the message field.
+fn live_due_text(due: &[LiveDue]) -> String {
+    due.iter().map(|d| d.words.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// How long after an answer words that waited for it go.
+pub(crate) const LIVE_DUE_AFTER: std::time::Duration = std::time::Duration::from_millis(300);
 pub(crate) const LIVE_FAILED: &str = "Live voice couldn\u{2019}t start.";
 pub(crate) const MIC_FAILED: &str =
     "The microphone couldn\u{2019}t start. Allow it in System Settings \u{203a} Privacy & Security \u{203a} Microphone.";
@@ -5797,7 +6879,7 @@ pub(crate) fn delete_detail(paired: bool) -> &'static str {
     if paired { "This can\u{2019}t be undone. It\u{2019}s deleted on your iPhone too." } else { "This can\u{2019}t be undone." }
 }
 
-/// Every delete question's buttons (a note, a chat, a study session):
+/// Every delete question's buttons (a note, a chat):
 /// Cancel first, since on macOS Return presses the first button. Both are
 /// plain buttons (a gpui `Cancel` would get Escape instead of Return; the
 /// alert still maps Escape to a button called "Cancel"). With Full
@@ -5842,11 +6924,11 @@ impl crate::search_overlay::SearchHost for Workspace {
     }
 
     fn open_hit(&mut self, id: DocId, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.search_new_tab) {
-            self.open_in_new_tab(id, false, window, cx);
-        } else {
-            self.open(id, window, cx);
+        // Found from over Settings: the note is what's asked for.
+        if self.search_over_settings {
+            crate::settings_overlay::close_settings(self, window, cx);
         }
+        self.open(id, window, cx);
         // On the matched line, if the body matched (else the session's
         // place, or the start).
         if self.current == Some(id) {
@@ -5866,7 +6948,6 @@ impl crate::search_overlay::SearchHost for Workspace {
     }
 
     fn search_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search_new_tab = false;
         self.refocus_editor(window, cx);
     }
 
@@ -6087,6 +7168,9 @@ pub(crate) mod tab_menu;
 #[cfg(test)]
 #[path = "add_child_tests.rs"]
 mod add_child_tests;
+#[cfg(test)]
+#[path = "subtree_pin_tests.rs"]
+mod subtree_pin_tests;
 #[cfg(test)]
 #[path = "delete_note_tests.rs"]
 mod delete_note_tests;

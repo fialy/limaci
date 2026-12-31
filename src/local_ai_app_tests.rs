@@ -87,6 +87,11 @@ fn program(models: &[&str], answers: Vec<Answer>) -> Program {
                     let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{models}", models.len());
                     return;
                 }
+                // It has no other lists, as llama.cpp's server hasn't.
+                if head.starts_with("GET ") {
+                    let _ = write!(s, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
                 let len: usize = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
                 while got.len() < end + len {
                     match s.read(&mut buf) {
@@ -209,7 +214,7 @@ fn a_message_goes_to_the_program_and_its_answer_comes_back(cx: &mut TestAppConte
     let p = program(&["qwen-local"], vec![Answer::Now(sse(&[text("Hi "), text("there.")]))]);
     let (ws, calls, cx) = open(cx, &p.base, "qwen-local");
     assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).provider), Provider::Local);
-    assert_eq!(ws.read_with(cx, |ws, _| ws.ai_header.model.clone()), "qwen-local", "the chip and \u{201C}Ask qwen-local\u{2026}\u{201D}");
+    assert_eq!(ws.read_with(cx, |ws, _| ws.ai_header.model.clone()), "qwen-local", "the chip");
     send(&ws, "Hello?", cx);
     serve_until(cx, &calls, idle(&ws));
     let l = log(&ws, cx);
@@ -261,6 +266,7 @@ fn a_locked_note_asked_for_by_each_tool_never_reaches_the_program(cx: &mut TestA
         ("search", json!({ "query": "LOCKED" })),
         ("list_notes", json!({})),
         ("get_context", json!({})),
+        ("practice_history", json!({ "note": i, "links": true })),
         ("append_to_note", json!({ "id_or_slug": i, "markdown": "more" })),
         ("write_note", json!({ "id_or_slug": i, "markdown": "new" })),
         ("delete_note", json!({ "id_or_slug": i })),
@@ -474,19 +480,25 @@ fn look_on_this_mac_finds_the_program_and_a_model_is_chosen(cx: &mut TestAppCont
     ws.update_in(cx, |ws, window, cx| crate::settings_overlay::open_settings(ws, Some(crate::settings_overlay::Section::Ai), window, cx));
     cx.run_until_parked();
     assert!(cx.debug_bounds("local-about").is_some(), "{}", crate::settings_overlay::LOCAL_ABOUT);
+    assert!(cx.debug_bounds("local-start").is_some(), "{}", crate::settings_overlay::LOCAL_START);
+    assert!(cx.debug_bounds("local-room").is_some(), "{}", crate::settings_overlay::LOCAL_ROOM);
+    crate::settings_overlay::tests::down_to(cx, "local-look");
     settings_click(cx, "local-look");
     wait(cx, |cx| ws.read_with(cx, |ws, _| matches!(ws.settings.local, crate::settings_overlay::LocalTest::Found(..))));
     assert_eq!(ws.read_with(cx, |ws, cx| ws.settings.local_field.read(cx).text().to_string()), p.base);
-    settings_click(cx, "local-model-1");
+    crate::settings_overlay::tests::down_to(cx, "menu-local-model");
+    crate::settings_overlay::tests::pick(cx, "local-model", "local-model-1");
     let s = crate::persistence::open().map(|c| crate::settings::Settings::load_in(&c)).unwrap();
     assert_eq!((s.local_host.as_str(), s.local_model.as_str()), (p.base.as_str(), "beta"));
     // Nothing on any port: said, nothing saved.
     crate::settings_overlay::LOOK_PORTS_FOR_TESTS.with(|l| *l.borrow_mut() = vec![nothing]);
+    crate::settings_overlay::tests::down_to(cx, "local-look");
     settings_click(cx, "local-look");
     wait(cx, |cx| ws.read_with(cx, |ws, _| matches!(ws.settings.local, crate::settings_overlay::LocalTest::Failed(..))));
     assert!(cx.debug_bounds("local-error").is_some());
     // A typed address that isn't on this Mac: refused, in words, not saved.
     ws.update(cx, |ws, cx| ws.settings.local_field.update(cx, |f, cx| f.set_text("http://example.com:1234", cx)));
+    crate::settings_overlay::tests::down_to(cx, "local-test");
     settings_click(cx, "local-test");
     assert!(cx.debug_bounds("local-host-error").is_some());
     let s = crate::persistence::open().map(|c| crate::settings::Settings::load_in(&c)).unwrap();
@@ -515,10 +527,10 @@ fn another_model_between_turns_gets_the_history_built_again(cx: &mut TestAppCont
     assert!(last.contains("first"), "the chat's lines are in it");
 }
 
-/// The model menu: the AI on this Mac's models under its own heading,
+/// The model menu: the AI on this Mac's models in its own side menu,
 /// asked when it opens; choosing one chooses it.
 #[gpui::test]
-fn the_model_menu_lists_its_models_under_its_heading(cx: &mut TestAppContext) {
+fn the_model_menu_lists_its_models_beside_its_name(cx: &mut TestAppContext) {
     let _g = guard("menu");
     let p = program(&["alpha", "beta"], vec![]);
     crate::persistence::write_meta(crate::settings::AI_PROVIDER_KEY, "claude");
@@ -528,16 +540,20 @@ fn the_model_menu_lists_its_models_under_its_heading(cx: &mut TestAppContext) {
     cx.run_until_parked();
     settings_click(cx, "ai-model-chip");
     wait(cx, |cx| ws.read_with(cx, |ws, _| ws.ai_header.local_models.is_some()));
-    assert!(cx.debug_bounds("ai-local-heading").is_some());
+    assert!(cx.debug_bounds("ai-with-local").is_some());
+    settings_click(cx, "ai-with-local");
     settings_click(cx, "ai-local-1");
     assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).provider), Provider::Local);
     let s = crate::persistence::open().map(|c| crate::settings::Settings::load_in(&c)).unwrap();
     assert_eq!((s.provider, s.local_model.as_str()), (Provider::Local, "beta"));
     assert_eq!(ws.read_with(cx, |ws, _| ws.ai_header.model.clone()), "beta", "the chip and the placeholder name it");
-    // No address yet: it says where to set one.
+    // Its address taken out while it's chosen: its name, and where to go.
     crate::persistence::write_meta(crate::settings::AI_LOCAL_HOST_KEY, "");
     settings_click(cx, "ai-model-chip");
-    assert!(cx.debug_bounds("ai-local-down").is_some());
+    assert!(cx.debug_bounds("ai-with-local").is_some() && cx.debug_bounds("ai-connect").is_some());
+    settings_click(cx, "ai-with-local");
+    assert!(cx.debug_bounds("ai-local-no-address").is_some());
+    assert!(cx.debug_bounds("ai-local-down").is_none() && cx.debug_bounds("ai-local-asking").is_none());
 }
 
 /// The gate plan's 3 (ai-backend.md §7): the turn's edit is in the
@@ -595,4 +611,23 @@ fn a_handed_file_reaches_the_program_fenced(cx: &mut TestAppContext) {
     assert!(crate::ai_ask::question().is_none(), "nothing asked");
     assert_eq!((blocks(target, cx), blocks(locked, cx)), before, "nothing changed");
     assert_eq!(crate::ai_journal::journal().entries.len(), journal, "nothing journalled");
+}
+
+/// What Settings says about room is what a question really takes: the
+/// rules and the tools as they're sent, without a note and with one word
+/// asked.
+#[gpui::test]
+fn settings_says_how_much_the_instructions_take(cx: &mut TestAppContext) {
+    use crate::settings_overlay::{LOCAL_ROOM, LOCAL_TAKES};
+    let _g = guard("room");
+    let p = program(&["m"], vec![]);
+    let (ws, calls, cx) = open(cx, &p.base, "m");
+    send(&ws, "Hi", cx);
+    serve_until(cx, &calls, idle(&ws));
+    let asked: Value = serde_json::from_str(&p.asked()[0]).unwrap();
+    assert!(asked["tools"].as_array().is_some_and(|t| !t.is_empty()) && asked["messages"][0]["role"] == "system");
+    let takes = crate::ollama_room::ours(&asked["messages"].to_string()) + crate::ollama_room::ours(&asked["tools"].to_string());
+    println!("the instructions take about {takes} tokens");
+    assert!(takes.abs_diff(LOCAL_TAKES) <= 500, "about {takes} tokens: say so in LOCAL_ROOM");
+    assert!(LOCAL_ROOM.contains("3,500") && LOCAL_ROOM.contains("16384") && takes * 3 / 2 < 16_384, "{LOCAL_ROOM}");
 }

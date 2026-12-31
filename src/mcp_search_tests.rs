@@ -1,6 +1,7 @@
 //! `search` matches block by block, stopping at the first miss, instead of
 //! joining and normalizing each whole note (agent-speed.md): the same
-//! hits as before, in the same order, with the same snippets.
+//! hits as before, with the same snippets. They come best first, ranked as
+//! the app's own search (core's `rank_by`), on the text the AI may see.
 
 use learning_skills_core::ai_access::{AiAccess, Trust};
 use learning_skills_core::{DocId, Library};
@@ -102,8 +103,22 @@ fn search_finds_the_same_notes_as_before() {
         // Quoted to nothing.
         json!({ "query": "'' \"\"" }),
     ];
+    // Every hit, whatever its place: the order has its own test (`the_order_is_the_apps_own`).
+    let all = |q: &Value| json!({ "query": q["query"], "limit": 5000 });
+    let sorted = |r: Result<String, String>| {
+        r.map(|t| {
+            let mut v: Vec<Value> = serde_json::from_str(&t).unwrap();
+            v.sort_by_key(|h| h["id"].as_u64());
+            v
+        })
+    };
     for q in &queries {
-        assert_eq!(without_blocks(super::search(&lib, &access, q)), old_search(&lib, &access, q), "{q}");
+        let was = sorted(old_search(&lib, &access, &all(q)));
+        assert_eq!(sorted(without_blocks(super::search(&lib, &access, &all(q)))), was, "{q}");
+        // And under its limit, as many as there are, up to it.
+        if let Ok(was) = was {
+            assert_eq!(hits(&lib, &access, q.clone()).len(), was.len().min(q["limit"].as_u64().unwrap_or(20) as usize), "{q}");
+        }
     }
     // The cases above really match something.
     for q in ["ärger", "σοφία", "alpha beta gamma", "link not shown", "\u{212A}", "raw link not shown"] {
@@ -129,7 +144,7 @@ fn hits(lib: &Library, access: &AiAccess, q: Value) -> Vec<Value> {
 }
 
 fn blocks_of(hit: &Value) -> Vec<(u64, String)> {
-    hit["blocks"].as_array().map(|bs| bs.iter().map(|b| (b["id"].as_u64().unwrap(), b["markdown"].as_str().unwrap().to_string())).collect()).unwrap_or_default()
+    hit["blocks"].as_array().map(|bs| bs.iter().map(|b| (b["id"].as_str().unwrap().parse().unwrap(), b["markdown"].as_str().unwrap().to_string())).collect()).unwrap_or_default()
 }
 
 /// Each hit brings the blocks that match, at most 3, and the reply at
@@ -182,7 +197,7 @@ fn locked_notes_stay_out_of_the_blocks() {
         // Exactly as read_note shows that block.
         let r = super::apply(&mut lib, &super::Ctx { assets: &assets, web_ok: false }, &access, "read_note", &json!({ "id_or_slug": note.to_string(), "blocks": true })).unwrap();
         let v: Value = serde_json::from_str(r[0]["text"].as_str().unwrap()).unwrap();
-        let shown = v["blocks"].as_array().unwrap().iter().find(|b| b["id"].as_u64() == Some(*block)).unwrap()["markdown"].as_str().unwrap().to_string();
+        let shown = v["blocks"].as_array().unwrap().iter().find(|b| b["id"] == block.to_string()).unwrap()["markdown"].as_str().unwrap().to_string();
         assert_eq!(md, &shown);
     }
 }
@@ -215,3 +230,70 @@ fn a_block_from_search_can_be_replaced() {
     assert!(blocks_of(&found[0]).iter().any(|(b, md)| *b == bid && md.contains("edited")));
 }
 
+
+/// The best match comes first, however far down the tree it is: 1,600
+/// notes held more than a reply's 20 weak ones before it.
+#[test]
+fn the_best_match_comes_first_past_many_weak_ones() {
+    let mut lib = Library::default();
+    for i in 0..30 {
+        make(&mut lib, &format!("SYNC TEST day {i}"), "Bought bread, then read a little about photosynthesis.");
+    }
+    let body = make(&mut lib, "SYNC TEST leaves", "Photosynthesis makes sugar.\n\nWithout light, photosynthesis stops.");
+    let title = make(&mut lib, "Photosynthesis", "How a plant eats light.");
+    let access = AiAccess::new(Trust::default(), [], []);
+    let ids = |q: Value| hits(&lib, &access, q).iter().map(|h| DocId(h["id"].as_u64().unwrap())).collect::<Vec<_>>();
+    let got = ids(json!({ "query": "photosynthesis" }));
+    assert_eq!((got.len(), &got[..2]), (20, &[title, body][..]));
+    assert_eq!(ids(json!({ "query": "photosynthesis", "limit": 1 })), [title]);
+    assert_eq!(ids(json!({ "query": "photosynthesis", "limit": 0 })), []);
+    assert_eq!(ids(json!({ "query": "photosynthesis", "limit": 500 })).len(), 32);
+}
+
+/// With nothing locked, the order is the app's own search's (\u{2318}K).
+#[test]
+fn the_order_is_the_apps_own() {
+    let (mut lib, _) = library();
+    for (title, md) in [("Interleaving", "short"), ("On interleaving", "x"), ("SYNC TEST mixed", "interleaving interleaving\n\ninterleaving"), ("**Interleaving** notes", "y")] {
+        make(&mut lib, title, md);
+    }
+    let access = AiAccess::new(Trust::default(), [], []);
+    let mut index = learning_skills_core::search::SearchIndex::default();
+    for q in ["interleaving", "interleaving note 1234", "note", "sync test speed 0007", "spread gamma", "part 12", "k", "\u{e4}rger"] {
+        let app: Vec<u64> = learning_skills_core::search::run_search(&lib, &mut index, q, 50).iter().map(|h| h.id.0).collect();
+        let ai: Vec<u64> = hits(&lib, &access, json!({ "query": q, "limit": 50 })).iter().map(|h| h["id"].as_u64().unwrap()).collect();
+        assert!(!app.is_empty(), "{q}");
+        assert_eq!(ai, app, "{q}");
+    }
+}
+
+/// A locked note takes no place in the reply and moves no other note: the
+/// words of its title, in links to it, don't count.
+#[test]
+fn a_locked_note_changes_neither_the_places_nor_the_order() {
+    let mut lib = Library::default();
+    let secret = make(&mut lib, "Quokka", "quokka quokka quokka");
+    let slug = lib.slug(secret).unwrap().to_string();
+    let links = make(&mut lib, "SYNC TEST links", &format!("A quokka. [[{slug}|quokka]] [[{slug}|quokka quokka]]"));
+    let plain = make(&mut lib, "SYNC TEST plain", "A quokka and a quokka.");
+    let ids = |access: &AiAccess, limit: usize| hits(&lib, access, json!({ "query": "quokka", "limit": limit })).iter().map(|h| DocId(h["id"].as_u64().unwrap())).collect::<Vec<_>>();
+    let open = AiAccess::new(Trust::default(), [], []);
+    assert_eq!(ids(&open, 20), [secret, links, plain]);
+    let locked = AiAccess::new(Trust::default(), [secret], []);
+    assert_eq!(ids(&locked, 20), [plain, links], "the links' words don't count");
+    assert_eq!(ids(&locked, 1), [plain], "the locked note takes no place");
+    let reply = super::search(&lib, &locked, &json!({ "query": "quokka" })).unwrap();
+    assert!(!reply.contains("Quokka") && !reply.contains("quokka quokka") && !reply.contains(&slug), "{reply}");
+}
+
+/// Found and counted in the folded text as in the normalized one.
+#[test]
+fn words_are_counted_as_in_the_normalized_text() {
+    let fold = |t: &'static str| super::folded(t.into());
+    for hay in ["", "aaaa AAAa a", "Bees, bees and BEES.", "Stra\u{df}e \u{d6}L \u{f6}l", "it\u{2019}s it's IT'S", "\u{212a}elvin kelvin"] {
+        for word in ["a", "aa", "bees", "\u{f6}l", "it's", "k", "zebra"] {
+            assert_eq!(super::folded_count(&fold(hay), word), super::normalize(hay).matches(word).count(), "{hay} / {word}");
+            assert_eq!(super::folded_contains(&fold(hay), word), super::normalize(hay).contains(word), "{hay} / {word}");
+        }
+    }
+}

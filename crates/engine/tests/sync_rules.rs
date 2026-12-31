@@ -140,6 +140,11 @@ enum Op {
     Skew { dev: usize, ms: i64 },
     /// Wide scripts: the device's clock jumps back `ms`, once, part way.
     ClockBack { dev: usize, ms: u64 },
+    /// Wide scripts: the device's clock jumps `ms` ahead, past what the
+    /// hub takes (hub-clock-check.md).
+    ClockAhead { dev: usize, ms: u64 },
+    /// Wide scripts: its clock is set right.
+    ClockRight { dev: usize },
     /// Wide scripts: the Mac removes the device (its token stops working)
     /// for its next `rounds` syncs, then it's paired again with the same
     /// Mac and library. It goes on editing in between.
@@ -265,6 +270,14 @@ fn wide_script(seed: u64, len: usize) -> Vec<Op> {
     for dev in (0..DEVICES).rev() {
         out.insert(0, Op::Skew { dev, ms: clocks.below(1_200_001) as i64 - 600_000 });
     }
+    // One clock far ahead part way, and set right later (or only at the
+    // end), from a stream of its own.
+    let mut ahead = Rng::new(seed ^ 0xA4EA_D0C1);
+    let dev = ahead.below(DEVICES as u64);
+    let at = ahead.below(out.len() as u64 + 1);
+    out.insert(at, Op::ClockAhead { dev, ms: 1_300_000 + ahead.below(10_000_000) as u64 });
+    let right = at + 1 + ahead.below((out.len() - at) as u64);
+    out.insert(right, Op::ClockRight { dev });
     // A backup and its restore, from a fourth stream: the copy at one
     // step, put back at a later one.
     let mut restore = Rng::new(seed ^ 0x8E57_0BAC);
@@ -338,9 +351,20 @@ impl learning_skills_sync::Locked for StopsAfterOneChunk {
     }
 }
 
+/// The true time in milliseconds, which the hub keeps; a device's own
+/// clock may be wrong.
+type Time = std::sync::Arc<std::sync::atomic::AtomicU64>;
+
+fn hub_clock(time: &Time) -> impl Fn() -> u64 + Send + 'static {
+    let time = time.clone();
+    move || time.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The fake hub's transport, refusing every call while `refuse` is set.
 struct Hostile {
     inner: FakeTransport,
+    /// The hub's time (`Run::time`).
+    time: Time,
     refuse: Cell<bool>,
     /// Writes the hub still takes before its disk is full (a 507).
     room: Cell<Option<usize>>,
@@ -388,7 +412,9 @@ impl Hostile {
                 }
                 if self.restart.get() {
                     let storage = SqliteStorage::open(&self.hub_db).unwrap();
-                    *self.inner.hub.lock().unwrap() = Hub::new(Box::new(storage), "local", LIBRARY);
+                    let mut hub = Hub::new(Box::new(storage), "local", LIBRARY);
+                    hub.set_clock(hub_clock(&self.time));
+                    *self.inner.hub.lock().unwrap() = hub;
                     self.down.set(false);
                 }
                 Err(TransportError::Offline)
@@ -415,6 +441,10 @@ impl Hostile {
 }
 
 impl Transport for Hostile {
+    /// As HTTP's answers do.
+    fn hub_time(&self) -> Option<(u64, u64)> {
+        Some((learning_skills_hub::lock(&self.inner.hub).now_ms(), learning_skills_store::now_ms()))
+    }
     fn push(&self, changes: &[Change]) -> Result<PushResult, TransportError> {
         self.over("push", || {
             self.write()?;
@@ -503,7 +533,7 @@ struct Device {
 impl Device {
     /// In a folder of its own, so its `assets/` and `audio/` are its own;
     /// `files` is the hub's, the same for every device.
-    fn new(hub: &SharedHub, files: &FakeFiles, dir: &std::path::Path, name: &str) -> Device {
+    fn new(hub: &SharedHub, files: &FakeFiles, time: &Time, dir: &std::path::Path, name: &str) -> Device {
         let hub_db = dir.join("hub.db");
         let dir = dir.join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -521,6 +551,7 @@ impl Device {
         inner.chats.set(true);
         Device { name: name.into(), db, engine, side, t: Hostile {
                 inner,
+                time: time.clone(),
                 refuse: Cell::new(false),
                 room: Cell::new(None),
                 cut: Cell::new(None),
@@ -788,6 +819,9 @@ fn plain(b: &learning_skills_engine::BlockView) -> String {
 const CLASH: &str = "↳ also edited on ";
 
 /// Every change on the hub, in its order: (id, stamp, note, kind).
+/// Taken whatever their clock (`hlc::fault_of`).
+const DECIDES_NOTHING: [&str; 2] = ["chat_line", "ai_access"];
+
 fn hub_stamps(hub: &SharedHub) -> Vec<(String, String, String, &'static str)> {
     let h = hub.lock().unwrap();
     let r = h.pull(None, 1_000_000).unwrap();
@@ -839,6 +873,9 @@ struct Model {
     /// Clocks that jumped back, and the widest a stamp's wall time was
     /// from the clocks' start, in milliseconds.
     clock_jumps: usize,
+    /// Clocks set past what the hub takes, and rounds refused for it.
+    clocks_ahead: usize,
+    clock_refusals: usize,
     widest_skew: u64,
     /// The hub put back from a copy, and rounds that went through for a
     /// device after one (it started over, if it had to).
@@ -889,6 +926,8 @@ struct Run {
     touched: Option<String>,
     /// Each device's clock, in milliseconds.
     clocks: [u64; DEVICES],
+    /// The true time: it moves on with every step of any device.
+    time: Time,
 }
 
 impl Run {
@@ -896,7 +935,10 @@ impl Run {
         let dir = tempfile::tempdir().unwrap();
         // On a file, as the Mac's is, so it can stop and start again.
         let storage = SqliteStorage::open(&dir.path().join("hub.db")).unwrap();
-        let hub: SharedHub = std::sync::Arc::new(std::sync::Mutex::new(Hub::new(Box::new(storage), "local", LIBRARY)));
+        let time: Time = std::sync::Arc::new(CLOCK_START.into());
+        let mut hub = Hub::new(Box::new(storage), "local", LIBRARY);
+        hub.set_clock(hub_clock(&time));
+        let hub: SharedHub = std::sync::Arc::new(std::sync::Mutex::new(hub));
         let files = FakeFiles::default();
         let clocks = SKEW.map(|s| CLOCK_START.saturating_add_signed(s));
         let devs = ["Mac", "iPhone", "Neovim"][..DEVICES]
@@ -904,14 +946,15 @@ impl Run {
             .zip(clocks)
             .map(|(n, at)| {
                 learning_skills_store::set_test_clock(Some(at));
-                Device::new(&hub, &files, dir.path(), &format!("SYNC TEST {n}"))
+                Device::new(&hub, &files, &time, dir.path(), &format!("SYNC TEST {n}"))
             })
             .collect();
-        Run { _dir: dir, hub, devs, m: Model::default(), counter: 0, touched: None, clocks }
+        Run { _dir: dir, hub, devs, m: Model::default(), counter: 0, touched: None, clocks, time }
     }
 
     /// `dev` takes a step: its clock moves on, and is the one read.
     fn clock(&mut self, dev: usize) {
+        self.time.fetch_add(TICK, std::sync::atomic::Ordering::Relaxed);
         self.clocks[dev] += TICK;
         learning_skills_store::set_test_clock(Some(self.clocks[dev]));
     }
@@ -941,6 +984,8 @@ impl Run {
             | Op::Recording { dev, .. }
             | Op::Skew { dev, .. }
             | Op::ClockBack { dev, .. }
+            | Op::ClockAhead { dev, .. }
+            | Op::ClockRight { dev }
             | Op::Unpair { dev, .. }
             | Op::File { dev, .. }
             | Op::NoFiles { dev, .. }
@@ -957,6 +1002,15 @@ impl Run {
             Op::ClockBack { ms, .. } => {
                 self.clocks[dev] = self.clocks[dev].saturating_sub(ms);
                 self.m.clock_jumps += 1;
+                return Ok(());
+            }
+            Op::ClockAhead { ms, .. } => {
+                self.clocks[dev] += ms;
+                self.m.clocks_ahead += 1;
+                return Ok(());
+            }
+            Op::ClockRight { .. } => {
+                self.clocks[dev] = self.time.load(std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
             Op::Unpair { rounds, .. } => {
@@ -1010,7 +1064,9 @@ impl Run {
             let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
         }
         std::fs::copy(&from, &db).map_err(|e| format!("restore: {e}"))?;
-        *h = Hub::new(Box::new(SqliteStorage::open(&db).unwrap()), "local", LIBRARY);
+        let mut back = Hub::new(Box::new(SqliteStorage::open(&db).unwrap()), "local", LIBRARY);
+        back.set_clock(hub_clock(&self.time));
+        *h = back;
         drop(h);
         for d in &mut self.devs {
             d.behind_restore = true;
@@ -1019,10 +1075,11 @@ impl Run {
         Ok(())
     }
 
-    /// The latest stamp among the changes `dev` has applied.
+    /// The latest stamp among the changes `dev` has applied. Not of the
+    /// kinds whose clock decides nothing: no clock follows one too far ahead.
     fn seen_up_to(&self, dev: usize) -> Option<String> {
         let handled = self.devs[dev].handled();
-        hub_stamps(&self.hub).into_iter().filter(|(id, ..)| handled.contains(id)).map(|(_, hlc, ..)| hlc).max()
+        hub_stamps(&self.hub).into_iter().filter(|(id, _, _, kind)| handled.contains(id) && !DECIDES_NOTHING.contains(kind)).map(|(_, hlc, ..)| hlc).max()
     }
 
     fn step(&mut self, op: Op) -> Result<(), String> {
@@ -1119,7 +1176,7 @@ impl Run {
                 e(d.engine.delete(uid), "delete")?;
             }
             Op::Sync { dev, fault } => self.sync(dev, fault)?,
-            Op::Skew { .. } | Op::ClockBack { .. } | Op::Unpair { .. } | Op::NoFiles { .. } | Op::HubBackup | Op::HubRestore => {}
+            Op::Skew { .. } | Op::ClockBack { .. } | Op::ClockAhead { .. } | Op::ClockRight { .. } | Op::Unpair { .. } | Op::NoFiles { .. } | Op::HubBackup | Op::HubRestore => {}
             Op::Lock { dev, note, level } => {
                 use learning_skills_store::ai_marks::{self, AiLevel};
                 let d = &self.devs[dev];
@@ -1258,7 +1315,7 @@ impl Run {
         let pulls_first = d.pulls_first();
         let cursor_before = d.cursor();
         let handled_before = d.handled();
-        let (pushed_before, _) = d.log();
+        let (pushed_before, waiting_before) = d.log();
         let r = if matches!(fault, Fault::CrashMidAnswer) {
             // The notes' round on its own database, stopped after one chunk;
             // then the app starts again and reads what's stored.
@@ -1379,16 +1436,21 @@ impl Run {
             return Ok(());
         }
         // The hub's disk filled part way: the round says so, what the hub
-        // took is marked pushed (checked above), the rest waits, and the
-        // cursor stays (nothing was pulled after the refused push).
+        // took is marked pushed (checked above), the rest waits, and what's
+        // there still comes, all of it.
         if let (Fault::DiskFullMidRound, Err(err), false) = (fault, &r, offline) {
             if !format!("{err:?}").contains(learning_skills_engine::MAC_DISK_FULL) {
                 return Err(at(format!("a full hub disk was reported as something else: {err:?}")));
             }
-            if cursor != cursor_before && !restarting && !pulls_first {
-                return Err(at(format!("a round stopped by a full disk moved the cursor from {cursor_before:?} to {cursor:?}")));
+            let seq = |c: &Option<String>| c.as_deref().and_then(|c| c.parse::<u64>().ok()).unwrap_or(0);
+            let newest = on_hub.values().copied().max().unwrap_or(0);
+            if !restarting && !behind && seq(&cursor) != newest {
+                return Err(at(format!("a full disk kept what's there from coming: the cursor went from {cursor_before:?} to {cursor:?}, the hub's newest is {newest}")));
             }
-            if pushed.len() > pushed_before.len() {
+            // Some went and the rest waits. (Not by what's marked pushed:
+            // the pull after it read those back, and that clears them.)
+            let (_, waiting) = d.log();
+            if waiting > 0 && waiting < waiting_before {
                 self.m.full_part_way += 1;
             }
             return Ok(());
@@ -1403,6 +1465,18 @@ impl Run {
             if pushed.len() > pushed_before.len() {
                 return Err(at("a round that didn't reach the hub marked changes pushed".into()));
             }
+            return Ok(());
+        }
+        // Its clock is far ahead: it says so, nothing it made went (the
+        // hub's own check, below, that nothing far ahead is there), and it
+        // still pulled.
+        if let (Err(err), None) = (&r, cut_at)
+            && format!("{err:?}").contains("differ by")
+        {
+            if self.clocks[dev].abs_diff(self.time.load(std::sync::atomic::Ordering::Relaxed)) <= 600_000 {
+                return Err(at(format!("refused for a clock that's right: {err:?}")));
+            }
+            self.m.clock_refusals += 1;
             return Ok(());
         }
         // The connection dropped part way: what the hub took is marked
@@ -1516,6 +1590,9 @@ impl Run {
             d.unpaired = 0;
             d.no_files = 0;
         }
+        // And every clock is right.
+        self.clocks = [self.time.load(std::sync::atomic::Ordering::Relaxed); DEVICES];
+        learning_skills_store::set_test_clock(Some(self.clocks[0]));
         let mut last = None;
         for _ in 0..8 {
             for i in 0..DEVICES {
@@ -1528,6 +1605,14 @@ impl Run {
             last = Some(now);
         }
         let snaps = last.unwrap();
+        // Nothing in the log was ever stamped past the limit, but for the
+        // two kinds whose clock decides nothing (`hlc::fault_of`).
+        let limit = self.time.load(std::sync::atomic::Ordering::Relaxed) + learning_skills_store::hlc::MAX_AHEAD_MS;
+        if let Some((id, hlc, ..)) = hub_stamps(&self.hub).into_iter().find(|(_, h, _, kind)| {
+            !DECIDES_NOTHING.contains(kind) && learning_skills_store::hlc::Hlc::parse(h).is_none_or(|h| h.wall_ms > limit)
+        }) {
+            return Err(format!("change {id} reached the hub stamped {hlc}, over ten minutes ahead"));
+        }
         // AI marks (0a): every mark any device made or took is held, the
         // same, by every device, whatever the hub lost to a restore. A
         // mark missing on a device means the AI there may read a note
@@ -1715,6 +1800,9 @@ struct Tally {
     chats: usize,
     full_part_way: usize,
     clock_jumps: usize,
+    /// Clocks set past what the hub takes, and rounds refused for it.
+    clocks_ahead: usize,
+    clock_refusals: usize,
     widest_skew: u64,
     cuts: BTreeMap<(&'static str, bool), usize>,
     cuts_between: usize,
@@ -1744,6 +1832,8 @@ fn run_counted(ops: &[Op], tally: &mut Tally) -> Option<String> {
     tally.chats += r.m.chats;
     tally.full_part_way += r.m.full_part_way;
     tally.clock_jumps += r.m.clock_jumps;
+    tally.clocks_ahead += r.m.clocks_ahead;
+    tally.clock_refusals += r.m.clock_refusals;
     tally.cuts_between += r.m.cuts_between;
     tally.unpaired_rounds += r.m.unpaired_rounds;
     tally.unpaired_waiting += r.m.unpaired_waiting;
@@ -1837,6 +1927,9 @@ fn check_seeds_with(seeds: impl Iterator<Item = u64>, len: usize, make: fn(u64, 
     }
     if tally.unpaired_rounds > 0 {
         println!("{} rounds refused with the device removed, {} with its own changes waiting", tally.unpaired_rounds, tally.unpaired_waiting);
+    }
+    if tally.clocks_ahead > 0 {
+        println!("{} clocks set over ten minutes ahead, {} rounds that couldn't send for it", tally.clocks_ahead, tally.clock_refusals);
     }
     println!(
         "{scripts} scripts of {len} ops: {} syncs, {} clashes kept, {} edits kept over a delete, {} answers cut after their first chunk, {} files on every device, {} rounds stopped part way by a full hub disk, {} clocks jumped back, stamps up to {} s from the start",
@@ -2065,6 +2158,7 @@ fn the_sync_rules_hold_with_the_wider_faults() {
     assert!(t.unpaired_waiting > 0, "no device was removed with changes of its own waiting");
     assert!(t.cuts_between > 0, "no connection was cut between two pushes or two pulls of one round");
     assert!(t.clock_jumps > 0 && t.widest_skew > 60_000, "the clocks weren't set apart or sent back");
+    assert!(t.clocks_ahead > 0 && t.clock_refusals > 0, "no round was refused for a clock ahead");
     assert!(t.restores > 0 && t.caught_up > 0 && t.restated > 0, "no restore sent anything again ({} restores)", t.restores);
     // Chats with the restores (restate-chat-lines.md test 5): every
     // device ends with the same chats, lines and titles (the end check).

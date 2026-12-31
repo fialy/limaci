@@ -311,7 +311,7 @@ fn the_hub_reads_chats_and_refuses_a_bad_chat_op_whole() {
     let auth = format!("Bearer {}", p.token);
     let lib = p.library_id.clone();
     let change = |id: &str, op: serde_json::Value| {
-        serde_json::json!({"v":1,"id":id,"device":"p","device_name":"P","uid":op.get("chat_uid").or(op.get("uid")).unwrap(),"hlc":format!("{}.0.p", 1_766_260_000_000_i64),"library_id":lib,"enc":"none","op":op}).to_string()
+        serde_json::json!({"v":1,"id":id,"device":"p","device_name":"P","uid":op.get("chat_uid").or(op.get("uid")).unwrap(),"hlc":format!("{:016}.000000.p", 1_766_260_000_000_i64),"library_id":lib,"enc":"none","op":op}).to_string()
     };
     let line = |kind: &str, provider: &str, part: u32, parts: u32, text: &str| serde_json::json!({"type":"ChatLineAdded","uid":"l1","chat_uid":"c1","kind":kind,"text":text,"ts":1,"provider":provider,"part":part,"parts":parts});
     let note = change("n1", serde_json::json!({"type":"NoteRenamed","uid":"u","title":"SYNC TEST t"}));
@@ -398,7 +398,7 @@ fn the_hub_reads_ai_access_and_refuses_a_bad_one_whole() {
     let auth = format!("Bearer {}", p.token);
     let lib = p.library_id.clone();
     let change = |id: &str, op: serde_json::Value| {
-        serde_json::json!({"v":1,"id":id,"device":"p","device_name":"P","uid":"u","hlc":format!("{}.0.p", 1_766_260_000_000_i64),"library_id":lib,"enc":"none","op":op}).to_string()
+        serde_json::json!({"v":1,"id":id,"device":"p","device_name":"P","uid":"u","hlc":format!("{:016}.000000.p", 1_766_260_000_000_i64),"library_id":lib,"enc":"none","op":op}).to_string()
     };
     let set = |level: &str, mark: &str, covers: usize| serde_json::json!({"type":"NoteAiAccessSet","uid":"u","mark":mark,"level":level,"covers":vec!["m0"; covers]});
     let push = |changes: Vec<String>| match ureq::post(&format!("{addr}/v1/changes")).set("Authorization", &auth).send_json(serde_json::json!({ "changes": changes })) {
@@ -428,4 +428,39 @@ fn the_hub_reads_ai_access_and_refuses_a_bad_one_whole() {
     let (port, old) = fake_answer("200 OK", body, 1);
     assert_eq!(HttpTransport::new(&format!("127.0.0.1:{port}"), "token").reads_ai_access(), Ok(false));
     let _ = old.join();
+}
+
+/// A change stamped over ten minutes ahead of the Mac: the whole push is
+/// a 409 that says the Mac's time, and the client knows it for what it
+/// is. The Mac's answers carry its time (`Date`), which the client keeps.
+#[test]
+fn a_clock_too_far_ahead_is_a_409_the_client_understands() {
+    let path = scratch("clock");
+    let (_mac, server) = mac(&path, Arc::new(AtomicUsize::new(0)));
+    let addr = format!("http://127.0.0.1:{}", server.port);
+    let p = pair(&addr, &server.new_code(), "p", "P").unwrap();
+    let t = HttpTransport::new(&addr, &p.token);
+    assert_eq!(t.hub_time(), None);
+    let now = learning_skills_store::now_ms();
+    let change = |id: &str, hlc: String| {
+        let op = learning_skills_store::change::Op::NoteRenamed { uid: "u".into(), title: "SYNC TEST".into() };
+        learning_skills_store::change::Change::new(id.into(), "p".into(), "P".into(), hlc, p.library_id.clone(), op)
+    };
+    let at = |ms: u64| format!("{ms:016}.000000.p");
+    match t.push(&[change("fine", at(now)), change("far", at(now + 11 * 60_000))]) {
+        Err(TransportError::Clock(r)) => {
+            assert_eq!((r.bad, r.change.as_str()), (false, "far"));
+            assert!(r.hub_ms.abs_diff(now) < 60_000);
+        }
+        r => panic!("{r:?}"),
+    }
+    assert!(matches!(t.push(&[change("bad", "soon".into())]), Err(TransportError::Clock(r)) if r.bad));
+    assert!(t.pull(None, 100).unwrap().changes.iter().all(|c| !["fine", "far", "bad"].contains(&c.change.id.as_str())), "nothing stored");
+    let (hub, own) = t.hub_time().expect("the answer's Date");
+    assert!(hub.abs_diff(own) < 5_000, "{hub} {own}");
+    // The Mac's card says it too, until the device's changes are taken.
+    let words = server.clock_refused_words().expect("said on the card");
+    assert!(words.starts_with("P\u{2019}s changes carry a time 1") && words.contains(learning_skills_sync::CLOCK_WORDS), "{words}");
+    t.push(&[change("fine", at(now))]).unwrap();
+    assert_eq!(server.clock_refused_words(), None);
 }

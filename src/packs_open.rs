@@ -1,4 +1,4 @@
-//! "Open in Robora" (`docs/design/public-notes.md` §9): a pack page's
+//! "Open in Limaci" (`docs/design/public-notes.md` §9): a pack page's
 //! `robora://pack/<id>` link opens the pack in Find packs, ready for
 //! Download…. The link is checked here, at the boundary
 //! (`learning_skills_packs::pack_from_link`: the scheme, `pack/`, and an
@@ -39,13 +39,19 @@ pub fn start(rx: async_channel::Receiver<Vec<String>>, cx: &mut App) {
     .detach();
 }
 
-/// Open `link`'s pack in Find packs. False for anything not a pack link.
+/// Open `link`'s pack in Find packs; while that's off, only say so (nothing
+/// is asked of the server). False for anything not a pack link.
 pub fn open_link(ws: &mut Workspace, link: &str, window: &mut Window, cx: &mut Context<Workspace>) -> bool {
     let Some(id) = learning_skills_packs::pack_from_link(link) else { return false };
+    if !crate::packs_ui::find_packs_on(cx) {
+        crate::packs_download::show_toast(ws, crate::packs_ui::FIND_PACKS_OFF.into(), String::new(), String::new(), cx);
+        return true;
+    }
     ws.open_find_packs(window, cx);
     if let Some(v) = ws.packs.find_view() {
         v.update(cx, |v, cx| v.open_pack_id(id, window, cx));
     }
+    ws.keep_report_keys(window, cx);
     true
 }
 

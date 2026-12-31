@@ -2,7 +2,7 @@
 //! §1): the library and what goes with it live here, in an `Entity` held in
 //! a GPUI global, and every `Workspace` keeps a handle to it.
 
-use crate::{persistence, study};
+use crate::persistence;
 use gpui::{App, AppContext, Entity, Global};
 use learning_skills_core::{DocId, Library};
 use std::collections::{HashMap, HashSet};
@@ -16,18 +16,18 @@ pub struct Shared {
     /// Notes deleted here in this session, and what each was under: where
     /// a window or pane that showed one goes (`next_after_gone`).
     pub was_under: HashMap<DocId, DocId>,
-    /// Study sessions migrated from the plugin. Loaded once per launch.
-    pub study: study::StudyLog,
-    /// The study session running or paused now, if any.
-    pub active_session: Option<study::ActiveSession>,
-    /// The session the Mac's sleep paused (its id): the wake resumes only
-    /// that one, once, and only if it's still paused. A new launch knows
-    /// of none, so a session left so starts paused.
-    pub sleep_paused: Option<i64>,
+    /// The undo of the notes left in this session (`kept_undo`).
+    pub kept_undo: crate::kept_undo::KeptUndo,
+    /// The titles made from a note's own words in this session.
+    pub auto_titles: crate::app::auto_title::AutoTitles,
     /// Saved chats, most recently updated first (the sidebar's Chats tab).
     pub chats: Vec<persistence::ChatSummary>,
     /// The hub phones sync with, while it's on (`phone`).
     pub phone_hub: Option<crate::phone::PhoneHub>,
+    /// What the sync round under way began with (`unsaved`).
+    pub round_start: crate::unsaved::RoundStart,
+    /// He chose "Quit Without Them": the last save at a quit is skipped.
+    pub quit_without: bool,
     /// Pinned docs, in user-chosen order. Rendered as a separate section
     /// above the main tree.
     pub pinned: Vec<DocId>,
@@ -41,15 +41,33 @@ pub struct Shared {
     /// The recording into a note that's running, if any: the app's, so it
     /// ends well whatever is open (`recording`).
     pub recording: Option<crate::recording::Running>,
+    /// The recordings cut off on this Mac, as the app started.
+    pub cut_off: Vec<learning_skills_core::BlockId>,
     /// Recordings that play or are paused in the middle (`clip`), and the
     /// clock that runs while one plays or records.
     pub clips: Vec<crate::clip::Clip>,
     pub clip_clock: Option<gpui::Task<()>>,
+    /// The recordings whose words were asked for since the app started,
+    /// with what was changed in them and Claude's feedback (`said_pane`).
+    pub said: Vec<Entity<crate::said_pane::Said>>,
     /// The window that was active last: where the AI's calls go while
     /// the app is in the background (ai-control.md §1, windows.md §6).
     pub last_active: Option<gpui::AnyWindowHandle>,
     /// Who's signed in, for packs (`packs_ui`): every window shows the same.
     pub account: crate::account_client::AccountState,
+    /// Where the notes sync, and a move to or from the account.
+    pub account_sync: crate::account_sync::AccountSync,
+}
+
+impl Shared {
+    /// Note `id`'s title, typed by a person.
+    pub fn set_title_by_hand(&mut self, id: DocId, title: &str) -> bool {
+        if let Some(slug) = self.library.slug(id) {
+            self.auto_titles.named(slug);
+        }
+        self.library.title_given(id);
+        self.library.set_title(id, title)
+    }
 }
 
 struct AppShared(Entity<Shared>);

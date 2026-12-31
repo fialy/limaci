@@ -187,11 +187,34 @@ fn on_a_link_open_and_copy_link_address(cx: &mut TestAppContext) {
     assert_eq!(clipboard(cx).as_deref(), Some("https://example.org/x"));
     right_click(cx, p);
     click(cx, "msg-link-open");
+    assert!(!cx.has_pending_prompt(), "a plain link: nothing in between (`link_ask`)");
     assert_eq!(cx.opened_url().as_deref(), Some("https://example.org/x"));
     // Off the link: no link rows.
     let p = at(&ws, i, 0..2, cx);
     right_click(cx, p);
     assert!(cx.debug_bounds("msg-link-open").is_none());
+}
+
+/// A YouTube link in a reply: Open is the browser, with no question, and
+/// Open in Shadowing Window plays it.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_youtube_link_in_a_reply_has_both_ways(cx: &mut TestAppContext) {
+    let _g = guard("youtube");
+    let (ws, cx) = open(cx);
+    ask(&ws, "Where?", "See [the video](https://www.youtube.com/watch?v=jNQXAC9IVRw&t=30) now.", false, cx);
+    let i = last(&ws, cx);
+    let p = at(&ws, i, 8..12, cx);
+    let windows = |cx: &mut VisualTestContext| cx.update(|_, cx| cx.windows().len());
+    let before = windows(cx);
+    right_click(cx, p);
+    click(cx, "msg-link-open");
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(cx.opened_url().as_deref(), Some("https://www.youtube.com/watch?v=jNQXAC9IVRw&t=30"));
+    assert_eq!(windows(cx), before, "no window of the app's");
+    right_click(cx, p);
+    click(cx, "msg-link-shadow");
+    assert_eq!(windows(cx), before + 1, "the shadowing window");
 }
 
 /// A right-click while the reply streams: the menu stays open as the
@@ -314,7 +337,7 @@ fn insert_into_note_puts_a_reply_at_the_caret(cx: &mut TestAppContext) {
     let (ws, cx) = open(cx);
     let id = ws.read_with(cx, |ws, _| ws.current.expect("a note is open"));
     let args = serde_json::json!({ "id_or_slug": id.0.to_string(), "markdown": "Hello world" });
-    let r = ws.update(cx, |ws, cx| ws.apply_tool_call("write_note", &args, crate::mcp::Asked::No, cx));
+    let r = ws.update(cx, |ws, cx| ws.apply_tool_call("write_note", &args, crate::mcp::Asked::Yes, cx));
     assert!(matches!(r, Ok(crate::mcp::Outcome::Done(_))));
     cx.run_until_parked();
     ask(&ws, "A word?", "big", false, cx);
@@ -366,7 +389,7 @@ use learning_skills_core::editor::{Pos, Sel};
 fn note_with(ws: &Entity<Workspace>, md: &str, at: usize, cx: &mut VisualTestContext) -> learning_skills_core::DocId {
     let id = ws.read_with(cx, |ws, _| ws.current.expect("a note is open"));
     let args = serde_json::json!({ "id_or_slug": id.0.to_string(), "markdown": md });
-    let r = ws.update(cx, |ws, cx| ws.apply_tool_call("write_note", &args, crate::mcp::Asked::No, cx));
+    let r = ws.update(cx, |ws, cx| ws.apply_tool_call("write_note", &args, crate::mcp::Asked::Yes, cx));
     assert!(matches!(r, Ok(crate::mcp::Outcome::Done(_))), "{r:?}");
     cx.run_until_parked();
     caret_at_end(ws, at, cx);
@@ -699,4 +722,101 @@ fn an_empty_selection_part_is_greyed(cx: &mut TestAppContext) {
         ed.insert_taken = Some(String::new());
     });
     assert_eq!(view(&ws, reply, cx).read_with(cx, |ed, _| ed.insert_item()), ("Insert Selection into Note", false));
+}
+
+/// A chat opened again: an answer in two pieces with a step between them,
+/// then one in one piece.
+fn two_answers(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    let say = |t: &str| Line::Assistant(t.into());
+    let log = vec![
+        Line::User("q".into()),
+        say("Let me **look**.\n"),
+        crate::live_steps::stored_line("search", None),
+        say("Found *it*."), // 3
+        Line::User("again".into()),
+        say("Yes.\n"), // 5
+    ];
+    ws.update(cx, |ws, cx| {
+        ws.chat.update(cx, |c, cx| {
+            c.show_chat(Some(1), log, None);
+            cx.notify();
+        })
+    });
+    settle(cx);
+    ws.update(cx, |ws, cx| {
+        ws.agent_follow = false;
+        ws.agent_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    settle(cx);
+}
+
+/// The lines with a copy button under them.
+fn buttons(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<usize> {
+    let n = last(ws, cx);
+    (0..=n).filter(|i| cx.debug_bounds(Box::leak(format!("agent-copy-{i}").into_boxed_str())).is_some()).collect()
+}
+
+/// An answer's pieces: the steps and the empty ones aren't in what's
+/// copied; one piece is copied as it is.
+#[test]
+fn an_answer_is_its_pieces_in_order() {
+    use crate::agent_panel::{answer_markdown, answers};
+    let say = |t: &str| Line::Assistant(t.into());
+    let step = || crate::live_steps::stored_line("search", None);
+    let log = [Line::User("q".into()), say("One.\n"), step(), say(""), say("\n- two\n"), step(), Line::User("r".into()), step(), Line::User("s".into()), say("Three.\n")];
+    assert_eq!(answers(&log), [(1, 4), (9, 9)]);
+    for i in [1, 4] {
+        assert_eq!(answer_markdown(&log, i).as_deref(), Some("One.\n\n- two"));
+    }
+    assert_eq!(answer_markdown(&log, 9).as_deref(), Some("Three.\n"));
+    assert_eq!(answer_markdown(&log, 7), None, "a turn without text");
+}
+
+/// One button per answer, under its end: it copies all of the answer, and
+/// has the check; Copy Message still copies its own piece. Between two
+/// pieces there's no room for a button: they're as far apart as two
+/// paragraphs.
+#[gpui::test]
+fn one_copy_button_under_the_whole_answer(cx: &mut TestAppContext) {
+    let _g = guard("answer");
+    let (ws, cx) = open(cx);
+    two_answers(&ws, cx);
+    assert_eq!(buttons(&ws, cx), [3, 5]);
+    let (first, second) = (cx.debug_bounds("agent-reply-1").unwrap(), cx.debug_bounds("agent-reply-3").unwrap());
+    assert_eq!(second.top(), first.bottom(), "only the paragraphs' own margins");
+    // The first piece hovered: the button under the last is the answer's.
+    cx.simulate_mouse_move(first.center(), None, Modifiers::none());
+    click(cx, "agent-copy-3");
+    assert_eq!(clipboard(cx).as_deref(), Some("Let me **look**.\n\nFound *it*."));
+    assert_eq!(ws.read_with(cx, |ws, _| ws.copied_reply), Some(3), "the check");
+    let p = at(&ws, 1, 0..2, cx);
+    right_click(cx, p);
+    click(cx, "msg-copy-all");
+    assert_eq!(clipboard(cx).as_deref(), Some("Let me **look**.\n"), "Copy Message: that piece");
+}
+
+/// While an answer is written it has no button, also not under its first
+/// piece; stopped, it has one, and its text stays where it was.
+#[gpui::test]
+fn a_stopped_answer_gets_its_button(cx: &mut TestAppContext) {
+    let _g = guard("answer-stopped");
+    let (ws, cx) = open(cx);
+    ask(&ws, "Before", "Yes.", false, cx);
+    assert_eq!(buttons(&ws, cx), [1]);
+    let tx = ask(&ws, "And now?", "Let me look.", true, cx);
+    for ev in [ClaudeEvent::ToolUse("mcp__learning-skills-app__search".into()), ClaudeEvent::MessageStart, ClaudeEvent::Delta("Found it.".into())] {
+        tx.send_blocking(RunEvent::Claude(ev)).unwrap();
+        settle(cx);
+    }
+    let end = last(&ws, cx);
+    assert_eq!(buttons(&ws, cx), [1], "none while it's written");
+    let name: &'static str = Box::leak(format!("agent-reply-{end}").into_boxed_str());
+    let was = cx.debug_bounds(name).expect("its second piece");
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, cx| c.stop(cx)));
+    cx.run_until_parked();
+    assert_eq!(buttons(&ws, cx), [1, end], "one, under its end");
+    assert_eq!(cx.debug_bounds(name).unwrap(), was, "nothing jumps");
+    ws.update(cx, |ws, cx| ws.copy_answer(end, cx));
+    assert_eq!(clipboard(cx).as_deref(), Some("Let me look.\n\nFound it."));
 }

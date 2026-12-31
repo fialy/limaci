@@ -168,10 +168,6 @@ pub fn start(ws: &Entity<Workspace>, b: BlockId, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-pub fn pill(b: BlockId) -> &'static str {
-    Box::leak(format!("audio-pill-{}", b.0).into_boxed_str())
-}
-
 pub fn stop(b: BlockId) -> &'static str {
     Box::leak(format!("audio-stop-{}", b.0).into_boxed_str())
 }
@@ -210,7 +206,7 @@ fn recorded(note: DocId) {
     assert!(!src.contains('/') && src.ends_with(".m4a"), "a bare name: {src}");
     let file = super::clip_file(&src).expect("its file, in audio/");
     let n = name(note);
-    assert!(n.starts_with("Recording, ") && n == crate::clip_name::of_file(&file), "named after its date: {n}");
+    assert!(n.starts_with("Recording, ") && n == format!("{} \u{b7} try 1", crate::clip_name::of_file(&file)), "named after its date, the first of its tries: {n}");
     assert_eq!(len, 12.5);
     assert!(std::fs::read(&file).is_ok(), "its file: {src}");
 }
@@ -289,9 +285,9 @@ fn a_click_on_a_stuck_block_stops_nothing(cx: &mut TestAppContext) {
         })
     });
     start(&ws, B, cx);
-    assert!(cx.debug_bounds("audio-interrupted-500").is_some());
-    assert!(cx.debug_bounds(pill(BlockId(500))).is_none(), "nothing to stop there");
-    click("audio-interrupted-500", cx);
+    assert!(cx.debug_bounds("audio-elsewhere-500").is_some());
+    assert!(cx.debug_bounds(stop(BlockId(500))).is_none(), "nothing to stop there");
+    click("audio-elsewhere-500", cx);
     assert_eq!(COUNT.get(), (1, 0));
     click(stop(B), cx);
     flush(&ws, cx);
@@ -484,12 +480,121 @@ fn a_cut_off_recording_says_so_and_can_be_removed(cx: &mut TestAppContext) {
     super::recover(&mut lib);
     assert_eq!(kept(), "");
     assert_eq!(saved(n, B), Some((String::new(), 0.)), "only drawn");
+    assert_eq!(super::cut_off(), [B], "known at every later launch");
+    // As the app has it from its start.
+    ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| sh.cut_off = super::cut_off()));
     ws.update(cx, |_, cx| cx.notify());
     cx.run_until_parked();
     assert!(cx.debug_bounds("audio-interrupted-501").is_some());
     click("audio-remove-501", cx);
+    assert!(cx.pending_prompt().is_none(), "nothing to ask: it runs nowhere");
     flush(&ws, cx);
     assert_eq!(saved(n, B), None);
+}
+
+/// Cut off on this Mac: said, with Remove, at the launch after and at
+/// every one after that, until it's removed.
+#[gpui::test]
+fn one_cut_off_here_has_its_remove_after_restarts(cx: &mut TestAppContext, second: &mut TestAppContext, third: &mut TestAppContext) {
+    let _g = guard("cut-off-restart");
+    let n = {
+        let (ws, cx) = open(cx);
+        let n = note(&ws, "SYNC TEST a", cx);
+        start(&ws, B, cx);
+        crash(ws, b"half", cx);
+        n
+    };
+    for (app, last) in [(second, false), (third, true)] {
+        let (ws, cx) = open(app);
+        ws.update_in(cx, |ws, window, cx| ws.open(n, window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("audio-interrupted-501").is_some(), "last launch: {last}");
+        assert!(cx.debug_bounds("audio-elsewhere-501").is_none());
+        if last {
+            click("audio-remove-501", cx);
+            flush(&ws, cx);
+            assert_eq!(saved(n, B), None);
+        } else {
+            assert!(cx.debug_bounds("audio-remove-501").is_some());
+        }
+    }
+}
+
+/// Its note deleted and brought back, which gives the note another number
+/// here: the cut-off recording still has its Remove.
+#[gpui::test]
+fn one_cut_off_here_has_its_remove_when_its_note_is_restored(cx: &mut TestAppContext, again: &mut TestAppContext) {
+    let _g = guard("cut-off-restored");
+    crate::persistence::write_meta(crate::trash_ui::SWITCH, "1");
+    let n = {
+        let (ws, cx) = open(cx);
+        let n = note(&ws, "SYNC TEST a", cx);
+        start(&ws, B, cx);
+        crash(ws, b"half", cx);
+        n
+    };
+    let (ws, cx) = open(again);
+    let uid = |id: DocId| -> String { crate::persistence::open().unwrap().query_row("SELECT uid FROM cards WHERE id = ?1", [id.0 as i64], |r| r.get(0)).unwrap() };
+    let a = uid(n);
+    note(&ws, "SYNC TEST after it", cx);
+    ws.update_in(cx, |ws, window, cx| ws.delete_doc(n, window, cx));
+    cx.simulate_prompt_answer("Delete");
+    cx.run_until_parked();
+    ws.update_in(cx, |ws, window, cx| ws.restore_deleted(&a, window, cx));
+    cx.run_until_parked();
+    let back = ws.read_with(cx, |ws, _| ws.current).expect("it opens");
+    assert_eq!(uid(back), a);
+    assert_ne!(back, n, "another number, or this proves nothing");
+    assert!(cx.debug_bounds("audio-interrupted-501").is_some() && cx.debug_bounds("audio-remove-501").is_some());
+}
+
+/// One this Mac knows nothing of (the phone records it now): said to be
+/// another device's. Its Remove would stop it there, so it asks first:
+/// only a yes takes the block out, and ⌘Z brings it back.
+#[gpui::test]
+fn one_running_on_another_device_asks_before_its_remove(cx: &mut TestAppContext) {
+    let _g = guard("elsewhere");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST a", cx);
+    ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| sh.cut_off = vec![BlockId(500)]));
+    edit(&ws, cx, |c| {
+        c.doc.blocks[1].kind = BlockKind::Audio { src: String::new(), duration_s: 0. };
+        c.touch();
+    });
+    assert!(cx.debug_bounds("audio-elsewhere-501").is_some());
+    assert!(cx.debug_bounds("audio-interrupted-501").is_none());
+    let as_the_phone_has_it = Some((String::new(), 0.));
+    let steps = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.revision());
+    let before = steps(cx);
+    click("audio-remove-501", cx);
+    let (asked, detail) = cx.pending_prompt().expect("it asks");
+    assert_eq!(asked, crate::editor::kept::REMOVE_QUESTION);
+    assert_eq!(detail, crate::editor::kept::REMOVE_DETAIL);
+    assert_eq!(steps(cx), before, "nothing before the answer");
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    flush(&ws, cx);
+    assert_eq!((steps(cx), saved(n, B)), (before, as_the_phone_has_it.clone()), "a no changes nothing");
+    click("audio-remove-501", cx);
+    cx.simulate_prompt_answer("Remove");
+    cx.run_until_parked();
+    flush(&ws, cx);
+    assert_eq!(saved(n, B), None);
+    assert!(cx.debug_bounds("audio-elsewhere-501").is_none());
+    edit(&ws, cx, |c| assert!(c.undo()));
+    flush(&ws, cx);
+    assert_eq!(saved(n, B), as_the_phone_has_it, "the same block back, in one step");
+    assert!(super::cut_off().is_empty(), "never taken for one cut off here");
+    // Its recording came while the question was open: it stays.
+    click("audio-remove-501", cx);
+    let done = BlockKind::Audio { src: "a.m4a".into(), duration_s: 3. };
+    edit(&ws, cx, |c| {
+        c.doc.blocks[1].kind = done.clone();
+        c.touch();
+    });
+    cx.simulate_prompt_answer("Remove");
+    cx.run_until_parked();
+    assert_eq!(shown(&ws, B, cx), Some(done));
 }
 
 /// Only a plain name of a file in `audio/` is taken.
@@ -530,6 +635,39 @@ fn an_edit_not_saved_yet_stays(cx: &mut TestAppContext) {
     assert_eq!(lib.get(n).unwrap().blocks[0].text.text, "SYNC TEST typed");
 }
 
+/// Stopped while another note is shown: back in its own, ⌘Z and ⇧⌘Z
+/// still work, and no step brings back a block that's still recording.
+#[gpui::test]
+fn undo_after_it_ended_in_a_note_not_shown(cx: &mut TestAppContext) {
+    let _g = guard("kept-undo");
+    let (ws, cx) = open(cx);
+    let other = note(&ws, "SYNC TEST b", cx);
+    let n = note(&ws, "SYNC TEST a", cx);
+    start(&ws, B, cx);
+    edit(&ws, cx, |c| {
+        c.checkpoint();
+        c.doc.blocks[0].text = RichText::plain("SYNC TEST typed");
+    });
+    flush(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| ws.open(other, window, cx));
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| ws.end_recording(cx));
+    recorded(n);
+    ws.update_in(cx, |ws, window, cx| ws.open(n, window, cx));
+    cx.run_until_parked();
+    edit(&ws, cx, |c| {
+        let ended = |c: &learning_skills_core::Core| c.doc.blocks.iter().all(|b| !b.kind.is_recording());
+        assert!(c.can_undo() && ended(c));
+        while c.undo() {
+            assert!(ended(c));
+        }
+        while c.redo() {
+            assert!(ended(c));
+        }
+        assert_eq!(c.doc.blocks[0].text.text, "SYNC TEST typed");
+    });
+}
+
 /// The first recording and notes typed at once, with real keys: the words
 /// are in a paragraph below, and Backspace back to its start and past it
 /// doesn't end the recording.
@@ -559,6 +697,167 @@ fn notes_typed_while_it_runs_go_below_it(cx: &mut TestAppContext) {
     let after = texts(cx);
     assert_eq!((after.len(), after[0].as_str(), after[2].as_str()), (3, "SYNC TEST", "notes"));
     assert_eq!(after[1], name(n), "its name, nothing typed");
+}
+
+/// Everything selected and ⌫, a letter, or the AI's replace: it runs on,
+/// and the note stays as it is.
+#[gpui::test]
+fn a_selection_replaced_never_stops_it(cx: &mut TestAppContext) {
+    let _g = guard("selected");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST a", cx);
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    start(&ws, B, cx);
+    let before = ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks.clone());
+    edit(&ws, cx, |c| {
+        let pos = |block| learning_skills_core::Pos { block, offset: 0 };
+        let last = c.doc.blocks.last().unwrap().id;
+        assert_ne!(last, B, "a paragraph below it");
+        c.set_sel(learning_skills_core::Sel { anchor: pos(BlockId(500)), caret: pos(last) });
+    });
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("x");
+    let said = ws.update_in(cx, |ws, window, cx| ws.run_command("edit.replace_selection", &serde_json::json!({ "markdown": "new" }), crate::app::commands::By::User, window, cx));
+    assert!(said.unwrap_err().contains("nothing was changed"));
+    cx.run_until_parked();
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks.clone()), before);
+    assert_eq!(COUNT.get(), (1, 0), "it runs on");
+    click(stop(B), cx);
+    flush(&ws, cx);
+    recorded(n);
+}
+
+/// The AI rewrites the note from what it read before the recording
+/// started: its words go in and the recording runs on; `undo` takes the
+/// words back, not the recording.
+fn a_rewrite_undone(name: &str, cx: &mut TestAppContext, undo: impl FnOnce(&Entity<Workspace>, &mut VisualTestContext)) {
+    let _g = guard(name);
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST a", cx);
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    start(&ws, B, cx);
+    let blocks = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks.clone());
+    let before = blocks(cx);
+    let args = serde_json::json!({ "id_or_slug": n.0.to_string(), "markdown": "SYNC TEST, rewritten\n\nmore" });
+    ws.update(cx, |ws, cx| ws.apply_tool_call("write_note", &args, crate::mcp::Asked::Yes, cx)).unwrap();
+    cx.run_until_parked();
+    let after = blocks(cx);
+    assert!(after[0].text.text == "SYNC TEST, rewritten" && after.iter().any(|b| b.text.text == "more"), "{after:?}");
+    assert_eq!((COUNT.get(), after[1].id, after[1].kind.is_recording()), ((1, 0), B, true), "it runs on in its place");
+    undo(&ws, cx);
+    cx.run_until_parked();
+    assert_eq!((COUNT.get(), blocks(cx)), ((1, 0), before), "one step back, and it runs on");
+    click(stop(B), cx);
+    flush(&ws, cx);
+    recorded(n);
+}
+
+#[gpui::test]
+fn the_ais_rewrite_never_stops_it(cx: &mut TestAppContext) {
+    a_rewrite_undone("ai-rewrite", cx, |_, cx| cx.simulate_keystrokes("cmd-z"));
+}
+
+#[gpui::test]
+fn the_assistants_undo_of_a_rewrite_never_stops_it(cx: &mut TestAppContext) {
+    a_rewrite_undone("ai-rewrite-undo", cx, |ws, cx| {
+        let e = crate::ai_journal::journal().entries.last().unwrap().id;
+        assert!(ws.update(cx, |ws, cx| ws.undo_ai_entry(e, cx)).is_some());
+    });
+}
+
+/// The AI reads the note while it runs and writes it after it ended: the
+/// recording stays with its sound, and one undo takes only the AI's words
+/// back.
+#[gpui::test]
+fn the_ais_rewrite_keeps_one_that_ended_since(cx: &mut TestAppContext) {
+    let _g = guard("ai-ended");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST a", cx);
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    start(&ws, B, cx);
+    let call = |tool: &str, args: serde_json::Value, cx: &mut VisualTestContext| {
+        ws.update(cx, |ws, cx| ws.apply_tool_call(tool, &args, crate::mcp::Asked::Yes, cx)).unwrap();
+        cx.run_until_parked();
+    };
+    let blocks = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks.clone());
+    call("read_note", serde_json::json!({ "id_or_slug": n.0.to_string() }), cx);
+    click(stop(B), cx);
+    flush(&ws, cx);
+    let before = blocks(cx);
+    let sound = saved(n, B).expect("recorded");
+    call("write_note", serde_json::json!({ "id_or_slug": n.0.to_string(), "markdown": "SYNC TEST, rewritten\n\n<!-- audio:  (0.0s) -->\n\nmore" }), cx);
+    let texts: Vec<String> = blocks(cx).iter().filter(|b| b.id != B).map(|b| b.text.text.clone()).collect();
+    assert_eq!(texts, ["SYNC TEST, rewritten", "more"]);
+    assert_eq!(saved(n, B), Some(sound.clone()), "with its sound, on disk");
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    assert_eq!(blocks(cx), before, "one step back");
+    flush(&ws, cx);
+    assert_eq!(saved(n, B), Some(sound));
+}
+
+/// Record Again keeps the old take in the block meanwhile, so the block
+/// looks finished: the AI's rewrite keeps it too.
+#[gpui::test]
+fn the_ais_rewrite_never_stops_a_new_take(cx: &mut TestAppContext) {
+    let _g = guard("ai-again");
+    let (ws, cx) = open(cx);
+    let (n, old) = a_recording(&ws, cx);
+    again(&ws, B, cx);
+    for (tool, args) in [
+        ("write_note", serde_json::json!({ "id_or_slug": n.0.to_string(), "markdown": "all new" })),
+        ("replace_block", serde_json::json!({ "id_or_slug": n.0.to_string(), "block": B.0.to_string(), "markdown": "and more" })),
+    ] {
+        ws.update(cx, |ws, cx| ws.apply_tool_call(tool, &args, crate::mcp::Asked::Yes, cx)).unwrap();
+        cx.run_until_parked();
+        assert!(running(&ws, cx), "{tool}: it runs on");
+        assert_eq!(shown(&ws, B, cx), Some(BlockKind::Audio { src: old.clone(), duration_s: 12.5 }), "{tool}");
+    }
+    // Selected with what's under it, by the AI's replace and by a key.
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    edit(&ws, cx, |c| {
+        let last = c.doc.blocks.last().unwrap().id;
+        assert_ne!(last, B);
+        let pos = |block| learning_skills_core::Pos { block, offset: 0 };
+        c.set_sel(learning_skills_core::Sel { anchor: pos(B), caret: pos(last) });
+    });
+    let no = ws.update_in(cx, |ws, window, cx| ws.run_command("edit.replace_selection", &serde_json::json!({ "markdown": "new" }), crate::app::commands::By::Ai, window, cx));
+    assert_eq!(no.unwrap_err(), crate::mcp::RECORDING_STAYS);
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert!(running(&ws, cx) && shown(&ws, B, cx).is_some(), "it runs on");
+}
+
+/// ⌘Z takes back edits made while it runs, and it runs on. One more takes
+/// back the recording itself: it stops, its file is kept, a line says
+/// where, and ⌘⇧Z brings it back finished.
+#[gpui::test]
+fn undo_past_its_start_stops_it_and_redo_brings_it_back_finished(cx: &mut TestAppContext) {
+    let _g = guard("undo-start");
+    let (ws, cx) = open(cx);
+    note(&ws, "SYNC TEST a", cx);
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    edit(&ws, cx, |c| c.set_sel(learning_skills_core::Sel::caret(learning_skills_core::Pos { block: BlockId(500), offset: 9 })));
+    ws.update(cx, |ws, cx| ws.editor.update(cx, |ed, cx| ed.record_at_caret(cx)));
+    cx.run_until_parked();
+    assert_eq!(COUNT.get(), (1, 0), "it runs");
+    let clips = |cx: &mut VisualTestContext| {
+        ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Audio { .. })).map(|b| b.kind.clone()).collect::<Vec<_>>())
+    };
+    cx.simulate_input("ab");
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    assert_eq!((COUNT.get(), clips(cx).len()), ((1, 0), 1), "the typing undone, it runs on");
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    assert_eq!((COUNT.get(), clips(cx).len()), ((1, 1), 0), "it stopped");
+    let said = notice(&ws, cx);
+    assert!(said.contains("deleted") && said.ends_with(".m4a"), "{said}");
+    assert_eq!(std::fs::read_dir(super::audio_dir()).unwrap().count(), 1, "its file");
+    cx.simulate_keystrokes("cmd-shift-z");
+    cx.run_until_parked();
+    let back = clips(cx);
+    assert!(back.len() == 1 && has_file(Some(back[0].clone())), "{back:?}");
 }
 
 // ---- Record Again (record-again.md) ----
@@ -612,6 +911,58 @@ fn record_again_puts_a_new_take_into_the_same_block(cx: &mut TestAppContext) {
     assert_eq!(name(n), "SYNC TEST talk", "its name kept");
     assert!(super::clip_file(&old).is_some() && super::clip_file(&new).is_some(), "both files");
     assert_eq!(kept(), "");
+}
+
+/// The old take is in the block while a new one is made: ⌫ below it, ⌦
+/// above it and either on it leave it, and it runs on.
+#[gpui::test]
+fn no_key_beside_it_stops_a_new_take(cx: &mut TestAppContext) {
+    let _g = guard("again-keys");
+    let (ws, cx) = open(cx);
+    a_recording(&ws, cx);
+    again(&ws, B, cx);
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    let below = ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks[2].id);
+    let mut ended = vec![];
+    for (block, offset, key) in [(below, 0, "backspace"), (BlockId(500), 9, "delete"), (B, 0, "backspace"), (B, 0, "delete")] {
+        edit(&ws, cx, |c| c.set_sel(learning_skills_core::Sel::caret(learning_skills_core::Pos { block, offset })));
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        if !running(&ws, cx) {
+            ended.push((block, key));
+            edit(&ws, cx, |c| assert!(c.undo()));
+            again(&ws, B, cx);
+        }
+    }
+    assert!(ended.is_empty(), "{ended:?}");
+}
+
+/// Vim's keys that delete leave it too, and say so.
+#[gpui::test]
+fn no_vim_key_stops_a_new_take(cx: &mut TestAppContext) {
+    let _g = guard("again-vim");
+    let (ws, cx) = open(cx);
+    a_recording(&ws, cx);
+    again(&ws, B, cx);
+    ws.update(cx, |ws, cx| ws.editor.update(cx, |ed, cx| ed.set_vim(true, false, cx)));
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    let mut ended = vec![];
+    for (block, keys) in [(BlockId(500), "d j"), (B, "d d"), (B, "c c"), (BlockId(500), "shift-v j d"), (BlockId(500), "v j j d"), (BlockId(500), "d shift-g"), (B, "x"), (BlockId(500), "shift-j")] {
+        edit(&ws, cx, |c| c.set_sel(learning_skills_core::Sel::caret(learning_skills_core::Pos { block, offset: 0 })));
+        ws.update(cx, |ws, cx| ws.editor.update(cx, |ed, _| ed.notice = None));
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        let quiet = matches!(keys, "x" | "shift-j"); // they take no whole block
+        if !running(&ws, cx) || !(quiet || notice(&ws, cx).contains("isn\u{2019}t finished")) {
+            ended.push(keys);
+            if !running(&ws, cx) {
+                cx.simulate_keystrokes("escape u");
+                cx.run_until_parked();
+                again(&ws, B, cx);
+            }
+        }
+    }
+    assert_eq!(ended, Vec::<&str>::new());
 }
 
 /// ⌘Z puts the old take back, redo the new one; both files stay.
@@ -963,4 +1314,18 @@ fn a_take_already_there_is_not_added_twice(cx: &mut TestAppContext) {
     assert_eq!(all(&lib.get(n).unwrap().blocks), 2, "not twice");
     assert_eq!(kept(), "", "cleared");
     assert_eq!(super::take_notice(), None);
+}
+
+/// A recording in a note starts while the composer's mic is on: that one
+/// is off, and what the recording hears isn't typed there too.
+#[gpui::test]
+fn a_recording_turns_the_composers_mic_off(cx: &mut TestAppContext) {
+    let _g = guard("composer");
+    let (ws, cx) = open(cx);
+    note(&ws, "SYNC TEST a", cx);
+    let (_tx, rx) = async_channel::unbounded();
+    ws.update(cx, |ws, cx| ws.dictate(None, rx, cx));
+    start(&ws, B, cx);
+    assert!(running(&ws, cx));
+    assert!(ws.read_with(cx, |ws, _| ws.dictation.is_none()));
 }

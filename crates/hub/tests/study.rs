@@ -173,7 +173,8 @@ fn a_change_from_a_newer_build_stops_the_pull_without_passing_it() {
         "future-1".into(),
         "newer-device".into(),
         "iPad".into(),
-        "0009999999999999.000000.newer-device".into(),
+        // Later than the note's own title, and within what a hub takes.
+        format!("{:016}.000000.newer-device", learning_skills_store::now_ms() + 60_000),
         LIBRARY.into(),
         learning_skills_store::change::Op::NoteRenamed { uid: first.clone(), title: "renamed by a newer build".into() },
     );

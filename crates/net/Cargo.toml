@@ -30,6 +30,8 @@ tiny_http = { version = "0.12", optional = true }
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 url = "2"
+# The hub's time, from an answer's `Date` (tiny_http has it already).
+httpdate = "1"
 mdns-sd = { version = "0.13", optional = true }
 # Also PKCE for signing in with Google (oauth.rs), so not only the server's.
 sha2 = "0.10"

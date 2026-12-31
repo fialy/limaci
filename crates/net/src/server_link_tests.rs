@@ -524,6 +524,26 @@ fn the_upgrade_endpoints_are_tls_only_and_checked() {
     assert_eq!(status(agent.post(&rot).set(PROTOCOL_HEADER, "1").set("Authorization", "Bearer nope").send_json(json!({}))), 401);
 }
 
+/// The token from before a second pairing gets no new one: it would
+/// outlive the pairing that replaces it.
+#[test]
+fn a_replaced_token_never_makes_another() {
+    let server = hub("rotate-old");
+    let old = paired_over_http(&server, "phone");
+    let new = paired_over_http(&server, "phone");
+    let (tls, _) = crate::tls::pinned_config(server.pin.unwrap());
+    let agent = crate::client::agent_with(Some(&tls));
+    let rot = format!("https://127.0.0.1:{}/v1/token/rotate", server.tls_port.unwrap());
+    let ask = |t: &str| match agent.post(&rot).set(PROTOCOL_HEADER, "1").set("Authorization", &format!("Bearer {t}")).send_json(json!({})) {
+        Ok(r) => r.status(),
+        Err(ureq::Error::Status(s, _)) => s,
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(ask(&old), 429);
+    assert_eq!(ask(&new), 200);
+    assert_eq!(ask(&old), 401, "the new one was used");
+}
+
 /// Anyone on the network may ask `/v1/pin` for made-up devices: each is
 /// refused at once (401) and leaves nothing in the devices' rate table,
 /// so it stays at its size however many ids come. Past 20 a minute from

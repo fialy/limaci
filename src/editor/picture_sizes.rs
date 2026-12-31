@@ -176,7 +176,7 @@ fn read(asked: Vec<(String, Option<(SystemTime, Size)>)>, together: Duration) ->
         if !out.is_empty() && from.elapsed() > together {
             break;
         }
-        let path = if image::is_remote(&src) { image::cached_in(&image::remote_dir(), &src) } else { Some(image::resolve(&src)) };
+        let path = if image::is_remote(&src) { image::copy_of(&src) } else { Some(image::resolve(&src)) };
         let new = path.as_ref().and_then(|p| {
             let t = image::changed(p).filter(|t| known.is_none_or(|(at, _)| at != *t))?;
             // The SVG helper away: nothing learned, asked again later.
@@ -273,7 +273,7 @@ impl Editor {
                 break;
             }
             if let BlockKind::Image { src, .. } = &b.kind {
-                let path = if image::is_remote(src) { image::cached_in(&image::remote_dir(), src) } else { Some(image::resolve(src)) };
+                let path = if image::is_remote(src) { image::copy_of(src) } else { Some(image::resolve(src)) };
                 if let Some(path) = path.filter(|p| image::unread(p)) {
                     let left = budget.saturating_sub(from.elapsed());
                     // Asked in the background already (an edit just put it

@@ -734,3 +734,25 @@ fn a_one_column_restate_covers_from_an_earlier_build_is_made_again() {
     conn.execute("DELETE FROM pending_changes", []).unwrap();
     assert_eq!(restate_in(&conn).unwrap(), (2, 0), "the start over's re-send runs: c whole, and the lock with its cover");
 }
+
+/// A deleted note reads by the deleted ones above it, up to the first note
+/// that's here. A parent not known, or a loop, reads as locked.
+#[test]
+fn a_deleted_note_reads_by_the_deleted_ones_above_it() {
+    let conn = crate::open_in_memory().unwrap();
+    conn.execute("INSERT INTO cards(slug, title, uid, created_at, modified_at) VALUES ('p', 'p', 'p', 0, 0)", []).unwrap();
+    let gone = [("n", Some("m")), ("m", Some("p")), ("top", None), ("under", Some("top")), ("lost", Some("nobody")), ("a", Some("b")), ("b", Some("a"))];
+    for (uid, parent) in gone {
+        conn.execute("INSERT INTO note_sync(uid, title, parent_uid, deleted) VALUES (?1, ?1, ?2, 1)", rusqlite::params![uid, parent]).unwrap();
+    }
+    let locked = |conn: &Connection| {
+        let mut l: Vec<String> = locked_notes_in(conn).unwrap().gone.into_iter().filter(|(_, l)| *l).map(|(u, _)| u).collect();
+        l.sort();
+        l
+    };
+    assert_eq!(locked(&conn), ["a", "b", "lost"]);
+    set_ai_level_in(&conn, "p", AiLevel::Locked).unwrap();
+    assert_eq!(locked(&conn), ["a", "b", "lost", "m", "n"]);
+    set_ai_level_in(&conn, "top", AiLevel::Locked).unwrap();
+    assert_eq!(locked(&conn), ["a", "b", "lost", "m", "n", "top", "under"]);
+}

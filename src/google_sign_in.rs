@@ -127,10 +127,13 @@ impl Workspace {
         let Some(b) = backend(cx) else { return };
         let Some(server) = b.server.clone() else { return };
         cx.spawn(async move |this, cx| {
-            let r = cx.background_executor().spawn(async move { account_client::google(b.api.as_ref(), b.tokens.as_ref(), &server, &code, &req) }).await;
+            let r = cx.background_executor().spawn(async move { account_client::google(b.api.as_ref(), b.tokens.as_ref(), &server, &crate::account_sync::this_mac()?, &code, &req) }).await;
             match r {
                 Ok(state) => {
-                    cx.update(|cx| set_account(state, cx));
+                    cx.update(|cx| {
+                        set_account(state, cx);
+                        crate::account_sync::signed_in_again(cx);
+                    });
                     let _ = this.update_in(cx, |ws, window, cx| ws.close_sign_in(window, cx));
                 }
                 Err(e) => {

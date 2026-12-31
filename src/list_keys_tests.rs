@@ -503,8 +503,7 @@ fn move_to_reaches_the_top_level_and_past_a_fold(cx: &mut TestAppContext) {
 
 /// Forgotten (a secret field's Remove Key, or any `forget`) right after a
 /// `j`: the held `j` goes with it, and its timer never says the emptied
-/// field changed. (`forget` is the owner's build's, for its key.)
-#[cfg(feature = "openrouter")]
+/// field changed. (`forget` is for a key's field.)
 #[gpui::test]
 fn forget_drops_a_held_j_and_its_timer(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();

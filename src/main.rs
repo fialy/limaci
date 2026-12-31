@@ -2,12 +2,17 @@ use gpui::*;
 
 mod account;
 mod account_client;
+mod account_page;
+mod account_sync;
+mod break_skill;
 mod breadcrumb;
 mod assistants;
 // Partly not called until the panel's chips (step 4b of ai-read-files.md
 // takes this out).
 mod attachments;
 mod chat_files;
+mod chat_lines;
+mod far_reply;
 mod file_chips;
 mod pdf;
 mod claude_canary;
@@ -15,42 +20,62 @@ mod local_ai;
 mod ai_activity;
 mod ai_panel_header;
 mod ai_ask;
+mod ai_first;
+mod ai_waits;
 mod ai_context;
+mod ai_instructions;
 mod ai_journal;
 mod ai_undo_file;
 mod ai_stop;
+mod ai_tools;
 mod ai_lock;
 mod ai_lock_ui;
 mod keychain;
 mod hub_key;
 mod packs_download;
+mod packs_held;
 mod packs_mine;
 mod packs_open;
 mod google_sign_in;
 mod web_auth;
 mod packs_publish;
+mod packs_hidden;
+mod packs_report;
 mod packs_ui;
 mod packs_view;
+mod pair_code;
 mod agent_click;
+mod agent_drop;
 mod agent_panel;
 mod app;
 mod camera_overlay;
 mod chat;
 mod chat_name;
+mod chat_usage;
+mod chat_search;
 mod context_menu;
 mod claude_bin;
 mod claude_health;
+mod claude_model;
 mod clip;
 mod clip_name;
 mod tries;
+mod tries_strip;
+mod waiting;
 mod wave;
 mod demo_turn;
 mod design;
+mod composer_mic;
+mod dictation;
 mod editor;
+mod emptying;
 mod export_md;
 mod export_md_menu;
 mod export_pdf;
+mod print_note;
 mod feedback;
+mod first_words;
+mod flat;
 mod focus;
 mod fonts;
 mod frame_log;
@@ -60,32 +85,60 @@ mod highlight;
 mod svg;
 mod move_picker;
 mod move_undo;
+mod row_select;
+mod kept_undo;
 mod tab_picker;
 mod outline;
 mod library_error;
 mod reply_pictures;
+mod reply_svg;
+mod reply_picture_acts;
+mod picture_viewer;
 mod list_keys;
 mod live;
 mod mcp;
 mod md_import;
 mod mcp_bridge;
 mod ollama;
-#[cfg(feature = "openrouter")]
+mod ollama_room;
+mod ollama_where;
+mod ollama_stream;
+mod tool_words;
 mod openrouter;
+mod said;
+mod said_pane;
 mod save_health;
 #[cfg(test)]
 mod save_health_tests;
+#[cfg(test)]
+mod unsaved_sync_tests;
+mod unsaved;
 #[cfg(test)]
 mod settings_save_tests;
 mod persistence;
 mod paste_pictures;
 mod page_claude;
+// Nothing shows this older snail any more: not the AI panel (the owner,
+// 2026-12-29), nor the welcome screen, which has `snail_garden`'s.
+#[allow(dead_code)]
+mod snail;
+mod snail_garden;
+mod snail_garden_paint;
 mod page_window;
 mod this_mac;
 mod phone;
+mod past_chats;
+mod practice_history;
 mod ai_mark;
 mod ask_about;
+mod ask_quote;
 mod live_steps;
+mod line_mark;
+mod sent_prompt;
+mod sent_lift;
+mod step_pill;
+mod live_button;
+mod live_paid;
 mod live_pause;
 mod ai_relay;
 mod timing;
@@ -93,14 +146,25 @@ mod timing;
 mod test_ports;
 #[cfg(test)]
 mod test_keys;
-mod moved_keys;
+#[cfg(test)]
+mod nav_keys_tests;
+#[cfg(test)]
+mod live_model_tests;
+mod field_size;
+mod narrow;
+mod first_steps;
+mod new_chat;
+mod where_goes;
 #[cfg(test)]
 mod speed_library;
 mod mic;
 mod speech_model;
+mod quit_request;
+mod quiet_line;
 mod quiz;
 mod recording;
 mod voice_commands;
+mod web_finds;
 mod web_pages;
 mod search_overlay;
 mod session;
@@ -124,12 +188,18 @@ mod title_dropped_tests;
 mod losses_said_tests;
 #[cfg(test)]
 mod notices_wait_tests;
+mod old_app;
+mod one_limaci;
 #[cfg(test)]
 mod launch_notices_tests;
 #[cfg(test)]
 mod ai_undo_tests;
 #[cfg(test)]
+mod ai_redo_tests;
+#[cfg(test)]
 mod ai_undo_sync_tests;
+#[cfg(test)]
+mod ai_words_between_tests;
 #[cfg(test)]
 mod phone_harness_tests;
 #[cfg(test)]
@@ -146,6 +216,8 @@ mod composer_menu_tests;
 mod brand_words_tests;
 #[cfg(test)]
 mod focus_keys_tests;
+#[cfg(test)]
+mod agent_width_tests;
 #[cfg(test)]
 mod divider_tests;
 #[cfg(test)]
@@ -165,6 +237,14 @@ mod pace_overlay_tests;
 #[cfg(test)]
 mod caret_on_open_tests;
 #[cfg(test)]
+mod title_return_tests;
+#[cfg(test)]
+mod empty_note_tests;
+#[cfg(test)]
+mod typed_title_tests;
+#[cfg(test)]
+mod typed_words_tests;
+#[cfg(test)]
 mod tab_picker_tests;
 #[cfg(test)]
 mod outline_tests;
@@ -174,6 +254,8 @@ mod tab_focus_tests;
 mod ask_selection_keys_tests;
 #[cfg(test)]
 mod pulled_cut_tests;
+#[cfg(test)]
+mod study_gone_tests;
 mod spelling;
 mod spoken;
 mod study;
@@ -181,6 +263,7 @@ mod subtree;
 mod trash_panel;
 mod trash_ui;
 mod theme;
+mod thinking_mark;
 mod tabs;
 mod tree_drag;
 mod update_check;
@@ -189,12 +272,13 @@ mod video_look;
 mod video_window;
 mod ui;
 mod welcome;
+mod welcome_screen;
 mod window_list;
 
 /// The app's ID, as in its Info.plist (`scripts/release.sh`, `scripts/bundle.sh`).
-pub(crate) const APP_ID: &str = "io.github.fialy.robora";
-/// The app's name in its menu (robora-rename.md).
-const APP_NAME: &str = "Robora";
+pub(crate) const APP_ID: &str = "com.limaci.mac";
+/// The app's name in its menu (owner, 2026-12-28).
+const APP_NAME: &str = "Limaci";
 
 // The app menu's own items. Settings… is `settings_overlay::OpenSettings`;
 // About opens Settings on its About section (the Workspace handles both).
@@ -234,9 +318,10 @@ pub(crate) struct Shown {
     pub sidebar: bool,
     pub agent: bool,
     pub subtree: bool,
-    pub study: bool,
     /// Deleted Notes is switched on (`trash_ui::on`): File lists it.
     pub trash: bool,
+    /// Find packs is in this version (`packs_ui::find_packs_on`).
+    pub packs: bool,
 }
 
 fn show_hide(open: bool, what: &str) -> String {
@@ -246,24 +331,25 @@ fn show_hide(open: bool, what: &str) -> String {
 /// The menus. Each item's shortcut is drawn from its action's key binding
 /// (`app::init`), so the two can't disagree.
 pub(crate) fn menus(shown: Shown) -> Vec<Menu> {
-    use crate::app::{CloseTab, NewDoc, NewTab, NewWindow, NextTab, PreviousTab, ReopenClosedTab, ToggleAgent, ToggleSidebar, ToggleStudy, ToggleSubtree};
+    use crate::app::{CloseTab, NewDoc, NewTab, NewWindow, NextTab, PreviousTab, ReopenClosedTab, ToggleAgent, ToggleSidebar, ToggleSubtree};
     use crate::app::{GoToLastTab, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8};
-    use crate::editor::{Bold, InlineCode, Italic, MoveBlockDown, MoveBlockUp, Strike, TurnBullet, TurnH1, TurnH2, TurnH3, TurnNumbered, TurnText, Underline};
+    use crate::editor::{Bold, InlineCode, Italic, MoveBlockDown, MoveBlockUp, Strike, TurnBullet, TurnH1, TurnH2, TurnH3, TurnNumbered, TurnText, TurnTodo, Underline};
     use crate::editor::{Copy, Cut, Paste, Redo, SelectAll, Undo};
-    use crate::settings_overlay::{OpenSettings, OpenShortcuts};
+    use crate::settings_overlay::{OpenHelp, OpenSettings, OpenShortcuts};
+    let app = if sandbox::BUILT_AS.is_some() { "Limaci Test" } else { APP_NAME };
     vec![
-        Menu::new(APP_NAME).items([
-            MenuItem::action(format!("About {APP_NAME}"), About),
+        Menu::new(app).items([
+            MenuItem::action(format!("About {app}"), About),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action(format!("Hide {APP_NAME}"), Hide),
+            MenuItem::action(format!("Hide {app}"), Hide),
             MenuItem::action("Hide Others", HideOthers),
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
-            MenuItem::action(format!("Quit {APP_NAME}"), Quit),
+            MenuItem::action(format!("Quit {app}"), Quit),
         ]),
         Menu::new("File").items(
             [
@@ -272,15 +358,17 @@ pub(crate) fn menus(shown: Shown) -> Vec<Menu> {
                 MenuItem::action("New Window", NewWindow),
                 MenuItem::action("New Chat", crate::app::NewChat),
                 MenuItem::action("Chat History", crate::app::ChatHistory),
-                MenuItem::action("Find Packs…", crate::app::FindPacks),
-                MenuItem::action("Import Markdown Files…", crate::md_import::ImportMarkdown),
             ]
             .into_iter()
+            .chain(shown.packs.then(|| MenuItem::action("Find Packs…", crate::app::FindPacks)))
+            .chain([MenuItem::action("Import Markdown Files…", crate::md_import::ImportMarkdown)])
             .chain(shown.trash.then(|| MenuItem::action("Deleted Notes…", crate::trash_panel::OpenDeletedNotes)))
             .chain([
             MenuItem::separator(),
             MenuItem::action("Move Note To…", crate::app::MoveNoteTo),
             MenuItem::action("Delete Note…", crate::app::DeleteNote),
+            MenuItem::separator(),
+            MenuItem::action("Print…", crate::app::PrintNote),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
             MenuItem::action("Close Window", crate::app::CloseWindow),
@@ -301,6 +389,8 @@ pub(crate) fn menus(shown: Shown) -> Vec<Menu> {
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
             MenuItem::separator(),
             MenuItem::action("Find…", crate::editor::Find),
+            MenuItem::action("Find Next", crate::editor::FindNext),
+            MenuItem::action("Find Previous", crate::editor::FindPrevious),
             MenuItem::separator(),
             MenuItem::action("Start or Stop Recording", crate::recording::ToggleRecording),
         ]),
@@ -318,6 +408,7 @@ pub(crate) fn menus(shown: Shown) -> Vec<Menu> {
             MenuItem::action("Heading 3", TurnH3),
             MenuItem::action("Bullet List", TurnBullet),
             MenuItem::action("Numbered List", TurnNumbered),
+            MenuItem::action("To-Do", TurnTodo),
             MenuItem::separator(),
             MenuItem::action("Move Block Up", MoveBlockUp),
             MenuItem::action("Move Block Down", MoveBlockDown),
@@ -327,7 +418,6 @@ pub(crate) fn menus(shown: Shown) -> Vec<Menu> {
             MenuItem::action(show_hide(shown.agent, "AI Panel"), ToggleAgent),
             MenuItem::action(show_hide(shown.subtree, "Notes Under This One"), ToggleSubtree),
             MenuItem::action("Outline", crate::app::ToggleOutline),
-            MenuItem::action(show_hide(shown.study, "Study"), ToggleStudy),
             MenuItem::separator(),
             MenuItem::action("Go to Note", crate::app::FocusEditor),
             MenuItem::action("Go to AI Panel", crate::app::FocusAgent),
@@ -366,7 +456,11 @@ pub(crate) fn menus(shown: Shown) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Close Window", crate::app::CloseWindow),
         ]),
-        Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", OpenShortcuts), MenuItem::action("Send Feedback…", SendFeedback)]),
+        Menu::new("Help").items([
+            MenuItem::action(format!("{APP_NAME} Help"), OpenHelp),
+            MenuItem::action("Keyboard Shortcuts", OpenShortcuts),
+            MenuItem::action("Send Feedback…", SendFeedback),
+        ]),
     ]
 }
 
@@ -455,10 +549,10 @@ fn main() {
         camera_probe();
         return;
     }
-    // `--print-claude-args <prompt>`: the typed turn's command, for the
+    // `--print-claude-args`: the typed turn's command, for the
     // canary script; a test run only.
     if args.iter().any(|a| a == claude_canary::FLAG) {
-        claude_canary::run(&args);
+        claude_canary::run();
     }
     // `--mcp-server` turns the binary into an MCP tool server over stdio.
     // Claude Code spawns us this way; everything else about the app is
@@ -516,12 +610,12 @@ fn main() {
         std::process::exit(0);
     }
 
-    // The app holds this while it runs (`persistence::hold_app_lock`),
-    // waiting up to 2 s for an AI tool call made while it was closed.
-    let _lock = mcp_bridge::hold_app_lock_waiting(&persistence::db_path(), std::time::Duration::from_secs(2));
-    if _lock.is_none() {
-        eprintln!("learning-skills-app: the library's lock is held elsewhere; opening anyway");
-    }
+    // Never beside the app under its old ID: both would write these notes.
+    old_app::stop_beside_it();
+
+    // Nor beside another copy of this one, from wherever it was opened.
+    // Held while the app runs, before anything opens the library.
+    let _lock = one_limaci::stop_beside_another(&persistence::db_path());
     // Blocks of notes that no longer exist are only reported.
     persistence::report_orphans(&persistence::db_path());
     // Drawn reply SVGs that crashed runs left in the temporary folder.
@@ -536,19 +630,26 @@ fn main() {
     ai_lock_ui::read_rule_at_start(&persistence::db_path());
     // The AI's Undo list as it was kept (`ai-undo.db`).
     ai_journal::load_at_start();
+    // A page left by a run that quit while it was made for printing.
+    std::thread::spawn(|| print_note::sweep(&std::env::temp_dir()));
 
     // Icons (`design::icon`) are compiled in and served from here.
     let app = gpui_platform::application().with_assets(design::icons::Assets);
-    // "Open in Robora" links (a pack page's), from launch on.
+    // GPUI's animation clock has just started (`ai_mark::elapsed`).
+    let clock = std::time::Instant::now();
+    // "Open in Limaci" links (a pack page's), from launch on.
     let links = packs_open::listen(&app);
+    // Quit from the Dock, a logout: asked first, as ⌘Q is.
+    quit_request::install();
     app.run(move |cx: &mut App| {
         fonts::init(cx);
         // macOS's "Reduce motion": no fades when it's on.
         design::motion::init();
-        // GPUI's own: the Stop ring stands still too.
-        cx.set_reduce_motion(design::motion::reduced());
+        // GPUI's own: the AI's rings stand still too. Never from "Fade
+        // menus and popovers": the AI panel's animation doesn't heed that.
+        cx.set_reduce_motion(design::motion::system_reduced());
         app::init(cx);
-        moved_keys::init(cx);
+        ai_mark::started_at(clock);
         packs_ui::ask_at_launch(cx);
         editor::init(cx);
         // The AI's question redraws every window when it comes and goes.
@@ -580,14 +681,20 @@ fn main() {
             cx.activate(true);
         }
         packs_open::start(links, cx);
+        old_app::watch(cx);
+        quit_request::listen(quiet, cx);
     });
 }
+
+/// The repository, for `cargo run`. Not in a release: `env!` would write the
+/// builder's own folder into it.
+const REPO: &str = if cfg!(debug_assertions) { env!("CARGO_MANIFEST_DIR") } else { "" };
 
 /// The icon to put in the Dock for a run from `exe`: the repo's .icns, for
 /// a debug build outside a .app only.
 fn dev_dock_icon(exe: &std::path::Path, debug: bool) -> Option<std::path::PathBuf> {
     let bundled = exe.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app"));
-    (debug && !bundled).then(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/AppIcon.icns"))
+    (debug && !bundled).then(|| std::path::Path::new(REPO).join("assets/AppIcon.icns"))
 }
 
 /// The Dock's icon for this run, from the .icns at `path` (nothing if it
@@ -721,7 +828,7 @@ mod menu_tests {
     #[test]
     fn the_menus_reach_their_actions() {
         let names: Vec<String> = menus(Shown::default()).into_iter().map(|m| m.name.to_string()).collect();
-        assert_eq!(names, ["Robora", "File", "Edit", "Format", "View", "Go", "Window", "Help"]);
+        assert_eq!(names, ["Limaci", "File", "Edit", "Format", "View", "Go", "Window", "Help"]);
         let pairs = |v: &[(&str, &'static str)]| v.iter().map(|(n, a)| (n.to_string(), *a)).collect::<Vec<_>>();
         assert_eq!(
             items("File"),
@@ -731,10 +838,10 @@ mod menu_tests {
                 ("New Window", "workspace::NewWindow"),
                 ("New Chat", "workspace::NewChat"),
                 ("Chat History", "workspace::ChatHistory"),
-                ("Find Packs…", "workspace::FindPacks"),
                 ("Import Markdown Files…", "md_import::ImportMarkdown"),
                 ("Move Note To…", "workspace::MoveNoteTo"),
                 ("Delete Note…", "workspace::DeleteNote"),
+                ("Print…", "workspace::PrintNote"),
                 ("Close Tab", "workspace::CloseTab"),
                 ("Close Window", "workspace::CloseWindow"),
                 ("Reopen Closed Tab", "workspace::ReopenClosedTab"),
@@ -747,14 +854,13 @@ mod menu_tests {
                 ("Show AI Panel", "workspace::ToggleAgent"),
                 ("Show Notes Under This One", "workspace::ToggleSubtree"),
                 ("Outline", "workspace::ToggleOutline"),
-                ("Show Study", "workspace::ToggleStudy"),
                 ("Go to Note", "workspace::FocusEditor"),
                 ("Go to AI Panel", "workspace::FocusAgent"),
                 ("Go to Sidebar", "workspace::FocusSidebar"),
                 ("Go to Notes Under This One", "workspace::FocusRightPanel"),
             ])
         );
-        assert_eq!(items("Help"), pairs(&[("Keyboard Shortcuts", "settings_overlay::OpenShortcuts"), ("Send Feedback…", "app_menu::SendFeedback")]));
+        assert_eq!(items("Help"), pairs(&[("Limaci Help", "settings_overlay::OpenHelp"), ("Keyboard Shortcuts", "settings_overlay::OpenShortcuts"), ("Send Feedback…", "app_menu::SendFeedback")]));
         assert_eq!(
             items("Window"),
             pairs(&[
@@ -766,10 +872,11 @@ mod menu_tests {
             ])
         );
         // Undo, Redo, the assistant's two, then Cut, Copy, Paste, Paste as
-        // Plain Text, Select All, then Find…, then Start or Stop Recording.
+        // Plain Text, Select All, then Find… and its two, then Start or Stop Recording.
         let edit = items("Edit");
-        assert_eq!(edit.len(), 11);
-        assert_eq!(edit[10], pairs(&[("Start or Stop Recording", "recording::ToggleRecording")])[0]);
+        assert_eq!(edit.len(), 13);
+        assert_eq!(edit[10..12], pairs(&[("Find Next", "editor::FindNext"), ("Find Previous", "editor::FindPrevious")])[..]);
+        assert_eq!(edit[12], pairs(&[("Start or Stop Recording", "recording::ToggleRecording")])[0]);
         assert_eq!(edit[6..10], pairs(&[("Paste", "editor::Paste"), ("Paste as Plain Text", "editor::PastePlain"), ("Select All", "editor::SelectAll"), ("Find…", "editor::Find")])[..]);
         assert_eq!(
             edit[2..4],
@@ -799,6 +906,7 @@ mod menu_tests {
                 ("Heading 3", "editor::TurnH3"),
                 ("Bullet List", "editor::TurnBullet"),
                 ("Numbered List", "editor::TurnNumbered"),
+                ("To-Do", "editor::TurnTodo"),
                 ("Move Block Up", "editor::MoveBlockUp"),
                 ("Move Block Down", "editor::MoveBlockDown"),
             ])
@@ -870,7 +978,7 @@ mod menu_tests {
             crate::app::init(cx);
             crate::editor::init(cx);
             let mut all = Vec::new();
-            for m in menus(Shown { trash: true, ..Shown::default() }) {
+            for m in menus(Shown { trash: true, packs: true, ..Shown::default() }) {
                 let name = m.name.to_string();
                 all_items(m.items, &name, &mut all);
             }
@@ -925,14 +1033,39 @@ mod menu_tests {
         assert_eq!(section, Section::Shortcuts);
     }
 
+    /// Help › Limaci Help: Settings, on its Help page, whose last row opens
+    /// the Welcome note; without that note there's no row.
+    #[gpui::test]
+    fn the_menus_help_opens_the_help_page(cx: &mut gpui::TestAppContext) {
+        use crate::settings_overlay::{SECTIONS, Section, SettingsHost};
+        let (_dir, ws, _, cx) = crate::leader_keys_tests::open(cx, "menu-help");
+        let open_help = |cx: &mut gpui::VisualTestContext| {
+            cx.dispatch_action(crate::settings_overlay::OpenHelp);
+            cx.run_until_parked();
+            ws.read_with(cx, |ws, _| assert!(ws.settings().open && SECTIONS[ws.settings().section] == Section::Help));
+        };
+        if let Some(id) = ws.read_with(cx, |ws, cx| crate::sidebar::welcome_note(ws.lib(cx))) {
+            ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| sh.library.remove(id)));
+        }
+        open_help(cx);
+        assert!(cx.debug_bounds("help-welcome").is_none(), "no note to open");
+        let id = ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| sh.library.create_note("Welcome", None).unwrap()));
+        open_help(cx);
+        crate::settings_overlay::tests::down_to(cx, "help-welcome");
+        let row = cx.debug_bounds("help-welcome").expect("the Welcome note's row").center();
+        cx.simulate_click(row, gpui::Modifiers::none());
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, _| assert_eq!((ws.settings().open, ws.current), (false, Some(id))));
+    }
+
     #[test]
     fn the_view_menu_says_show_or_hide_as_things_are() {
         let names = |shown| items_with("View", shown).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
         assert_eq!(
-            names(Shown { sidebar: true, agent: false, subtree: true, study: false, trash: false }),
-            ["Hide Sidebar", "Show AI Panel", "Hide Notes Under This One", "Outline", "Show Study", "Go to Note", "Go to AI Panel", "Go to Sidebar", "Go to Notes Under This One"]
+            names(Shown { sidebar: true, agent: false, subtree: true, ..Shown::default() }),
+            ["Hide Sidebar", "Show AI Panel", "Hide Notes Under This One", "Outline", "Go to Note", "Go to AI Panel", "Go to Sidebar", "Go to Notes Under This One"]
         );
-        assert_eq!(names(Shown { sidebar: true, agent: true, subtree: false, study: true, trash: false })[4], "Hide Study");
+        assert_eq!(names(Shown { sidebar: false, agent: true, subtree: false, ..Shown::default() })[..3], ["Show Sidebar", "Hide AI Panel", "Show Notes Under This One"]);
     }
 
     /// The shortcuts the menus show: the same keys as the workspace binds.
@@ -950,7 +1083,6 @@ mod menu_tests {
                 (Box::new(crate::app::ToggleSubtree), "cmd-shift-r"),
                 (Box::new(crate::app::NavBack), "cmd-["),
                 (Box::new(crate::app::NavForward), "cmd-]"),
-                (Box::new(crate::app::ToggleStudy), "cmd-\\"),
                 (Box::new(crate::app::NewTab), "cmd-t"),
                 (Box::new(crate::app::CloseTab), "cmd-w"),
                 (Box::new(crate::app::ReopenClosedTab), "cmd-shift-t"),
@@ -976,6 +1108,10 @@ mod menu_tests {
 }
 
 #[cfg(test)]
+mod colours_tests;
+#[cfg(test)]
 mod licence_tests;
 #[cfg(test)]
 mod third_party_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod look_pixels_tests;

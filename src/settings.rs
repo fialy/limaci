@@ -9,39 +9,63 @@ use learning_skills_requests::Fetch as _;
 use crate::app::Provider;
 pub use learning_skills_core::ai_access::Trust;
 pub use crate::editor::text::{BodyFont, Look, Spacing, TextSize};
-pub use crate::theme::{Accent, Theme};
+pub use crate::theme::{Accent, Colours, Layout, Theme};
 use learning_skills_store::{log, read_meta_in, write_meta_in};
 use rusqlite::Connection;
 use std::time::Duration;
 
 pub const APPEARANCE_KEY: &str = "appearance";
+/// The layout (`theme::Layout`): this library's own, never synced, as the
+/// look above it. An older Limaci doesn't read it and stays floating.
+pub const LAYOUT_KEY: &str = "appearance.layout";
+
+/// Missing or unknown: Floating.
+pub fn layout_from_meta(v: Option<&str>) -> Layout {
+    if v == Some("flat") { Layout::Flat } else { Layout::Floating }
+}
+/// The colours (`theme::Colours`): this library's own, never synced, as the
+/// layout. The old saved theme and accent aren't read for it: every new
+/// library has "paper" saved there.
+pub const COLOURS_KEY: &str = "appearance.colours";
+
+/// Missing or unknown: Grey.
+pub fn colours_from_meta(v: Option<&str>) -> Colours {
+    if v == Some("paper") { Colours::Paper } else { Colours::Grey }
+}
 pub const AI_PROVIDER_KEY: &str = "ai.provider";
 pub const AI_OLLAMA_HOST_KEY: &str = "ai.ollama_host";
 pub const AI_OLLAMA_MODEL_KEY: &str = "ai.ollama_model";
+/// "Think before answering", with Ollama: "0" when off.
+pub const AI_OLLAMA_THINK_KEY: &str = "ai.ollama_think";
+/// "Room for long notes", with Ollama (`OllamaRoom`).
+pub const AI_OLLAMA_ROOM_KEY: &str = "ai.ollama_room";
+/// Claude Code's model and effort (`claude_model`); empty: its own choice.
+pub const AI_CLAUDE_MODEL_KEY: &str = "ai.claude_model";
+pub const AI_CLAUDE_EFFORT_KEY: &str = "ai.claude_effort";
 /// OpenRouter's model id (empty: `openrouter::DEFAULT_MODEL`).
-#[cfg(feature = "openrouter")]
 pub const AI_OPENROUTER_MODEL_KEY: &str = "ai.openrouter_model";
 /// The highest price per question with OpenRouter, in cents.
-#[cfg(feature = "openrouter")]
 pub const AI_OPENROUTER_LIMIT_KEY: &str = "ai.openrouter_limit_cents";
 /// OpenRouter's thinking level: "high", "low" or "none"; empty: the
 /// model's own (nothing sent).
-#[cfg(feature = "openrouter")]
 pub const AI_OPENROUTER_THINKING_KEY: &str = "ai.openrouter_thinking";
 /// "Cheapest host": "1" when on.
-#[cfg(feature = "openrouter")]
 pub const AI_OPENROUTER_CHEAPEST_KEY: &str = "ai.openrouter_cheapest";
 /// Until it's set: 5 cents a question (the owner's number still to come).
-#[cfg(feature = "openrouter")]
 pub const OPENROUTER_LIMIT_DEFAULT: u32 = 5;
 /// Another AI on this Mac (`local_ai`): its address as checked, and the
 /// model chosen there.
 pub const AI_LOCAL_HOST_KEY: &str = "ai.local_host";
 pub const AI_LOCAL_MODEL_KEY: &str = "ai.local_model";
 pub const WEB_PICTURES_KEY: &str = "pictures.web";
+
+/// "Load pictures from the web" as saved: off until it's turned on, and
+/// when it can't be read. It's written only when the switch is used, so
+/// whoever used it keeps what they chose.
+pub fn web_pictures_on(saved: Option<&str>) -> bool {
+    saved == Some("1")
+}
 pub const DICTATION_ON_DEVICE_KEY: &str = "dictation.on_device";
-/// "Speak replies to spoken questions" (`spoken`): on unless turned off.
-pub const SPEAK_REPLIES_KEY: &str = "ai.speak_replies";
 /// How many questions a spoken quiz asks (`quiz`): "5", "10", or "0"
 /// for until you stop.
 pub const QUIZ_LENGTH_KEY: &str = "ai.quiz_length";
@@ -88,7 +112,7 @@ pub fn quiz_length() -> QuizLength {
     QuizLength::from_meta(crate::persistence::read_meta(QUIZ_LENGTH_KEY).as_deref())
 }
 
-/// The language the mics listen in (Settings › AI › Voice): "" for this
+/// The language the mics listen in (Settings › AI › More AI settings): "" for this
 /// Mac's own, or a tag such as "nl-NL".
 pub const SPEECH_LANGUAGE_KEY: &str = "voice.language";
 
@@ -122,6 +146,62 @@ impl SpeechLanguage {
             _ => SpeechLanguage::System,
         }
     }
+}
+
+/// Which recognizer the mics use (Settings › AI › More AI settings): "whisper", or
+/// this Mac's own.
+pub const SPEECH_ENGINE_KEY: &str = "voice.engine";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpeechEngine {
+    /// Apple's, as macOS has it.
+    #[default]
+    Mac,
+    /// Whisper, on this Mac (`learning_skills_speech::Recognizer::start_whisper`).
+    Whisper,
+}
+
+impl SpeechEngine {
+    pub fn to_meta(self) -> &'static str {
+        match self {
+            SpeechEngine::Mac => "mac",
+            SpeechEngine::Whisper => "whisper",
+        }
+    }
+
+    /// Unknown or missing: this Mac's.
+    pub fn from_meta(v: Option<&str>) -> Self {
+        if v == Some("whisper") { SpeechEngine::Whisper } else { SpeechEngine::Mac }
+    }
+}
+
+/// The recognizer as saved.
+pub fn speech_engine() -> SpeechEngine {
+    SpeechEngine::from_meta(crate::persistence::read_meta(SPEECH_ENGINE_KEY).as_deref())
+}
+
+/// Where Whisper's model files go, in the app's own folder.
+pub fn whisper_folder() -> std::path::PathBuf {
+    crate::persistence::app_dir().join("whisper")
+}
+
+/// Whether Whisper's files are there, looked at now.
+pub fn whisper_state() -> learning_skills_speech::WhisperState {
+    // A Settings test without a folder of its own: they aren't.
+    #[cfg(test)]
+    if !crate::persistence::has_test_dir() {
+        return learning_skills_speech::WhisperState::Missing;
+    }
+    learning_skills_speech::whisper_state(&whisper_folder())
+}
+
+/// What else is in Whisper's folder (`whisper_others`).
+pub fn whisper_others() -> Vec<String> {
+    #[cfg(test)]
+    if !crate::persistence::has_test_dir() {
+        return Vec::new();
+    }
+    learning_skills_speech::whisper_others(&whisper_folder())
 }
 
 /// The tag to listen in: the chosen language as it is, or for "Same as
@@ -173,6 +253,12 @@ pub fn speech_locale() -> String {
     let lang = SpeechLanguage::from_meta(crate::persistence::read_meta(SPEECH_LANGUAGE_KEY).as_deref());
     resolve_locale(lang, learning_skills_speech::system_locale().as_deref(), &learning_skills_speech::supported_locales())
 }
+/// The same for Whisper, which has its own languages: "Same as this Mac"
+/// is the Mac's, though Apple's recognizer may lack it.
+pub fn whisper_locale() -> String {
+    let lang = SpeechLanguage::from_meta(crate::persistence::read_meta(SPEECH_LANGUAGE_KEY).as_deref());
+    resolve_locale(lang, learning_skills_speech::system_locale().as_deref(), &[])
+}
 pub const TEXT_SIZE_KEY: &str = "editor.text_size";
 pub const FONT_KEY: &str = "editor.font";
 pub const LINE_SPACING_KEY: &str = "editor.line_spacing";
@@ -192,14 +278,6 @@ pub enum Appearance {
 }
 
 impl Appearance {
-    pub fn label(self) -> &'static str {
-        match self {
-            Appearance::System => "System",
-            Appearance::Light => "Light",
-            Appearance::Dark => "Dark",
-        }
-    }
-
     /// As `theme::sync_dark` reads it.
     pub fn to_meta(self) -> &'static str {
         match self {
@@ -293,8 +371,11 @@ impl Spacing {
 }
 
 impl Theme {
+    /// The ones that may be saved (Floating page never is).
     pub const ALL: [Theme; 4] = [Theme::Paper, Theme::Studio, Theme::Ink, Theme::Default];
 
+    /// Not drawn: Settings has no themes to pick (`Theme::SHOWN`).
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             // "Default" would read as the one new libraries get (Paper).
@@ -302,16 +383,7 @@ impl Theme {
             Theme::Studio => "Studio",
             Theme::Paper => "Paper",
             Theme::Ink => "Ink",
-        }
-    }
-
-    /// The help line under Theme while this one is chosen.
-    pub fn about(self) -> &'static str {
-        match self {
-            Theme::Paper => "Paper: warm paper, heartwood brown in dark. The app's own look.",
-            Theme::Studio => "Studio: neutral greys, hairlines and quiet hovers.",
-            Theme::Ink => "Ink: white pages, charcoal in dark, lines in faint ink. Made for the Blue accent.",
-            Theme::Default => "Classic: the first look, cool greys on white.",
+            Theme::Floating => "Floating page",
         }
     }
 
@@ -321,6 +393,7 @@ impl Theme {
             Theme::Studio => "studio",
             Theme::Paper => "paper",
             Theme::Ink => "ink",
+            Theme::Floating => "floating",
         }
     }
 
@@ -330,6 +403,8 @@ impl Theme {
 }
 
 impl Accent {
+    /// Not drawn: Settings has no accents to pick (`Theme::SHOWN`).
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Accent::Purple => "Purple",
@@ -383,7 +458,6 @@ pub fn provider_to_meta(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "claude",
         Provider::Ollama => "ollama",
-        #[cfg(feature = "openrouter")]
         Provider::OpenRouter => "openrouter",
         Provider::Local => "local",
         Provider::Nobody => "none",
@@ -394,12 +468,7 @@ pub fn provider_to_meta(p: Provider) -> &'static str {
 pub fn provider_from_meta(s: Option<&str>) -> Provider {
     match s {
         Some("ollama") => Provider::Ollama,
-        #[cfg(feature = "openrouter")]
         Some("openrouter") => Provider::OpenRouter,
-        // The owner's build's choice, in a build without it: none chosen,
-        // so nothing goes anywhere he didn't pick.
-        #[cfg(not(feature = "openrouter"))]
-        Some("openrouter") => Provider::Nobody,
         Some("local") => Provider::Local,
         Some("none") => Provider::Nobody,
         _ => Provider::Claude,
@@ -411,25 +480,32 @@ pub fn provider_from_meta(s: Option<&str>) -> Provider {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub appearance: Appearance,
+    pub colours: Colours,
+    pub layout: Layout,
     pub spelling: bool,
     pub vim: bool,
     pub full_width: bool,
-    /// "Drag Blocks to Move Them" (Settings › Editor).
+    /// "Drag blocks to move them" (Settings › Writing).
     pub block_drag: bool,
     pub provider: Provider,
     pub ollama_host: String,
     pub ollama_model: String,
+    pub ollama_think: bool,
+    pub ollama_room: OllamaRoom,
+    /// Claude Code's model and effort; empty: its own choice.
+    pub claude_model: String,
+    pub claude_effort: String,
     /// OpenRouter's model id; empty: the default.
-    #[cfg(feature = "openrouter")]
     pub openrouter_model: String,
     /// The highest price per question, in cents.
-    #[cfg(feature = "openrouter")]
     pub openrouter_limit_cents: u32,
     /// "high", "low", "none"; empty: the model's own.
-    #[cfg(feature = "openrouter")]
     pub openrouter_thinking: String,
-    #[cfg(feature = "openrouter")]
     pub openrouter_cheapest: bool,
+    /// When what's said in Live goes to it, and what one Live session may
+    /// cost, in cents (`live_paid`).
+    pub live_sends: crate::live_paid::Sends,
+    pub live_limit_cents: u32,
     /// Empty: none typed yet.
     pub local_host: String,
     pub local_model: String,
@@ -446,11 +522,11 @@ pub struct Settings {
     /// "Show the AI's steps" (`live_steps`).
     pub steps_look: crate::live_steps::Look,
     pub dictation_on_device: bool,
-    pub speak_replies: bool,
     pub quiz_length: QuizLength,
     /// What holding ⌥Space does.
     pub ptt_target: crate::voice_commands::Target,
     pub speech_language: SpeechLanguage,
+    pub speech_engine: SpeechEngine,
     /// "Let my iPhone use this Mac's AI" (`ai_relay`), on unless set off.
     pub relay: bool,
     /// Text size, font, line spacing and code wrapping (the Editor section).
@@ -463,6 +539,8 @@ pub struct Settings {
     /// search" (`web_pages`).
     pub web_search: bool,
     pub web_ask: bool,
+    /// The AI's tools switched off (`ai_tools`).
+    pub ai_tools_off: std::collections::BTreeSet<String>,
     /// The pause that sends what's said in Live (`live_pause`).
     pub live_pause: crate::live_pause::Pause,
 }
@@ -471,6 +549,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: Appearance::System,
+            colours: Colours::Grey,
+            layout: Layout::Floating,
             spelling: true,
             vim: false,
             full_width: false,
@@ -478,31 +558,35 @@ impl Default for Settings {
             provider: Provider::Claude,
             ollama_host: String::new(),
             ollama_model: String::new(),
-            #[cfg(feature = "openrouter")]
+            // Off, a small model fails to change notes, and says it did
+            // (tried 2026-12-30).
+            ollama_think: true,
+            ollama_room: OllamaRoom::Automatic,
+            claude_model: String::new(),
+            claude_effort: String::new(),
             openrouter_model: String::new(),
-            #[cfg(feature = "openrouter")]
             openrouter_limit_cents: OPENROUTER_LIMIT_DEFAULT,
-            #[cfg(feature = "openrouter")]
             openrouter_thinking: String::new(),
-            #[cfg(feature = "openrouter")]
             openrouter_cheapest: false,
+            live_sends: crate::live_paid::Sends::EachPause,
+            live_limit_cents: crate::live_paid::LIMIT_DEFAULT,
             local_host: String::new(),
             local_model: String::new(),
             phone_sync: false,
             port: None,
             device_name: String::new(),
-            web_pictures: true,
-            fades: true,
+            web_pictures: false,
+            fades: false,
             // On: while the glide is fast it's today's path exactly
             // (`design::pace`), so it glides into unmeasured blocks as before.
             paced_scroll: true,
             rings_accent: false,
             steps_look: crate::live_steps::Look::OneLine,
             dictation_on_device: true,
-            speak_replies: true,
             quiz_length: QuizLength::Five,
             ptt_target: crate::voice_commands::Target::Ai,
             speech_language: SpeechLanguage::System,
+            speech_engine: SpeechEngine::Mac,
             relay: true,
             look: Look::default(),
             theme: Theme::Default,
@@ -510,6 +594,7 @@ impl Default for Settings {
             trust: Trust::default(),
             web_search: false,
             web_ask: true,
+            ai_tools_off: crate::ai_tools::off_at_first(),
             live_pause: crate::live_pause::Pause::default(),
         }
     }
@@ -519,6 +604,8 @@ impl Default for Settings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     Appearance(Appearance),
+    Colours(Colours),
+    Layout(Layout),
     Spelling(bool),
     Vim(bool),
     FullWidth(bool),
@@ -526,16 +613,22 @@ pub enum Change {
     Provider(Provider),
     OllamaHost(String),
     OllamaModel(String),
-    #[cfg(feature = "openrouter")]
+    OllamaThink(bool),
+    OllamaRoom(OllamaRoom),
+    /// A checked name (`claude_model::check`), or empty.
+    ClaudeModel(String),
+    /// One of `claude_model::EFFORTS`.
+    ClaudeEffort(&'static str),
     OpenRouterModel(String),
     /// Cents.
-    #[cfg(feature = "openrouter")]
     OpenRouterLimit(u32),
     /// "high", "low", "none", or empty.
-    #[cfg(feature = "openrouter")]
     OpenRouterThinking(String),
-    #[cfg(feature = "openrouter")]
     OpenRouterCheapest(bool),
+    /// When what's said in Live goes to OpenRouter.
+    LiveSends(crate::live_paid::Sends),
+    /// The most a Live session may cost, in cents.
+    LiveLimit(u32),
     LocalHost(String),
     LocalModel(String),
     PhoneSync(bool),
@@ -547,20 +640,25 @@ pub enum Change {
     RingsAccent(bool),
     StepsLook(crate::live_steps::Look),
     DictationOnDevice(bool),
-    SpeakReplies(bool),
     QuizLength(QuizLength),
     PttTarget(crate::voice_commands::Target),
     SpeechLanguage(SpeechLanguage),
+    SpeechEngine(SpeechEngine),
     Relay(bool),
     TextSize(TextSize),
     BodyFont(BodyFont),
     Spacing(Spacing),
     CodeWrap(bool),
+    // Settings offers neither since 2026-12-30; still read, saved and applied.
+    #[allow(dead_code)]
     Theme(Theme),
+    #[allow(dead_code)]
     Accent(Accent),
     Trust(Trust),
     WebSearch(bool),
     WebAsk(bool),
+    /// One of the AI's tools, on or off (`ai_tools`).
+    AiTool(&'static str, bool),
     LivePause(crate::live_pause::Pause),
 }
 
@@ -576,6 +674,8 @@ impl Settings {
         let on = |k: &str, default: bool| get(k).map_or(default, |v| v != "0");
         Self {
             appearance: Appearance::from_meta(get(APPEARANCE_KEY).as_deref()),
+            colours: colours_from_meta(get(COLOURS_KEY).as_deref()),
+            layout: layout_from_meta(get(LAYOUT_KEY).as_deref()),
             spelling: on(crate::spelling::META_KEY, d.spelling),
             vim: get(crate::editor::vim::META_KEY).as_deref() == Some("1"),
             full_width: get(crate::editor::FULL_WIDTH_KEY).as_deref() == Some("1"),
@@ -583,29 +683,35 @@ impl Settings {
             provider: provider_from_meta(get(AI_PROVIDER_KEY).as_deref()),
             ollama_host: get(AI_OLLAMA_HOST_KEY).unwrap_or_default(),
             ollama_model: get(AI_OLLAMA_MODEL_KEY).unwrap_or_default(),
-            #[cfg(feature = "openrouter")]
+            ollama_think: on(AI_OLLAMA_THINK_KEY, d.ollama_think),
+            ollama_room: OllamaRoom::from_meta(get(AI_OLLAMA_ROOM_KEY).as_deref()),
+            // They go into a command: one that isn't right counts as none.
+            claude_model: get(AI_CLAUDE_MODEL_KEY).and_then(|m| crate::claude_model::check(&m).ok()).unwrap_or_default(),
+            claude_effort: crate::claude_model::check_effort(&get(AI_CLAUDE_EFFORT_KEY).unwrap_or_default()).into(),
             openrouter_model: get(AI_OPENROUTER_MODEL_KEY).unwrap_or_default(),
-            #[cfg(feature = "openrouter")]
             openrouter_limit_cents: get(AI_OPENROUTER_LIMIT_KEY).and_then(|v| v.parse().ok()).filter(|&c| c > 0).unwrap_or(OPENROUTER_LIMIT_DEFAULT),
-            #[cfg(feature = "openrouter")]
             openrouter_thinking: get(AI_OPENROUTER_THINKING_KEY).filter(|v| ["high", "low", "none"].contains(&v.as_str())).unwrap_or_default(),
-            #[cfg(feature = "openrouter")]
             openrouter_cheapest: get(AI_OPENROUTER_CHEAPEST_KEY).as_deref() == Some("1"),
+            live_sends: crate::live_paid::Sends::from_meta(
+                get(crate::live_paid::SENDS_KEY).as_deref(),
+                crate::live_pause::Pause::from_meta(get(crate::live_pause::PAUSE_KEY).as_deref()),
+            ),
+            live_limit_cents: crate::live_paid::limit_from_meta(get(crate::live_paid::LIMIT_KEY).as_deref()),
             local_host: get(AI_LOCAL_HOST_KEY).unwrap_or_default(),
             local_model: get(AI_LOCAL_MODEL_KEY).unwrap_or_default(),
             phone_sync: get(crate::phone::META_ON).as_deref() == Some("1"),
             port: get(crate::phone::META_PORT).and_then(|p| p.parse().ok()).filter(|&p| p != 0),
             device_name: get(log::META_DEVICE_NAME).unwrap_or_default(),
-            web_pictures: on(WEB_PICTURES_KEY, d.web_pictures),
-            fades: on(crate::design::motion::FADES_KEY, d.fades),
+            web_pictures: web_pictures_on(get(WEB_PICTURES_KEY).as_deref()),
+            fades: crate::design::motion::saved_on(get(crate::design::motion::FADES_KEY).as_deref()),
             paced_scroll: on(crate::design::pace::KEY, d.paced_scroll),
             rings_accent: on(crate::ai_mark::RINGS_ACCENT_KEY, d.rings_accent),
             steps_look: crate::live_steps::Look::from_meta(get(crate::live_steps::LOOK_KEY).as_deref()),
             dictation_on_device: on(DICTATION_ON_DEVICE_KEY, d.dictation_on_device),
-            speak_replies: on(SPEAK_REPLIES_KEY, d.speak_replies),
             quiz_length: QuizLength::from_meta(get(QUIZ_LENGTH_KEY).as_deref()),
             ptt_target: crate::voice_commands::Target::from_meta(get(crate::voice_commands::TARGET_KEY).as_deref()),
             speech_language: SpeechLanguage::from_meta(get(SPEECH_LANGUAGE_KEY).as_deref()),
+            speech_engine: SpeechEngine::from_meta(get(SPEECH_ENGINE_KEY).as_deref()),
             relay: get(crate::ai_relay::RELAY_KEY).as_deref() != Some("0"),
             look: look_in(conn),
             theme: theme_in(conn).0,
@@ -614,6 +720,9 @@ impl Settings {
             trust: crate::ai_lock::trust_in(conn).unwrap_or_default(),
             web_search: get(crate::web_pages::KEY).as_deref() == Some("1"),
             web_ask: on(crate::web_pages::ASK_KEY, d.web_ask),
+            // Unreadable: shown as in a new library; the AI's path refuses
+            // calls then.
+            ai_tools_off: crate::ai_tools::off_in(conn).unwrap_or_else(|_| crate::ai_tools::off_at_first()),
             live_pause: crate::live_pause::Pause::from_meta(get(crate::live_pause::PAUSE_KEY).as_deref()),
         }
     }
@@ -622,6 +731,8 @@ impl Settings {
     pub fn with(mut self, c: &Change) -> Self {
         match c.clone() {
             Change::Appearance(v) => self.appearance = v,
+            Change::Colours(v) => self.colours = v,
+            Change::Layout(v) => self.layout = v,
             Change::Spelling(v) => self.spelling = v,
             Change::Vim(v) => self.vim = v,
             Change::FullWidth(v) => self.full_width = v,
@@ -629,14 +740,16 @@ impl Settings {
             Change::Provider(v) => self.provider = v,
             Change::OllamaHost(v) => self.ollama_host = v,
             Change::OllamaModel(v) => self.ollama_model = v,
-            #[cfg(feature = "openrouter")]
+            Change::OllamaThink(v) => self.ollama_think = v,
+            Change::OllamaRoom(v) => self.ollama_room = v,
+            Change::ClaudeModel(v) => self.claude_model = v,
+            Change::ClaudeEffort(v) => self.claude_effort = v.into(),
             Change::OpenRouterModel(v) => self.openrouter_model = v,
-            #[cfg(feature = "openrouter")]
             Change::OpenRouterLimit(v) => self.openrouter_limit_cents = v,
-            #[cfg(feature = "openrouter")]
             Change::OpenRouterThinking(v) => self.openrouter_thinking = v,
-            #[cfg(feature = "openrouter")]
             Change::OpenRouterCheapest(v) => self.openrouter_cheapest = v,
+            Change::LiveSends(v) => self.live_sends = v,
+            Change::LiveLimit(v) => self.live_limit_cents = v,
             Change::LocalHost(v) => self.local_host = v,
             Change::LocalModel(v) => self.local_model = v,
             Change::PhoneSync(v) => self.phone_sync = v,
@@ -648,10 +761,10 @@ impl Settings {
             Change::RingsAccent(v) => self.rings_accent = v,
             Change::StepsLook(v) => self.steps_look = v,
             Change::DictationOnDevice(v) => self.dictation_on_device = v,
-            Change::SpeakReplies(v) => self.speak_replies = v,
             Change::QuizLength(v) => self.quiz_length = v,
             Change::PttTarget(v) => self.ptt_target = v,
             Change::SpeechLanguage(v) => self.speech_language = v,
+            Change::SpeechEngine(v) => self.speech_engine = v,
             Change::Relay(v) => self.relay = v,
             Change::TextSize(v) => self.look.size = v,
             Change::BodyFont(v) => self.look.font = v,
@@ -662,6 +775,8 @@ impl Settings {
             Change::Trust(v) => self.trust = v,
             Change::WebSearch(v) => self.web_search = v,
             Change::WebAsk(v) => self.web_ask = v,
+            Change::AiTool(name, true) => drop(self.ai_tools_off.remove(name)),
+            Change::AiTool(name, false) => drop(self.ai_tools_off.insert(name.to_string())),
             Change::LivePause(v) => self.live_pause = v,
         }
         self
@@ -673,6 +788,8 @@ impl Change {
     pub fn write_in(&self, conn: &Connection) -> rusqlite::Result<()> {
         let (key, value): (&str, String) = match self {
             Change::Appearance(v) => (APPEARANCE_KEY, v.to_meta().into()),
+            Change::Colours(v) => (COLOURS_KEY, if *v == Colours::Paper { "paper" } else { "grey" }.into()),
+            Change::Layout(v) => (LAYOUT_KEY, if *v == Layout::Flat { "flat" } else { "floating" }.into()),
             Change::Spelling(v) => (crate::spelling::META_KEY, flag(*v).into()),
             Change::Vim(v) => (crate::editor::vim::META_KEY, flag(*v).into()),
             Change::FullWidth(v) => (crate::editor::FULL_WIDTH_KEY, flag(*v).into()),
@@ -680,14 +797,16 @@ impl Change {
             Change::Provider(v) => (AI_PROVIDER_KEY, provider_to_meta(*v).into()),
             Change::OllamaHost(v) => (AI_OLLAMA_HOST_KEY, v.clone()),
             Change::OllamaModel(v) => (AI_OLLAMA_MODEL_KEY, v.clone()),
-            #[cfg(feature = "openrouter")]
+            Change::OllamaThink(v) => (AI_OLLAMA_THINK_KEY, flag(*v).into()),
+            Change::OllamaRoom(v) => (AI_OLLAMA_ROOM_KEY, v.to_meta().into()),
+            Change::ClaudeModel(v) => (AI_CLAUDE_MODEL_KEY, v.clone()),
+            Change::ClaudeEffort(v) => (AI_CLAUDE_EFFORT_KEY, (*v).into()),
             Change::OpenRouterModel(v) => (AI_OPENROUTER_MODEL_KEY, v.clone()),
-            #[cfg(feature = "openrouter")]
             Change::OpenRouterLimit(v) => (AI_OPENROUTER_LIMIT_KEY, v.to_string()),
-            #[cfg(feature = "openrouter")]
             Change::OpenRouterThinking(v) => (AI_OPENROUTER_THINKING_KEY, v.clone()),
-            #[cfg(feature = "openrouter")]
             Change::OpenRouterCheapest(v) => (AI_OPENROUTER_CHEAPEST_KEY, flag(*v).into()),
+            Change::LiveSends(v) => (crate::live_paid::SENDS_KEY, v.to_meta().into()),
+            Change::LiveLimit(v) => (crate::live_paid::LIMIT_KEY, v.to_string()),
             Change::LocalHost(v) => (AI_LOCAL_HOST_KEY, v.clone()),
             Change::LocalModel(v) => (AI_LOCAL_MODEL_KEY, v.clone()),
             Change::PhoneSync(v) => (crate::phone::META_ON, flag(*v).into()),
@@ -699,10 +818,10 @@ impl Change {
             Change::RingsAccent(v) => (crate::ai_mark::RINGS_ACCENT_KEY, flag(*v).into()),
             Change::StepsLook(v) => (crate::live_steps::LOOK_KEY, v.to_meta().into()),
             Change::DictationOnDevice(v) => (DICTATION_ON_DEVICE_KEY, flag(*v).into()),
-            Change::SpeakReplies(v) => (SPEAK_REPLIES_KEY, flag(*v).into()),
             Change::QuizLength(v) => (QUIZ_LENGTH_KEY, v.to_meta().into()),
             Change::PttTarget(v) => (crate::voice_commands::TARGET_KEY, v.to_meta().into()),
             Change::SpeechLanguage(v) => (SPEECH_LANGUAGE_KEY, v.to_meta().into()),
+            Change::SpeechEngine(v) => (SPEECH_ENGINE_KEY, v.to_meta().into()),
             Change::Relay(v) => (crate::ai_relay::RELAY_KEY, flag(*v).into()),
             Change::TextSize(v) => (TEXT_SIZE_KEY, v.to_meta().into()),
             Change::BodyFont(v) => (FONT_KEY, v.to_meta().into()),
@@ -713,15 +832,11 @@ impl Change {
             Change::Trust(v) => (crate::ai_lock::TRUST_KEY, v.key().into()),
             Change::WebSearch(v) => (crate::web_pages::KEY, flag(*v).into()),
             Change::WebAsk(v) => (crate::web_pages::ASK_KEY, flag(*v).into()),
+            Change::AiTool(name, on) => (crate::ai_tools::OFF_KEY, crate::ai_tools::changed_in(conn, name, *on)?),
             Change::LivePause(v) => (crate::live_pause::PAUSE_KEY, v.to_meta().into()),
         };
         write_meta_in(conn, key, &value)
     }
-}
-
-/// "Speak replies to spoken questions" as saved (on unless turned off).
-pub fn speak_replies() -> bool {
-    crate::persistence::read_meta(SPEAK_REPLIES_KEY).as_deref() != Some("0")
 }
 
 /// "Dictation on this Mac only" as saved (on unless turned off).
@@ -762,7 +877,6 @@ impl OllamaEnv {
 
 /// The Ollama address and model a message goes to, as things are now.
 /// OpenRouter's model id and highest price per question (dollars), as saved.
-#[cfg(feature = "openrouter")]
 pub fn openrouter_target() -> (String, f64) {
     let (model, limit, _, _) = openrouter_choices();
     (model, limit)
@@ -770,7 +884,6 @@ pub fn openrouter_target() -> (String, f64) {
 
 /// OpenRouter's model id, highest price per question (dollars), thinking
 /// level (`None`: the model's own) and "Cheapest host", as saved.
-#[cfg(feature = "openrouter")]
 pub fn openrouter_choices() -> (String, f64, Option<String>, bool) {
     let s = crate::persistence::open().map(|c| Settings::load_in(&c)).unwrap_or_default();
     let model = if s.openrouter_model.trim().is_empty() { crate::openrouter::DEFAULT_MODEL.to_string() } else { s.openrouter_model.trim().to_string() };
@@ -782,6 +895,57 @@ pub fn ollama_target() -> (String, String) {
     let s = crate::persistence::open().map(|c| Settings::load_in(&c)).unwrap_or_default();
     let env = OllamaEnv::read();
     (env.host(&s), env.model(&s))
+}
+
+/// How much Ollama's model reads at once ("Room for long notes").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OllamaRoom {
+    /// By this Mac's memory, and never less than is set in Ollama.
+    #[default]
+    Automatic,
+    Small,
+    Medium,
+    Large,
+}
+
+impl OllamaRoom {
+    pub fn to_meta(self) -> &'static str {
+        match self {
+            OllamaRoom::Automatic => "auto",
+            OllamaRoom::Small => "small",
+            OllamaRoom::Medium => "medium",
+            OllamaRoom::Large => "large",
+        }
+    }
+
+    pub fn from_meta(v: Option<&str>) -> Self {
+        [OllamaRoom::Small, OllamaRoom::Medium, OllamaRoom::Large].into_iter().find(|r| Some(r.to_meta()) == v).unwrap_or_default()
+    }
+
+    /// In tokens; `None`: `ollama_room` finds it.
+    pub fn tokens(self) -> Option<usize> {
+        match self {
+            OllamaRoom::Automatic => None,
+            OllamaRoom::Small => Some(8_192),
+            OllamaRoom::Medium => Some(16_384),
+            OllamaRoom::Large => Some(32_768),
+        }
+    }
+}
+
+/// How Ollama is asked, as saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OllamaWish {
+    /// "Think before answering".
+    pub think: bool,
+    pub room: OllamaRoom,
+}
+
+// Tests fake the turn: not read there.
+#[cfg_attr(test, allow(dead_code))]
+pub fn ollama_wish() -> OllamaWish {
+    let s = crate::persistence::open().map(|c| Settings::load_in(&c)).unwrap_or_default();
+    OllamaWish { think: s.ollama_think, room: s.ollama_room }
 }
 
 /// The other AI on this Mac a message goes to, as things are now: its
@@ -877,7 +1041,9 @@ pub fn ollama_models(host: &str, timeout: Duration) -> Result<Vec<OllamaModel>, 
         },
     })?;
     let v: serde_json::Value = resp.into_json().map_err(|_| "That address didn't answer like Ollama.".to_string())?;
-    models_from(&v).ok_or_else(|| "That address didn't answer like Ollama.".to_string())
+    let models = models_from(&v).ok_or_else(|| "That address didn't answer like Ollama.".to_string())?;
+    crate::ollama_where::said(host, &models);
+    Ok(models)
 }
 
 // ---- the Workspace keeps the popup, and applies the changes ----
@@ -885,7 +1051,7 @@ pub fn ollama_models(host: &str, timeout: Duration) -> Result<Vec<OllamaModel>, 
 use crate::app::Workspace;
 use crate::persistence;
 use crate::settings_overlay::{Backup, Phone, SettingsHost, SettingsState};
-use gpui::{App, Context, Window};
+use gpui::{AnyElement, App, Context, Window};
 
 impl Workspace {
     /// "Drag Blocks to Move Them" in this window's notes: the focused
@@ -924,7 +1090,7 @@ impl SettingsHost for Workspace {
     }
 
     /// As saved, with what this window has now for the ones that can also
-    /// change elsewhere (the ⋯ menu, ⌘⇧J, the phone panel).
+    /// change elsewhere (the ⋯ menu, a command, the phone panel).
     fn load_settings(&self, cx: &App) -> Settings {
         let Ok(conn) = persistence::open() else { return Settings::default() };
         let mut s = Settings::load_in(&conn);
@@ -947,14 +1113,31 @@ impl SettingsHost for Workspace {
         OllamaEnv::read()
     }
 
+    fn welcome_note(&self, cx: &App) -> Option<learning_skills_core::DocId> {
+        crate::sidebar::welcome_note(self.lib(cx))
+    }
+
+    fn open_note(&mut self, id: learning_skills_core::DocId, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(id, window, cx);
+    }
+
     fn write_setting(&mut self, change: &Change) -> Result<(), persistence::SaveFailure> {
         persistence::write_setting(|conn| change.write_in(conn))
     }
 
     fn apply_setting(&mut self, change: &Change, window: &mut Window, cx: &mut Context<Self>) {
         match change {
-            Change::Appearance(_) => {
-                crate::theme::sync_dark(window);
+            Change::Appearance(_) | Change::Colours(_) | Change::Layout(_) => {
+                match change {
+                    Change::Colours(c) => {
+                        crate::theme::set_palette(*c);
+                        // Saved pages and videos have windows of their own.
+                        cx.refresh_windows();
+                    }
+                    Change::Layout(l) => crate::theme::set_layout(*l),
+                    _ => {}
+                }
+                crate::theme::sync_dark(cx);
                 self.editor.update(cx, |_, cx| cx.notify());
                 window.refresh();
                 // The look is app-wide: the other windows redraw in it too.
@@ -985,33 +1168,61 @@ impl SettingsHost for Workspace {
                 crate::ai_relay::refresh(cx);
             }
             // Read when the next question is sent.
-            #[cfg(feature = "openrouter")]
             Change::OpenRouterModel(_) | Change::OpenRouterLimit(_) | Change::OpenRouterThinking(_) | Change::OpenRouterCheapest(_) => {
+                // Also after a key was added or removed (`key_changed`).
+                crate::settings_overlay::openrouter_settings::remember_key();
                 self.refresh_placeholder(cx);
                 if self.chat.read(cx).provider == Provider::OpenRouter {
                     self.check_helper(cx);
                 }
             }
+            // Read as the next question is sent, and as Live starts; the
+            // button names the model in every window.
+            Change::ClaudeModel(_) | Change::ClaudeEffort(_) => {
+                self.refresh_placeholder(cx);
+                let me = cx.entity_id();
+                crate::shared::for_other_windows(cx, me, |ws, _, cx| ws.refresh_placeholder(cx));
+            }
             // What the iPhone is told; off stops its turn.
             Change::Relay(_) => crate::ai_relay::refresh(cx),
-            // Read when they're used; the panel asks Ollama again.
-            Change::OllamaHost(_) | Change::OllamaModel(_) => {
-                if self.chat.read(cx).provider == Provider::Ollama {
+            // Read when they're used; the panel asks again. The button names
+            // the model, and the chat says where the text goes: in every
+            // window, at once.
+            Change::OllamaHost(_) | Change::OllamaModel(_) | Change::LocalHost(_) | Change::LocalModel(_) => {
+                let its = if matches!(change, Change::OllamaHost(_) | Change::OllamaModel(_)) { Provider::Ollama } else { Provider::Local };
+                if self.chat.read(cx).provider == its {
                     self.check_helper(cx);
                 }
+                self.refresh_placeholder(cx);
+                cx.notify();
+                let me = cx.entity_id();
+                crate::shared::for_other_windows(cx, me, |ws, _, cx| {
+                    ws.refresh_placeholder(cx);
+                    if ws.agent_open && ws.chat.read(cx).provider == its {
+                        ws.check_helper(cx);
+                    }
+                    cx.notify();
+                });
             }
-            Change::LocalHost(_) | Change::LocalModel(_) => {
-                if self.chat.read(cx).provider == Provider::Local {
-                    self.check_helper(cx);
-                    self.refresh_placeholder(cx);
-                }
-            }
+            // Read as the next question is sent.
+            Change::OllamaThink(_) | Change::OllamaRoom(_) => {}
             // Read on every call the assistant makes.
-            Change::DictationOnDevice(_) | Change::SpeakReplies(_) | Change::QuizLength(_) | Change::PttTarget(_) | Change::SpeechLanguage(_) | Change::Trust(_) => {}
+            Change::DictationOnDevice(_) | Change::SpeechEngine(_) | Change::QuizLength(_) | Change::PttTarget(_) | Change::SpeechLanguage(_) | Change::Trust(_) => {}
             // What runs stops if it has more than he allows now.
-            Change::WebSearch(_) | Change::WebAsk(_) => self.web_changed(cx),
+            Change::WebSearch(_) | Change::WebAsk(_) => self.web_changed(false, cx),
+            // Asked on every call. Claude Code keeps the web tools it was
+            // started with, so what has one switched off stops; and a kept
+            // history, which starts with the tools' words, is made again.
+            Change::AiTool(name, on) => {
+                self.chat.update(cx, |c, _| c.history_for = None);
+                if !on && crate::ai_tools::WEB.contains(name) {
+                    self.web_changed(true, cx);
+                }
+            }
             // From the next utterance (a Live session now included).
-            Change::LivePause(v) => self.live_pause = *v,
+            Change::LivePause(_) | Change::LiveSends(_) => self.live_pause = crate::live_paid::pause_with(self.chat.read(cx).provider),
+            // From the next Live session.
+            Change::LiveLimit(_) => {}
             Change::PhoneSync(on) => self.set_phone_hub(*on, cx),
             // The hub starts again with the new port or name.
             Change::Port(_) | Change::DeviceName(_) => {
@@ -1021,8 +1232,9 @@ impl SettingsHost for Workspace {
                 }
             }
             Change::WebPictures(on) => {
+                // In every pane and window: off, none asks for one any more.
                 crate::editor::image::set_web_pictures(*on);
-                self.editor.update(cx, |_, cx| cx.notify());
+                cx.refresh_windows();
             }
             // From the next thing that would fade, in every window.
             Change::Fades(on) => crate::design::motion::set_fades(*on),
@@ -1063,6 +1275,14 @@ impl SettingsHost for Workspace {
         cx.notify();
     }
 
+    fn account_page(&self, window: &Window, cx: &mut Context<Self>) -> Option<crate::account_page::Page> {
+        crate::account_page::render(self, window, cx)
+    }
+
+    fn other_ai_changes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        crate::ai_activity::list(self, cx)
+    }
+
     fn this_mac(&self, cx: &App) -> Option<(String, String)> {
         crate::this_mac::of(&self.sh(cx).phone_hub.as_ref()?.server)
     }
@@ -1086,6 +1306,9 @@ impl SettingsHost for Workspace {
         }
     }
 
+    fn ai_told(&self) -> Vec<crate::ai_instructions::Part> {
+        crate::ai_instructions::parts(self.settings.values.provider)
+    }
     fn update_offer(&self) -> Option<crate::update_check::Offer> {
         self.update_offer.clone()
     }
@@ -1111,16 +1334,16 @@ impl SettingsHost for Workspace {
             .collect()
     }
 
-    /// Notes, library and picture sizes and this month's study time, in
-    /// the background (a connection of its own).
+    /// Notes, library and picture sizes, in the background (a connection of
+    /// its own).
     fn count_usage(&mut self, cx: &mut Context<Self>) {
+        crate::account_sync::refresh(cx);
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
                 .spawn(async move {
                     let conn = persistence::open().ok()?;
-                    let now = learning_skills_store::now();
-                    Some(crate::account::usage_in(&conn, &persistence::db_path(), &persistence::assets_dir(), now))
+                    Some(crate::account::usage_in(&conn, &persistence::db_path(), &persistence::assets_dir()))
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
@@ -1166,6 +1389,11 @@ impl SettingsHost for Workspace {
         self.refocus_editor(window, cx);
     }
 
+    /// What's over Settings comes first.
+    fn keys_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refocus_editor(window, cx);
+    }
+
     fn cloud_model_chosen(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.say_cloud(cx);
     }
@@ -1199,7 +1427,6 @@ mod tests {
 
     /// OpenRouter's thinking level and "Cheapest host" are kept like the
     /// model and the limit; a level that isn't one reads as the model's own.
-    #[cfg(feature = "openrouter")]
     #[test]
     fn openrouters_thinking_and_cheapest_host_are_kept() {
         let db = TempDb::new("openrouter-switches");
@@ -1217,14 +1444,37 @@ mod tests {
     }
 
     #[test]
+    fn the_room_for_ollama_reads_an_odd_value_as_automatic() {
+        let db = TempDb::new("ollama-room");
+        let conn = db.open();
+        for r in [OllamaRoom::Small, OllamaRoom::Medium, OllamaRoom::Large, OllamaRoom::Automatic] {
+            Change::OllamaRoom(r).write_in(&conn).unwrap();
+            assert_eq!(Settings::load_in(&conn).ollama_room, r);
+        }
+        write_meta_in(&conn, AI_OLLAMA_ROOM_KEY, "enormous").unwrap();
+        assert_eq!(Settings::load_in(&conn).ollama_room, OllamaRoom::Automatic);
+    }
+
+    #[test]
     fn a_new_library_has_the_defaults() {
         let db = TempDb::new("defaults");
         let s = Settings::load_in(&db.open());
         assert_eq!(s, Settings { device_name: s.device_name.clone(), ..Settings::default() });
-        assert!(s.spelling && s.web_pictures && s.fades && s.dictation_on_device && s.speak_replies);
+        assert!(s.spelling && !s.web_pictures && !s.fades && s.dictation_on_device);
         assert_eq!(s.provider, Provider::Claude);
         assert!(!s.web_search && s.web_ask, "no web search until he turns it on, and then he's asked");
         assert_eq!(s.trust, Trust::EditsAllowed, "edits allowed, deletes ask (the owner's default)");
+    }
+
+    /// Whoever used the switch keeps what they chose; anything else is off.
+    #[test]
+    fn web_pictures_are_on_only_when_chosen() {
+        for (saved, on) in [(None, false), (Some("0"), false), (Some("1"), true), (Some(""), false), (Some("yes"), false)] {
+            assert_eq!(super::web_pictures_on(saved), on, "{saved:?}");
+        }
+        let db = TempDb::new("web-pictures-chosen");
+        Change::WebPictures(true).write_in(&db.open()).unwrap();
+        assert!(Settings::load_in(&db.open()).web_pictures);
     }
 
     #[test]
@@ -1232,6 +1482,8 @@ mod tests {
         let db = TempDb::new("restart");
         let changes = [
             Change::Appearance(Appearance::Dark),
+            Change::Colours(Colours::Paper),
+            Change::Layout(Layout::Flat),
             Change::Spelling(false),
             Change::Vim(true),
             Change::FullWidth(true),
@@ -1240,15 +1492,16 @@ mod tests {
             Change::LocalHost("http://127.0.0.1:1234".into()),
             Change::LocalModel("qwen2.5-7b-instruct".into()),
             Change::OllamaModel("llama3.2:3b".into()),
+            Change::OllamaThink(false),
+            Change::OllamaRoom(OllamaRoom::Large),
             Change::PhoneSync(true),
             Change::Port(48123),
             Change::DeviceName("Study Mac".into()),
-            Change::WebPictures(false),
-            Change::Fades(false),
+            Change::WebPictures(true),
+            Change::Fades(true),
             Change::RingsAccent(true),
             Change::StepsLook(crate::live_steps::Look::LastThree),
             Change::DictationOnDevice(false),
-            Change::SpeakReplies(false),
             Change::QuizLength(QuizLength::UntilStopped),
             Change::PttTarget(crate::voice_commands::Target::Note),
             Change::SpeechLanguage(SpeechLanguage::Nl),
@@ -1275,6 +1528,7 @@ mod tests {
         let got = Settings::load_in(&db.open());
         assert_eq!(got, want);
         assert_eq!(got.appearance, Appearance::Dark);
+        assert_eq!((got.colours, got.layout), (Colours::Paper, Layout::Flat));
         assert_eq!(got.port, Some(48123));
         // Every field changed from its default: none was left out.
         let d = Settings::default();
@@ -1282,11 +1536,12 @@ mod tests {
         assert!(got.full_width != d.full_width && got.provider != d.provider && got.phone_sync != d.phone_sync);
         assert!(got.web_pictures != d.web_pictures && got.dictation_on_device != d.dictation_on_device);
         assert!(got.fades != d.fades && got.rings_accent != d.rings_accent && got.steps_look != d.steps_look);
-        assert!(got.speak_replies != d.speak_replies && got.quiz_length != d.quiz_length);
+        assert!(got.quiz_length != d.quiz_length);
         assert!(got.speech_language != d.speech_language && got.relay != d.relay);
         assert!(got.look.size != d.look.size && got.look.font != d.look.font);
         assert!(got.look.spacing != d.look.spacing && got.look.code_wrap != d.look.code_wrap);
         assert!(got.theme != d.theme && got.accent != d.accent);
+        assert!(got.ollama_think != d.ollama_think && got.ollama_room != d.ollama_room);
         assert!(got.web_search != d.web_search && got.web_ask != d.web_ask);
     }
 

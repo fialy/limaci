@@ -1,6 +1,8 @@
 //! `LSKILLS_DEMO_TURN=1`: a scripted AI turn, for recording the AI
-//! panel's motions and live steps. Two searches, a read, an edit, then
-//! the answer streamed in, played in place of Claude Code. No network and
+//! panel's motions and live steps. Two searches, a read, a sentence, two
+//! edits, then the answer streamed in; a message with "fail" in it also
+//! reads a note that isn't there, one with "fast" makes six quick reads.
+//! Played in place of Claude Code. No network and
 //! no model: the steps call the app's own tools in-process
 //! (`mcp_bridge::in_app`), so the edit goes through the journal and its
 //! Undo is real. So it's on only in a test run (`sandbox`, its own
@@ -19,7 +21,32 @@ pub const VAR: &str = "LSKILLS_DEMO_TURN";
 pub const EDIT: &str = "SYNC TEST: a line from the demo turn (Undo takes it back).";
 
 /// The answer, streamed a word at a time.
-pub const ANSWER: &str = "Here is what I found. I read the note and added one line at its end; Undo takes it back.";
+pub const ANSWER: &str = "Here is what I found. I read the note and added one line at its end and one at the end of another; Undo takes both back.";
+
+/// Said between the read and the edits.
+pub const BETWEEN: &str = "That's the one. I'll add a line to it.";
+
+/// What the message asks to see, besides.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Extra {
+    pub fail: bool,
+    pub fast: bool,
+    /// An answer much taller than the panel.
+    pub long: bool,
+}
+
+impl Extra {
+    pub fn of(message: &str) -> Extra {
+        let m = message.to_lowercase();
+        Extra { fail: m.contains("fail"), fast: m.contains("fast"), long: m.contains("long") }
+    }
+
+    /// The answer's words, and the line breaks between them.
+    fn answer(self) -> String {
+        let more = |i: usize| format!("\n\n## Part {i}\n\nSYNC TEST: a made-up paragraph, so the answer grows past the bottom of the panel while you read its start. The view stays where it is.\n\n- a first point\n- a second point");
+        ANSWER.to_string() + &(1..=if self.long { 8 } else { 0 }).map(more).collect::<String>()
+    }
+}
 
 /// Whether this run plays the demo turn.
 pub fn on() -> bool {
@@ -86,54 +113,71 @@ pub fn queries(t: Option<&Target>) -> [String; 2] {
     [words.first().copied().unwrap_or("notes").to_string(), words.get(1).copied().unwrap_or("ideas").to_string()]
 }
 
-/// The first hit's slug in a search's result (its text is JSON).
-pub fn first_slug(result: &[Value]) -> Option<String> {
+/// The first hit's slug in a search's result (its text is JSON), other
+/// than `not`.
+pub fn first_slug(result: &[Value], not: Option<&str>) -> Option<String> {
     result.iter().find_map(|item| {
         let hits: Value = serde_json::from_str(item.get("text")?.as_str()?).ok()?;
-        Some(hits.get(0)?.get("slug")?.as_str()?.to_string())
+        hits.as_array()?.iter().filter_map(|h| h.get("slug")?.as_str()).find(|s| Some(*s) != not).map(str::to_string)
     })
 }
 
 /// Play the turn on a thread of its own; its events as a run's. (Tests
 /// never start a real run: `play_with`.)
 #[cfg_attr(test, allow(dead_code))]
-pub fn play(target: Option<Target>) -> async_channel::Receiver<RunEvent> {
-    play_with(target, |tool, args| crate::mcp_bridge::in_app(tool, args).and_then(Result::ok), 1)
+pub fn play(target: Option<Target>, extra: Extra) -> async_channel::Receiver<RunEvent> {
+    play_with(target, extra, |tool, args| crate::mcp_bridge::in_app(tool, args).and_then(Result::ok), 1)
 }
 
 /// `play`, with the tools' calls made by `call` and every pause times
 /// `scale` (tests: a fake and 0).
-fn play_with(target: Option<Target>, call: impl Fn(&str, &Value) -> Option<Vec<Value>> + Send + 'static, scale: u64) -> async_channel::Receiver<RunEvent> {
+fn play_with(target: Option<Target>, extra: Extra, call: impl Fn(&str, &Value) -> Option<Vec<Value>> + Send + 'static, scale: u64) -> async_channel::Receiver<RunEvent> {
     let (tx, rx) = async_channel::unbounded();
     std::thread::spawn(move || {
         let pause = |ms: u64| std::thread::sleep(Duration::from_millis(ms * scale));
         // One step, as Claude makes one: the stream says the tool and its
         // arguments (which name the step), then the call reaches the app,
         // and it runs a while.
-        let step = |tool: &str, args: Value| {
+        let step_in = |tool: &str, args: Value, before: u64, after: u64| {
             let _ = tx.send_blocking(RunEvent::Claude(ClaudeEvent::ToolUse(format!("mcp__learning-skills-app__{tool}"))));
             let _ = tx.send_blocking(RunEvent::Claude(ClaudeEvent::ToolInput(args.to_string())));
             let _ = tx.send_blocking(RunEvent::Claude(ClaudeEvent::BlockEnd));
-            pause(300);
+            pause(before);
             let r = call(tool, &args);
-            pause(1200);
+            pause(after);
             r
+        };
+        let step = |tool: &str, args: Value| step_in(tool, args, 300, 1200);
+        let say = |text: &str| {
+            let _ = tx.send_blocking(RunEvent::Claude(ClaudeEvent::MessageStart));
+            for (i, w) in text.split(' ').enumerate() {
+                let piece = if i == 0 { w.to_string() } else { format!(" {w}") };
+                let _ = tx.send_blocking(RunEvent::Claude(ClaudeEvent::Delta(piece)));
+                pause(70);
+            }
         };
         pause(600);
         let [q1, q2] = queries(target.as_ref());
         let hits = step("search", json!({ "query": q1 }));
-        step("search", json!({ "query": q2 }));
-        let slug = target.map(|t| t.slug).or_else(|| hits.as_deref().and_then(first_slug));
+        let more = step("search", json!({ "query": q2 }));
+        let slug = target.map(|t| t.slug).or_else(|| hits.as_deref().and_then(|h| first_slug(h, None)));
         if let Some(slug) = slug {
             step("read_note", json!({ "id_or_slug": slug }));
+            if extra.fast {
+                for _ in 0..6 {
+                    step_in("read_note", json!({ "id_or_slug": slug }), 20, 40);
+                }
+            }
+            if extra.fail {
+                step("read_note", json!({ "id_or_slug": "no-such-note" }));
+            }
+            say(BETWEEN);
+            pause(400);
             step("append_to_note", json!({ "id_or_slug": slug, "markdown": EDIT }));
+            let other = [hits, more].iter().flatten().find_map(|h| first_slug(h, Some(&slug)));
+            step("append_to_note", json!({ "id_or_slug": other.unwrap_or(slug), "markdown": EDIT }));
         }
-        let _ = tx.send_blocking(RunEvent::Claude(ClaudeEvent::MessageStart));
-        for (i, w) in ANSWER.split(' ').enumerate() {
-            let piece = if i == 0 { w.to_string() } else { format!(" {w}") };
-            let _ = tx.send_blocking(RunEvent::Claude(ClaudeEvent::Delta(piece)));
-            pause(70);
-        }
+        say(&extra.answer());
         let _ = tx.send_blocking(RunEvent::Done);
     });
     rx
@@ -193,11 +237,20 @@ mod tests {
     }
 
     #[test]
+    fn a_long_answer_is_asked_for_in_words() {
+        assert_eq!(Extra::of("SYNC TEST: a Long answer"), Extra { long: true, ..Default::default() });
+        assert_eq!(Extra::default().answer(), ANSWER);
+        assert!(Extra { long: true, ..Default::default() }.answer().len() > 1000);
+    }
+
+    #[test]
     fn the_first_hits_slug() {
         let r = vec![json!({ "type": "text", "text": "[{\"id\":1,\"slug\":\"abc\",\"title\":\"T\"},{\"slug\":\"d\"}]" })];
-        assert_eq!(first_slug(&r).as_deref(), Some("abc"));
-        assert_eq!(first_slug(&[json!({ "type": "text", "text": "[]" })]), None);
-        assert_eq!(first_slug(&[]), None);
+        assert_eq!(first_slug(&r, None).as_deref(), Some("abc"));
+        assert_eq!(first_slug(&r, Some("abc")).as_deref(), Some("d"));
+        assert_eq!(first_slug(&[json!({ "type": "text", "text": "[]" })], None), None);
+        assert_eq!(first_slug(&[], None), None);
+        assert_eq!(Extra::of("SYNC TEST: fail, please"), Extra { fail: true, ..Default::default() });
     }
 
     fn events(rx: async_channel::Receiver<RunEvent>) -> Vec<String> {
@@ -221,29 +274,33 @@ mod tests {
         let seen = calls.clone();
         let rx = play_with(
             None,
+            Extra::default(),
             move |tool, args| {
                 seen.lock().unwrap().push((tool.to_string(), args.clone()));
-                (tool == "search").then(|| vec![json!({ "type": "text", "text": "[{\"slug\":\"hit\"}]" })])
+                (tool == "search").then(|| vec![json!({ "type": "text", "text": "[{\"slug\":\"hit\"},{\"slug\":\"other\"}]" })])
             },
             0,
         );
         let got = events(rx);
-        let words = ANSWER.split(' ').count();
-        let mut want: Vec<String> = ["tool search", "tool search", "tool read_note", "tool append_to_note", "start"].map(String::from).to_vec();
-        want.extend(std::iter::repeat_n("text".to_string(), words));
+        let said = |t: &str| std::iter::once("start".to_string()).chain(std::iter::repeat_n("text".to_string(), t.split(' ').count())).collect::<Vec<_>>();
+        let mut want: Vec<String> = ["tool search", "tool search", "tool read_note"].map(String::from).to_vec();
+        want.extend(said(BETWEEN));
+        want.extend(["tool append_to_note", "tool append_to_note"].map(String::from));
+        want.extend(said(ANSWER));
         want.push("done".into());
         assert_eq!(got, want);
         let calls = calls.lock().unwrap();
-        assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["search", "search", "read_note", "append_to_note"]);
+        assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["search", "search", "read_note", "append_to_note", "append_to_note"]);
         assert_eq!(calls[0].1["query"], "notes");
         assert_eq!(calls[3].1, json!({ "id_or_slug": "hit", "markdown": EDIT }), "the edit goes to the first hit");
+        assert_eq!(calls[4].1["id_or_slug"], "other", "the second to another note");
     }
 
     /// Nothing to edit (no hit, no open note): the searches, then the
     /// answer.
     #[test]
     fn with_no_note_it_only_searches() {
-        let got = events(play_with(None, |_, _| None, 0));
+        let got = events(play_with(None, Extra::default(), |_, _| None, 0));
         assert_eq!(&got[..3], ["tool search", "tool search", "start"]);
     }
 

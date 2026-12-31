@@ -75,10 +75,15 @@ struct Keeper {
     next: Cell<Option<Instant>>,
 }
 
+type LinkWords = Box<dyn Fn(&str) -> (String, String)>;
+
 struct Ivars {
     keeper: Rc<Keeper>,
     on_ask: Box<dyn Fn(Ask)>,
     open: Rc<dyn Fn(&NSURL)>,
+    /// The question about a made page's link: what it asks, and what's
+    /// under that.
+    words: RefCell<Option<LinkWords>>,
     /// The link the person pressed last, and when.
     pressed: RefCell<Option<(String, Instant)>>,
     /// WebKit's rules are in place (`rules::RULES`): nothing loads before.
@@ -119,12 +124,11 @@ define_class!(
                     // Its author may have read the notes, and an address can
                     // carry them: he sees it first.
                     let url = url.clone();
-                    let more = address.chars().count().saturating_sub(SHOWN);
-                    let mut shown: String = address.chars().take(SHOWN).collect();
-                    if more > 0 {
-                        shown.push_str(&format!("\u{2026} (and {more} more characters)"));
-                    }
-                    sheet(self.mtm(), &window, "Open this link in your browser?", &shown, "Don\u{2019}t Open", "Open Link", move |yes| if yes { open(&url) });
+                    let (title, detail) = match &*self.ivars().words.borrow() {
+                        Some(words) => words(&address),
+                        None => ("Open this link in your browser?".to_string(), address.clone()),
+                    };
+                    sheet(self.mtm(), &window, &title, &detail, "Don\u{2019}t Open", "Open", move |yes| if yes { open(&url) });
                 }
             }
             h.call((if go == Go::Here { WKNavigationActionPolicy::Allow } else { WKNavigationActionPolicy::Cancel },));
@@ -159,7 +163,10 @@ define_class!(
                 rules::ADDRESS => ("text/html; charset=utf-8", keeper.saved.html()),
                 rules::SAVED if keeper.restored.get() => ("text/plain", Ok(Vec::new())),
                 rules::SAVED => ("application/json; charset=utf-8", keeper.saved.written()),
-                _ => ("text/plain", Err(std::io::ErrorKind::NotFound.into())),
+                other => match crate::fonts::at(other) {
+                    Some(font) => ("font/ttf", Ok(font.to_vec())),
+                    None => ("text/plain", Err(std::io::ErrorKind::NotFound.into())),
+                },
             };
             let (status, body) = body.map_or((404, Vec::new()), |b| (if b.is_empty() && address == rules::SAVED { 204 } else { 200 }, b));
             let headers = [("Content-Type", kind), ("Content-Security-Policy", rules::CSP), ("Referrer-Policy", "no-referrer"), ("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-store")];
@@ -251,9 +258,9 @@ impl Page {
     #[doc(hidden)]
     pub fn with_ways_out(mtm: MainThreadMarker, saved: Saved, on_ask: impl Fn(Ask) + 'static, port: u16, open: impl Fn(&NSURL) + 'static) -> Option<Page> {
         let store = unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) };
-        crate::dead_end::only_fonts(&store, port)?;
+        crate::dead_end::nowhere(&store, port)?;
         let keeper = Rc::new(Keeper { saved, last: RefCell::default(), state: Cell::default(), restored: Cell::default(), asking: Cell::default(), next: Cell::default() });
-        let guard = Guard::alloc(mtm).set_ivars(Ivars { keeper, on_ask: Box::new(on_ask), open: Rc::new(open), pressed: RefCell::default(), ruled: Cell::new(false), up: Rc::default(), died: Cell::new(false) });
+        let guard = Guard::alloc(mtm).set_ivars(Ivars { keeper, on_ask: Box::new(on_ask), open: Rc::new(open), words: RefCell::default(), pressed: RefCell::default(), ruled: Cell::new(false), up: Rc::default(), died: Cell::new(false) });
         let guard: Retained<Guard> = unsafe { msg_send![super(guard), init] };
         let cfg = unsafe { WKWebViewConfiguration::new(mtm) };
         unsafe {
@@ -263,7 +270,8 @@ impl Page {
             cfg.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*guard)), &NSString::from_str(rules::SCHEME));
             let (page, ours) = (WKContentWorld::pageWorld(mtm), our_world(mtm));
             let scripts = cfg.userContentController();
-            for (js, main_only, world) in [(include_str!("strict.js"), false, &page), (include_str!("claude.js"), true, &page), (include_str!("restore.js"), true, &ours)] {
+            let fonts = crate::fonts::script(&String::from_utf8_lossy(&guard.ivars().keeper.saved.html().unwrap_or_default()));
+            for (js, main_only, world) in [(include_str!("strict.js"), false, &page), (include_str!("claude.js"), true, &page), (include_str!("restore.js"), true, &ours), (&*fonts, true, &ours)] {
                 scripts.addUserScript(&WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
                     WKUserScript::alloc(mtm),
                     &NSString::from_str(js),
@@ -287,6 +295,12 @@ impl Page {
         Some(p)
     }
 
+    /// How a link is asked about, in a page the assistant made: the
+    /// question for its address, and what's under it.
+    pub fn ask_links_with(&self, words: impl Fn(&str) -> (String, String) + 'static) {
+        *self.guard.ivars().words.borrow_mut() = Some(Box::new(words));
+    }
+
     /// Puts WebKit's rules in place, then loads the page. Without them it
     /// never loads.
     fn rule(&self, mtm: MainThreadMarker) {
@@ -304,7 +318,7 @@ impl Page {
             load(&web);
         });
         unsafe {
-            store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&NSString::from_str("lskills-lesson-only-fonts")), Some(&NSString::from_str(rules::RULES)), Some(&done));
+            store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&NSString::from_str("lskills-lesson-only-itself")), Some(&NSString::from_str(rules::RULES)), Some(&done));
         }
     }
 
@@ -329,15 +343,22 @@ impl Page {
         // A page that's slow to answer isn't asked again meanwhile.
         let k = &self.guard.ivars().keeper;
         if !k.asking.get() && k.next.get().is_none_or(|t| Instant::now() >= t) {
-            self.ask_what_is_typed();
+            self.ask_what_is_typed(|| ());
         }
     }
 
-    fn ask_what_is_typed(&self) {
+    /// Keeps what's typed, asked for now: `done` once it's on disk, or the
+    /// page has said it has nothing. A page that's stuck never says so.
+    pub fn keep_now(&self, done: impl FnOnce() + 'static) {
+        self.ask_what_is_typed(done);
+    }
+
+    fn ask_what_is_typed(&self, then: impl FnOnce() + 'static) {
         let v = self.guard.ivars();
         v.keeper.asking.set(true);
         // Asked before the page is up, it says nothing about it.
         let (keeper, web, up) = (v.keeper.clone(), self.web.clone(), v.up.get());
+        let then = Cell::new(Some(then));
         let done = block2::RcBlock::new(move |r: *mut AnyObject, _: *mut NSError| {
             let _alive = &web;
             keeper.asking.set(false);
@@ -359,6 +380,9 @@ impl Page {
                 }
                 None if up => keeper.state.set(Keeping::No),
                 None => {}
+            }
+            if let Some(then) = then.take() {
+                then();
             }
         });
         let world = our_world(self.guard.mtm());
@@ -385,9 +409,6 @@ impl Page {
     }
 }
 
-/// How much of a link's address is shown, in characters.
-const SHOWN: usize = 300;
-
 fn sheet(mtm: MainThreadMarker, window: &NSWindow, title: &str, detail: &str, no: &str, yes: &str, done: impl FnOnce(bool) + 'static) {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(title));
@@ -409,7 +430,7 @@ fn sheet(mtm: MainThreadMarker, window: &NSWindow, title: &str, detail: &str, no
 
 impl Drop for Page {
     fn drop(&mut self) {
-        self.ask_what_is_typed();
+        self.ask_what_is_typed(|| ());
         // A question still open goes with the page: no yes.
         if let Some(w) = self.web.window()
             && let Some(sheet) = w.attachedSheet()

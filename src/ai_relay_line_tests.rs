@@ -45,9 +45,9 @@ fn run(ws: &Entity<crate::app::Workspace>, cx: &mut VisualTestContext) -> async_
     tx
 }
 
-/// The phone's clock, an hour ahead of this Mac's.
+/// The phone's clock, five minutes ahead of this Mac's.
 fn ahead() -> String {
-    learning_skills_store::hlc::Hlc { wall_ms: learning_skills_store::now_ms() + 3_600_000, counter: 0, device: "phone".into() }.to_string()
+    learning_skills_store::hlc::Hlc { wall_ms: learning_skills_store::now_ms() + 300_000, counter: 0, device: "phone".into() }.to_string()
 }
 
 fn phone_line(cx: &mut VisualTestContext, chat: &str, line: &str, text: &str, hlc: &str) -> Result<u64, StartError> {
@@ -155,19 +155,19 @@ fn a_line_that_synced_first_is_not_added_twice(cx: &mut TestAppContext) {
 
 /// Refused, with no turn started and nothing written: a chat deleted on
 /// the Mac (it stays deleted), a line uid another chat has, a clock more
-/// than a day ahead.
+/// than ten minutes ahead.
 #[gpui::test]
 fn what_the_mac_refuses_starts_nothing(cx: &mut TestAppContext) {
     let _g = guard("refused");
     let (ws, cx) = open(cx);
     pull(CHAT, LINE, "user", TEXT, &ahead());
     let other = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4aff";
-    let far = learning_skills_store::hlc::Hlc { wall_ms: learning_skills_store::now_ms() + 25 * 3_600_000, counter: 0, device: "phone".into() }.to_string();
+    let far = learning_skills_store::hlc::Hlc { wall_ms: learning_skills_store::now_ms() + 11 * 60_000, counter: 0, device: "phone".into() }.to_string();
     let _tx = run(&ws, cx);
     let new_line = "0190a1b2-0000-7000-8000-0000000000ee";
     for (what, chat, line, hlc, want) in [
         ("another chat's line", other, LINE, ahead(), StartError::Taken),
-        ("a clock a day ahead", other, new_line, far, StartError::FarAhead),
+        ("a clock eleven minutes ahead", other, new_line, far, StartError::FarAhead),
     ] {
         let before = counts();
         assert_eq!(phone_line(cx, chat, line, TEXT, &hlc), Err(want), "{what}");
@@ -231,9 +231,8 @@ fn a_phone_turn_that_cant_start_puts_the_panel_back(cx: &mut TestAppContext) {
     assert_eq!(stored(CHAT).len(), 1, "the phone's line still there");
 }
 
-/// OpenRouter chosen on the Mac (his own build): set up, but not for the
+/// OpenRouter chosen on the Mac: set up, but not for the
 /// iPhone, and said so in those words; nothing is taken.
-#[cfg(feature = "openrouter")]
 #[gpui::test]
 fn with_openrouter_chosen_the_phone_is_told_it_cant_answer_for_it_yet(cx: &mut TestAppContext) {
     let _g = guard("openrouter");

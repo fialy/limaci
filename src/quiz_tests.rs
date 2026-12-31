@@ -226,7 +226,7 @@ fn cmd_period_and_esc_end_it_and_close_the_mic(cx: &mut TestAppContext) {
     reply(&tx, cx, "What is a B-tree?");
     speech_ends(&ws, cx);
     assert!(listening(&ws, cx));
-    ws.update_in(cx, |ws, window, cx| ws.stop_ai_on_escape(window, cx));
+    crate::test_keys::escape_in_the_ai_field(&ws, cx);
     assert!(quiz(&ws, cx).is_none() && !listening(&ws, cx), "Esc, while it listens");
     tick(cx);
     assert!(!listening(&ws, cx), "and it stays closed");
@@ -243,8 +243,23 @@ fn cmd_period_and_esc_end_it_and_close_the_mic(cx: &mut TestAppContext) {
     reply(&tx, cx, "What is a B-tree?");
     ws.update(cx, |ws, cx| ws.chat.update(cx, |c, cx| c.new_chat(cx)));
     assert!(quiz(&ws, cx).is_none());
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).voice.heard.borrow().last().cloned()).as_deref(), Some("stop"), "the voice too");
     speech_ends(&ws, cx);
     assert!(!listening(&ws, cx));
+}
+
+/// The question has come, and is still being said: Esc ends that too.
+#[gpui::test]
+fn esc_stops_the_voice_in_a_quiz(cx: &mut TestAppContext) {
+    let _guard = guard("esc-voice");
+    let (ws, cx) = open(cx);
+    let tx = start(&ws, cx);
+    reply(&tx, cx, "What is a B-tree?");
+    let heard = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.chat.read(cx).voice.heard.borrow().clone());
+    assert_eq!(heard(cx), ["say en: What is a B-tree?"]);
+    crate::test_keys::escape_in_the_ai_field(&ws, cx);
+    assert_eq!(heard(cx).last().map(String::as_str), Some("stop"));
+    assert!(quiz(&ws, cx).is_none());
 }
 
 #[gpui::test]
@@ -254,7 +269,6 @@ fn the_mic_never_opens_by_itself_outside_a_quiz(cx: &mut TestAppContext) {
     let tx = next_run(&ws, cx);
     ws.update_in(cx, |ws, window, cx| {
         ws.set_agent_text("what is a b-tree", cx);
-        ws.dictated = Some("what is a b-tree".into());
         ws.send_agent_message(window, cx);
     });
     cx.run_until_parked();
@@ -502,4 +516,203 @@ fn a_locked_note_is_never_quizzed(cx: &mut TestAppContext) {
     assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).prompts.len()), prompts, "nothing sent");
     let leaked = log(&ws, cx).iter().any(|l| matches!(l, Line::User(t) | Line::System(t) | Line::Assistant(t) if t.contains("B-trees")));
     assert!(!leaked, "the title isn't in the chat");
+}
+
+/// With Whisper, whose words come seconds apart, an answer ends when the
+/// mic has been quiet, not when no new words came.
+#[gpui::test]
+fn with_whisper_an_answer_ends_when_the_mic_is_quiet(cx: &mut TestAppContext) {
+    let _guard = guard("whisper");
+    let (ws, cx) = open(cx);
+    let tx = start(&ws, cx);
+    reply(&tx, cx, "What is a leaf?");
+    speech_ends(&ws, cx);
+    assert!(listening(&ws, cx));
+    let t0 = std::time::Instant::now();
+    let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+    let _next = next_run(&ws, cx);
+    ws.update(cx, |ws, cx| {
+        let mut u = crate::live_pause::Utterance::default();
+        u.heard_words(at(0), "a node");
+        ws.quiz_ear.utterance = Some(u);
+        ws.set_agent_text("a node", cx);
+        // Talking on for 5 s, no new words yet.
+        for ms in (0..5000).step_by(250) {
+            ws.quiz_pause(at(ms), Some(-20.), cx);
+        }
+        assert!(ws.quiz_ear.on, "still talking");
+        for ms in (5000..6900).step_by(250) {
+            ws.quiz_pause(at(ms), Some(-70.), cx);
+        }
+        assert!(ws.quiz_ear.on, "a short pause");
+        ws.quiz_pause(at(7100), Some(-70.), cx);
+        // The next looks, while Whisper hears the end, take nothing.
+        for ms in (7350..12000).step_by(250) {
+            ws.quiz_pause(at(ms), None, cx);
+        }
+        assert!(ws.quiz_ear.on, "its last words are waited for");
+        let ear = ws.quiz_ear.opened;
+        let last = |text: &str| learning_skills_speech::Transcript { text: text.into(), is_final: true };
+        assert!(!ws.quiz_transcript(ear - 1, last("an old one"), cx));
+        assert!(ws.quiz_ear.on, "an earlier mic's last words aren't this answer");
+        ws.quiz_transcript(ear, last("a node without children"), cx);
+        assert!(!ws.quiz_ear.on);
+    });
+    cx.run_until_parked();
+    assert!(last_prompt(&ws, cx).contains("a node without children"), "{}", last_prompt(&ws, cx));
+}
+
+/// Whisper never says "no speech": the quiz itself sees nobody answers.
+#[gpui::test]
+fn with_whisper_a_quiz_nobody_answers_ends(cx: &mut TestAppContext) {
+    let _guard = guard("whisper-silence");
+    let (ws, cx) = open(cx);
+    let tx = start(&ws, cx);
+    reply(&tx, cx, "What is a leaf?");
+    speech_ends(&ws, cx);
+    let t0 = std::time::Instant::now();
+    for round in 0..super::MAX_SILENCES {
+        assert!(listening(&ws, cx), "round {round}");
+        ws.update(cx, |ws, cx| {
+            ws.quiz_ear.utterance = Some(Default::default());
+            for s in 0..=20 {
+                ws.quiz_pause(t0 + std::time::Duration::from_secs(s), Some(-70.), cx);
+            }
+            let ear = ws.quiz_ear.opened;
+            ws.quiz_transcript(ear, learning_skills_speech::Transcript { text: String::new(), is_final: true }, cx);
+            assert!(!ws.quiz_ear.on);
+        });
+        tick(cx);
+    }
+    assert!(quiz(&ws, cx).is_none(), "it ended");
+}
+
+/// With Dictation off no answer can be heard: the quiz ends at once and
+/// says why, not that nobody answered.
+#[gpui::test]
+fn a_quiz_with_dictation_off_ends_and_says_why(cx: &mut TestAppContext) {
+    let _guard = guard("dictation-off");
+    let (ws, cx) = open(cx);
+    let tx = start(&ws, cx);
+    reply(&tx, cx, "What is a leaf?");
+    speech_ends(&ws, cx);
+    assert!(listening(&ws, cx));
+    ws.update(cx, |ws, cx| {
+        let off = learning_skills_speech::Transcript { text: "(recognition error: Uit [kLSRErrorDomain 201])".into(), is_final: true };
+        assert!(!ws.quiz_transcript(ws.quiz_ear.opened, off, cx));
+        assert!(!ws.quiz_ear.on);
+    });
+    tick(cx);
+    assert!(quiz(&ws, cx).is_none() && !listening(&ws, cx), "it ended");
+    let last = ws.read_with(cx, |ws, cx| ws.chat.read(cx).agent_log.last().cloned());
+    assert_eq!(last, Some(crate::agent_panel::Line::System(crate::chat_lines::QUIZ_DICTATION_OFF.into())));
+}
+
+/// Send `text` as a message from the field, to a faked `claude`.
+fn send(ws: &Entity<Workspace>, cx: &mut VisualTestContext, text: &str) -> async_channel::Sender<RunEvent> {
+    let tx = next_run(ws, cx);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.set_agent_text(text, cx);
+        ws.send_agent_message(window, cx);
+    });
+    cx.run_until_parked();
+    tx
+}
+
+/// A quiz that couldn't start isn't on: nothing listens or speaks, and
+/// what's sent next is a message like any other.
+#[track_caller]
+fn never_began(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    assert!(quiz(ws, cx).is_none(), "no quiz");
+    assert!(!ws.read_with(cx, |ws, cx| ws.chat.read(cx).voice.speaking()), "and no voice about to speak");
+    tick(cx);
+    assert!(!listening(ws, cx));
+}
+
+#[gpui::test]
+fn with_no_ai_chosen_a_quiz_isnt_on(cx: &mut TestAppContext) {
+    let _guard = guard("nobody");
+    let (ws, cx) = open(cx);
+    let choose = |p: crate::app::Provider, cx: &mut VisualTestContext| ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.provider = p));
+    choose(crate::app::Provider::Nobody, cx);
+    start(&ws, cx);
+    never_began(&ws, cx);
+    choose(crate::app::Provider::Claude, cx);
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.fake_runs.clear()));
+    let tx = send(&ws, cx, "What is a heap?");
+    assert!(last_prompt(&ws, cx).contains("What is a heap?") && !last_prompt(&ws, cx).contains("answer 1"), "{}", last_prompt(&ws, cx));
+    reply(&tx, cx, "A tree.");
+    assert!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).voice.heard.borrow().iter().all(|h| !h.starts_with("say"))));
+}
+
+#[gpui::test]
+fn in_a_chat_paused_by_the_ai_locks_a_quiz_isnt_on(cx: &mut TestAppContext) {
+    let _guard = guard("paused");
+    let (ws, cx) = open(cx);
+    let tx = send(&ws, cx, "first");
+    reply(&tx, cx, "one");
+    crate::persistence::with_conn(crate::ai_lock::read_rule_failed_in);
+    let prompts = ws.read_with(cx, |ws, cx| ws.chat.read(cx).prompts.len());
+    start(&ws, cx);
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).prompts.len()), prompts, "nothing sent");
+    assert!(matches!(log(&ws, cx).last(), Some(Line::Error(t)) if t == crate::ai_lock::READ_RULE_UNSAVED), "it says why");
+    never_began(&ws, cx);
+    crate::ai_lock::forget_failed_check();
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.fake_runs.clear()));
+    send(&ws, cx, "What is a heap?");
+    assert!(last_prompt(&ws, cx).contains("What is a heap?") && !last_prompt(&ws, cx).contains("answer 1"), "{}", last_prompt(&ws, cx));
+}
+
+/// The composer's microphone, on while the question is still being said:
+/// the voice stops, and the quiz goes on.
+#[gpui::test]
+fn the_microphone_stops_the_voice_in_a_quiz(cx: &mut TestAppContext) {
+    let _guard = guard("mic-voice");
+    let (ws, cx) = open(cx);
+    let tx = start(&ws, cx);
+    reply(&tx, cx, "What is a B-tree?");
+    let heard = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.chat.read(cx).voice.heard.borrow().clone());
+    assert_eq!(heard(cx), ["say en: What is a B-tree?"]);
+    ws.update_in(cx, |ws, window, cx| ws.press_mic(window, cx));
+    cx.run_until_parked();
+    assert_eq!(heard(cx), ["say en: What is a B-tree?", "stop"]);
+    assert!(quiz(&ws, cx).is_some());
+}
+
+/// The first question fails (Claude Code signed out, say): the quiz ends
+/// with it, and the mic doesn't open. A later answer's failure doesn't end it.
+#[gpui::test]
+fn a_first_question_that_fails_ends_the_quiz(cx: &mut TestAppContext) {
+    let _guard = guard("first-fails");
+    let (ws, cx) = open(cx);
+    let opened = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, _| ws.quiz_ear.opened);
+    let fail = |tx: &async_channel::Sender<RunEvent>, cx: &mut VisualTestContext| {
+        tx.send_blocking(RunEvent::Err("signed out".into())).unwrap();
+        tx.send_blocking(RunEvent::Done).unwrap();
+        cx.run_until_parked();
+    };
+    let tx = start(&ws, cx);
+    fail(&tx, cx);
+    never_began(&ws, cx);
+    assert_eq!(opened(cx), 0);
+    assert!(log(&ws, cx).iter().any(|l| matches!(l, Line::Error(_))), "it says why");
+    // Only a step and no question: the same.
+    let tx = start(&ws, cx);
+    tx.send_blocking(RunEvent::Claude(ClaudeEvent::ToolUse("mcp__learning-skills-app__read_note".into()))).unwrap();
+    tx.send_blocking(RunEvent::Done).unwrap();
+    cx.run_until_parked();
+    never_began(&ws, cx);
+    assert_eq!(opened(cx), 0);
+    // One that goes well, though the microphone failed meanwhile, and then
+    // an answer that fails.
+    let tx = start(&ws, cx);
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.agent_log.push(Line::Error("The microphone couldn't start.".into()))));
+    reply(&tx, cx, "What is a B-tree?");
+    speech_ends(&ws, cx);
+    assert!(listening(&ws, cx));
+    let tx = next_run(&ws, cx);
+    ws.update(cx, |ws, cx| ws.quiz_heard("a tree".into(), cx));
+    cx.run_until_parked();
+    fail(&tx, cx);
+    assert!(quiz(&ws, cx).is_some(), "its tally isn't thrown away");
 }

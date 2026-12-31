@@ -188,6 +188,89 @@ fn each_bad_file_is_refused_in_time_and_the_next_good_one_draws() {
     }
 }
 
+/// A drawing that names something outside itself, or runs something: the
+/// helper asks no website, reads no file and runs nothing. Whatever is
+/// outside is red, and so is what a script would do; a blue square shows
+/// that the drawing itself was drawn.
+fn nothing_outside_a_drawing_is_asked_read_or_run() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let web = format!("http://{}", l.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = asked.clone();
+    std::thread::spawn(move || l.incoming().for_each(|_| { n.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+    let dir = std::env::temp_dir().join(format!("lsa-svg-outside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(10, 10, image::Rgb([255, 0, 0])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let shape = r##"<rect id="a" width="100" height="100" fill="#ff0000"/>"##;
+    std::fs::write(dir.join("red.png"), &png).unwrap();
+    std::fs::write(dir.join("red.svg"), wrap(&format!(r##"{shape}<pattern id="p" width="9" height="9"><use href="#a"/></pattern>"##))).unwrap();
+    std::fs::write(dir.join("red.css"), "rect { fill: #ff0000 }").unwrap();
+    std::fs::write(dir.join("red.xml"), shape).unwrap();
+
+    let red = |img: &image::RgbaImage| img.pixels().any(|p| p[3] > 0 && p[0] > 100 && p[2] < 100);
+    let blue = |img: &image::RgbaImage| img.get_pixel(1, 1).0 == [0, 0, 255, 255];
+    const SQUARE: &str = r##"<rect width="20" height="20" fill="#0000ff"/>"##;
+    let mut h = helper();
+    // Red is seen when it is there: a picture inside the file itself.
+    let own = wrap(&format!(r#"{SQUARE}<image x="50" width="50" height="50" href="data:image/png;base64,{}"/>"#, base64(&png)));
+    let img = h.render(&own, 20).unwrap();
+    assert!(red(&img) && blue(&img), "the file's own picture is drawn");
+
+    let mut drawn = 0;
+    for from in [web.clone(), format!("file://{}", dir.display()), dir.display().to_string()] {
+        let inner = base64(&wrap(&format!(r#"<image width="100" height="100" href="{from}/red.png"/>"#)));
+        let bodies = [
+            ("image, href", format!(r#"<image width="100" height="100" href="{from}/red.png"/>"#)),
+            ("image, xlink:href", format!(r#"<image width="100" height="100" xlink:href="{from}/red.png"/>"#)),
+            ("an SVG as the image", format!(r#"<image width="100" height="100" href="{from}/red.svg"/>"#)),
+            ("an image in an SVG in a data: address", format!(r#"<image width="100" height="100" href="data:image/svg+xml;base64,{inner}"/>"#)),
+            ("feImage", format!(r#"<filter id="f"><feImage href="{from}/red.png"/></filter><rect y="50" width="50" height="50" filter="url(#f)"/>"#)),
+            ("use", format!(r#"<use href="{from}/red.svg#a"/>"#)),
+            ("use, xlink:href", format!(r#"<use xlink:href="{from}/red.svg#a"/>"#)),
+            ("@import", format!(r#"<style>@import url("{from}/red.css"); text {{ x: y }}</style>"#)),
+            ("a link to a style sheet", format!(r#"<link xmlns="http://www.w3.org/1999/xhtml" rel="stylesheet" href="{from}/red.css"/>"#)),
+            ("a web font", format!(r#"<style>@font-face {{ font-family: q; src: url("{from}/q.woff2") }}</style><text y="60" font-family="q">abc</text>"#)),
+            ("url() in an attribute", format!(r#"<rect y="50" width="50" height="50" fill="url({from}/red.svg#p)"/>"#)),
+            ("url() in a style", format!(r#"<rect y="50" width="50" height="50" style="fill:url({from}/red.svg#p);mask:url({from}/red.svg#m)"/>"#)),
+            ("url() in a style sheet", format!(r#"<style>.o {{ fill: url("{from}/red.svg#p") }}</style><rect class="o" y="50" width="50" height="50"/>"#)),
+            ("a script's address", format!(r#"<script href="{from}/x.js"/>"#)),
+            ("a script", format!(r##"<script>fetch("{from}/x"); document.querySelector("rect").setAttribute("fill", "#ff0000")</script>"##)),
+            ("a handler", format!(r##"<rect y="50" width="9" height="9" onload="fetch('{from}/x')" onclick="this.setAttribute('fill','#ff0000')"/>"##)),
+            ("foreignObject", format!(r#"<foreignObject width="100" height="100"><div xmlns="http://www.w3.org/1999/xhtml" style="background:red"><img src="{from}/red.png"/><iframe src="{from}/red.svg"/></div></foreignObject>"#)),
+        ];
+        let mut files: Vec<(&str, Vec<u8>)> = bodies.into_iter().map(|(name, b)| (name, wrap(&format!("{SQUARE}{b}")))).collect();
+        let whole = String::from_utf8(wrap(SQUARE)).unwrap();
+        files.push(("a style sheet instruction", format!(r#"<?xml-stylesheet type="text/css" href="{from}/red.css"?>{whole}"#).into_bytes()));
+        files.push(("a DOCTYPE from outside", format!(r#"<!DOCTYPE svg SYSTEM "{from}/red.xml">{whole}"#).into_bytes()));
+        let used = whole.replace("</svg>", "&x;</svg>");
+        files.push(("an entity from outside", format!(r#"<!DOCTYPE svg [<!ENTITY x SYSTEM "{from}/red.xml">]>{used}"#).into_bytes()));
+        files.push(("a parameter entity", format!(r#"<!DOCTYPE svg [<!ENTITY % x SYSTEM "{from}/red.xml"> %x;]>{whole}"#).into_bytes()));
+        for (name, f) in files {
+            let _ = svg::check(&f);
+            match h.render(&f, 20) {
+                Ok(img) => {
+                    assert!(blue(&img), "{name}: the drawing itself, from {from}");
+                    assert!(!red(&img), "{name}: something from outside was drawn, from {from}");
+                    drawn += 1;
+                }
+                Err(HelperError::Bad(why)) => println!("    {name}: not drawn ({why})"),
+                Err(e) => panic!("{name}: {e:?}"),
+            }
+        }
+    }
+    println!("    {drawn} drawn without what is outside");
+    assert!(drawn >= 45, "most are drawn, so the test looked: {drawn}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was asked");
+    std::net::TcpStream::connect(web.trim_start_matches("http://")).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "a request would have been counted");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 400 groups deep (a crash on a 512 KB stack): an answer either way,
 /// in time.
 fn four_hundred_deep_answers_in_time() {
@@ -509,6 +592,7 @@ fn main() {
         ("a_helper_killed_mid_job_doesnt_make_a_good_file_bad", a_helper_killed_mid_job_doesnt_make_a_good_file_bad),
         ("a_file_whose_helper_is_stopped_twice_is_bad", a_file_whose_helper_is_stopped_twice_is_bad),
         ("each_bad_file_is_refused_in_time_and_the_next_good_one_draws", each_bad_file_is_refused_in_time_and_the_next_good_one_draws),
+        ("nothing_outside_a_drawing_is_asked_read_or_run", nothing_outside_a_drawing_is_asked_read_or_run),
         ("four_hundred_deep_answers_in_time", four_hundred_deep_answers_in_time),
         ("the_memory_file_is_stopped_at_the_limit", the_memory_file_is_stopped_at_the_limit),
         ("after_a_crash_a_new_helper_answers_and_the_bad_file_isnt_tried_again", after_a_crash_a_new_helper_answers_and_the_bad_file_isnt_tried_again),

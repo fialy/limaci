@@ -53,6 +53,7 @@ pub fn chat_schema(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )?;
     migrate_chat_session(conn);
+    crate::chat_steps::steps_schema(conn);
     // Converted: the guard, also on a library an earlier build converted;
     // what an older build left in it is forgotten.
     if chats_synced(conn) {
@@ -394,6 +395,29 @@ fn not_before(conn: &Connection, id: i64, new: &Cut, old: Option<&Cut>) -> rusql
     })
 }
 
+/// The clock for a new line of chat `id`: this device's next, or, where
+/// the chat has a line or a cut later than that (from a clock that ran
+/// ahead, which this device doesn't follow), just after it. Lines load by
+/// clock, so a new one is always last, and never under an old cut. `after`:
+/// another clock to be later than.
+fn line_clock(conn: &Connection, id: i64, after: Option<&str>) -> rusqlite::Result<String> {
+    use crate::hlc::{COUNTERS, Hlc, is_fixed};
+    let t = crate::log::tick(conn)?;
+    let line: Option<String> = conn.query_row(
+        "SELECT max(hlc) FROM chat_lines WHERE chat_id = ? AND hlc GLOB ?",
+        params![id, format!("{}.{}.?*", "[0-9]".repeat(16), "[0-9]".repeat(6))],
+        |r| r.get(0),
+    )?;
+    let cut = match cuts_in(conn).ok().and_then(|c| c.get(&id).cloned()) {
+        Some(Cut::At { hlc, .. }) => Some(hlc),
+        _ => None,
+    };
+    let last = line.into_iter().chain(cut).chain(after.map(str::to_string)).filter(|h| is_fixed(h)).max();
+    let Some(last) = last.filter(|l| *l >= t).as_deref().and_then(Hlc::parse) else { return Ok(t) };
+    let (wall_ms, counter) = if last.counter + 1 < COUNTERS { (last.wall_ms, last.counter + 1) } else { (last.wall_ms + 1, 0) };
+    Ok(Hlc { wall_ms, counter, device: crate::log::device_id(conn) }.to_string())
+}
+
 /// The one-time conversion (B): on a migrated library, each old count
 /// becomes a clock. A count meant the first lines in the order they
 /// loaded when it was cut: `seq` order if the library wasn't migrated
@@ -651,7 +675,8 @@ pub fn apply_chat_line(conn: &Connection, l: &PulledLine) -> rusqlite::Result<Ch
              VALUES (?1, (SELECT COALESCE(MAX(seq), -1) + 1 FROM chat_lines WHERE chat_id = ?1), ?2, ?3, ?4, ?5, 1)",
             params![chat, l.kind, text, l.uid, l.hlc],
         )?;
-        let at = crate::hlc::Hlc::parse(l.hlc).map_or(0, |h| (h.wall_ms / 1000) as i64);
+        // Not past now: a clock that ran ahead would keep the chat on top.
+        let at = crate::hlc::Hlc::parse(l.hlc).map_or(0, |h| (h.wall_ms.min(crate::now_ms()) / 1000) as i64);
         conn.execute("UPDATE chats SET deleted = 0, updated = MAX(updated, ?) WHERE id = ?", params![at, chat])?;
         if title.is_empty() && l.kind == "user" {
             conn.execute("UPDATE chats SET title = ? WHERE id = ?", params![chat_title(&[ChatLine::new(l.kind, &text)]), chat])?;
@@ -679,6 +704,8 @@ pub fn apply_chat_renamed(conn: &Connection, uid: &str, title: &str, hlc: &str) 
     };
     if later {
         conn.execute("UPDATE chats SET title = ?, title_hlc = ? WHERE uid = ?", params![title, hlc, uid])?;
+    } else {
+        crate::clock::passed_over_title(conn, uid, title, hlc)?;
     }
     Ok(ChatApplied::Applied)
 }
@@ -840,7 +867,7 @@ fn save_lines(
         tx.execute(
             "INSERT INTO chat_lines(chat_id, seq, kind, text, uid, hlc)
              VALUES (?1, (SELECT COALESCE(MAX(seq), -1) + 1 FROM chat_lines WHERE chat_id = ?1), ?2, ?3, ?4, ?5)",
-            params![id, l.kind, l.text, uid, crate::log::tick(tx)?],
+            params![id, l.kind, l.text, uid, line_clock(tx, id, None)?],
         )?;
         Ok(())
     };
@@ -915,6 +942,21 @@ pub fn held_chats_in(conn: &Connection) -> rusqlite::Result<usize> {
         |r| r.get::<_, i64>(0),
     )
     .map(|n| n as usize)
+}
+
+/// Chats shown here with something the hub was never sent: held or kept
+/// here (`sent`), not sent yet, or all of them before chats sync.
+pub fn chats_kept_here(conn: &Connection) -> rusqlite::Result<u32> {
+    let table = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'chat_lines'", [], |r| r.get::<_, i64>(0))?;
+    if table == 0 {
+        return Ok(0);
+    }
+    let sql = if chats_synced(conn) {
+        "SELECT count(DISTINCT l.chat_id) FROM chat_lines l JOIN chats c ON c.id = l.chat_id WHERE l.sent <> 1 AND c.deleted = 0"
+    } else {
+        "SELECT count(DISTINCT chat_id) FROM chat_lines"
+    };
+    conn.query_row(sql, [], |r| r.get(0))
 }
 
 /// The owner's answer, once, in one transaction: "send" logs each old
@@ -1024,10 +1066,11 @@ fn send_lines(conn: &Connection, id: i64, uids: &[String], sending: &Sending, ke
     for (uid, kind, text, provider) in to_send {
         let parts = parts_of(&text);
         let n = parts.len() as u32;
-        let mut last = None;
+        let mut last: Option<String> = None;
         for (k, part) in parts.into_iter().enumerate() {
             let op = Op::ChatLineAdded { uid: uid.clone(), chat_uid: chat_uid.clone(), kind: kind.clone(), text: part.to_string(), ts, provider: provider.to_string(), part: k as u32 + 1, parts: n };
-            last = Some(crate::log::emit(conn, op)?.hlc);
+            let at = line_clock(conn, id, last.as_deref())?;
+            last = Some(crate::log::emit_at(conn, op, at)?.hlc);
         }
         if let Some(hlc) = last
             && !keep.contains(uid)
@@ -1179,7 +1222,7 @@ pub fn save_chat_in(
             None if synced => {
                 tx.execute(
                     "INSERT INTO chat_lines(chat_id, seq, kind, text, uid, hlc) VALUES (?, ?, ?, ?, ?, ?)",
-                    params![id, seq_i, l.kind, l.text, crate::log::new_uid(), crate::log::tick(&tx)?],
+                    params![id, seq_i, l.kind, l.text, crate::log::new_uid(), line_clock(&tx, id, None)?],
                 )?;
             }
             None => {
@@ -1207,9 +1250,12 @@ pub fn rename_chat_in(conn: &Connection, id: i64, title: &str) -> rusqlite::Resu
             // On the hub: the rename goes too. Not yet: its first line
             // takes the title then (`send_lines`).
             if chat_sent(conn, id)? {
+                let (uid, had, had_hlc): (String, String, Option<String>) =
+                    conn.query_row("SELECT uid, title, title_hlc FROM chats WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
                 conn.execute("UPDATE chats SET title = ? WHERE id = ?", params![title, id])?;
-                let uid: String = conn.query_row("SELECT uid FROM chats WHERE id = ?", [id], |r| r.get(0))?;
-                return send_title(conn, &uid, title);
+                send_title(conn, &uid, title)?;
+                let new: String = conn.query_row("SELECT title_hlc FROM chats WHERE id = ?", [id], |r| r.get(0))?;
+                return crate::clock::replaced_title(conn, &uid, &had, had_hlc.as_deref().unwrap_or_default(), &new);
             }
             let t = crate::log::tick(conn)?;
             conn.execute("UPDATE chats SET title = ?, title_hlc = ? WHERE id = ?", params![title, t, id])?;
@@ -1242,6 +1288,7 @@ pub fn delete_chat_in(conn: &mut Connection, id: i64) -> rusqlite::Result<()> {
         tx.execute("DELETE FROM chat_lines WHERE chat_id = ?", params![id])?;
         tx.execute("DELETE FROM chats WHERE id = ?", params![id])?;
     }
+    crate::chat_steps::forget_deleted(&tx, id);
     // Its number may go to the next chat, which isn't cut.
     if let Ok(mut cuts) = cuts_in(&tx)
         && cuts.remove(&id).is_some()
@@ -1418,8 +1465,10 @@ fn behind(conn: &Connection, t: &crate::hlc::Hlc) -> bool {
     crate::read_meta_in(conn, crate::log::META_HLC).and_then(|s| crate::hlc::Hlc::parse(&s)).is_none_or(|mine| mine < *t)
 }
 
-/// How far ahead of this Mac's clock a phone's line may be.
-pub const RELAY_AHEAD_MAX_MS: u64 = 24 * 3600 * 1000;
+/// How far ahead of this Mac's clock a phone's line may be: as far as this
+/// clock follows another's (`log::observe`), or the reply would sort before
+/// the question.
+pub const RELAY_AHEAD_MAX_MS: u64 = crate::hlc::MAX_AHEAD_MS;
 
 /// A phone's line, sent with its turn over the relay (2b), taken into
 /// chat `chat_uid` under the phone's own line uid and clock time `hlc`,

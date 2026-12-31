@@ -1,5 +1,5 @@
 //! "A new version is available": once a day, a plain GET of the site's
-//! `updates/mac.json` (format: docs/update-file.md on b3), with nothing
+//! `updates/mac.json` (format: docs/parked/update-file.md), with nothing
 //! but the app's name and version in the User-Agent: no cookies, no
 //! query, no ids, nothing about the library. A failed request or a file
 //! that doesn't parse says nothing; the next day tries again. The update
@@ -9,10 +9,15 @@
 use learning_skills_requests::Fetch as _;
 use serde_json::Value;
 
-/// Where the update file is.
-// TODO(beta-launch.md, Builder 1 step 6): the site's real host, once it's
-// deployed. A placeholder that never resolves until then.
-pub const UPDATE_URL: &str = "https://updates.example.invalid/updates/mac.json";
+/// Where the update file is: the website.
+pub const UPDATE_URL: &str = "https://limaci.com/updates/mac.json";
+
+/// What a download offered to a person starts with: a page of the website,
+/// whatever the file says.
+const DOWNLOADS: &str = "https://limaci.com/";
+
+/// The longest the file may be: it's a few hundred bytes.
+const MAX_FILE: u64 = 64 * 1024;
 
 /// When the last check was made (unix seconds), in the library's meta.
 pub const CHECKED_KEY: &str = "update.checked";
@@ -59,8 +64,8 @@ fn clean_notes(notes: &str) -> String {
 
 /// What to offer, from the update file's text, for this app's `current`
 /// version on macOS `macos`. Nothing for a file that doesn't parse, of
-/// a format this app doesn't know, with no https `url`, or for a newer
-/// macOS than this Mac's.
+/// a format this app doesn't know, with a `url` that isn't on the website
+/// over https, or for a newer macOS than this Mac's.
 pub fn offer(file: &str, current: &str, macos: &str) -> Option<Offer> {
     let v: Value = serde_json::from_str(file).ok()?;
     if v.get("format")?.as_u64()? != 1 {
@@ -68,7 +73,7 @@ pub fn offer(file: &str, current: &str, macos: &str) -> Option<Offer> {
     }
     let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
     let url = s("url");
-    if !url.starts_with("https://") || url.chars().any(char::is_whitespace) {
+    if !url.starts_with(DOWNLOADS) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
     let latest = parse_version(s("version"))?;
@@ -88,6 +93,14 @@ pub fn offer(file: &str, current: &str, macos: &str) -> Option<Offer> {
     (latest > ours).then(|| Offer::Update { version, url: url.to_string(), notes: clean_notes(s("notes")) })
 }
 
+/// Whether this run asks at all: only Limaci itself, in its app. A test
+/// copy or throwaway run (`sandbox`), a debug build and a plain binary
+/// (`cargo run`) never do.
+pub fn asks(exe: &std::path::Path, debug: bool, sandbox: bool) -> bool {
+    let in_app = exe.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app"));
+    in_app && !debug && !sandbox
+}
+
 /// A check is due if none was made, or the last was a day ago or more
 /// (or in the future: the clock was moved back).
 pub fn due(last: Option<i64>, now: i64) -> bool {
@@ -99,7 +112,7 @@ pub fn due(last: Option<i64>, now: i64) -> bool {
 
 /// The User-Agent sent: the app's name and version, nothing else.
 pub fn user_agent() -> &'static str {
-    concat!("learning-skills-app/", env!("CARGO_PKG_VERSION"))
+    concat!("Limaci/", env!("CARGO_PKG_VERSION"))
 }
 
 /// GET `url`: the body, or None on any failure (said to nobody).
@@ -116,9 +129,8 @@ pub fn fetch(url: &str) -> Option<String> {
     }
     use std::io::Read;
     let mut body = String::new();
-    // The file is a few hundred bytes; more is not this file.
-    resp.into_reader().take(64 * 1024).read_to_string(&mut body).ok()?;
-    Some(body)
+    resp.into_reader().take(MAX_FILE + 1).read_to_string(&mut body).ok()?;
+    (body.len() as u64 <= MAX_FILE).then_some(body)
 }
 
 /// The text the launch notice shows for `o`.
@@ -143,7 +155,7 @@ mod tests {
         })
         .to_string()
     }
-    const DMG: &str = "https://example.org/download/Example-0.2.0.dmg";
+    const DMG: &str = "https://limaci.com/download.html";
 
     #[test]
     fn a_newer_version_is_offered_with_its_notes() {
@@ -161,6 +173,14 @@ mod tests {
     fn versions_compare_as_numbers() {
         let f = file("0.10.0", "0.1.0", DMG, "12.0", "");
         assert!(matches!(offer(&f, "0.9.0", "26.2"), Some(Offer::Update { .. })));
+        // From the betas to 1.0, and never back or to itself.
+        let one = file("1.0.0", "0.1.0", DMG, "12.0", "");
+        assert!(matches!(offer(&one, "0.1.0", "26.2"), Some(Offer::Update { .. })));
+        assert_eq!(offer(&one, "1.0.0", "26.2"), None);
+        assert_eq!(offer(&file("0.1.0", "0.1.0", DMG, "12.0", ""), "1.0.0", "26.2"), None);
+        // Always three numbers: "1.0" in the file offers nothing.
+        assert_eq!(offer(&file("1.0", "0.1.0", DMG, "12.0", ""), "1.0.0", "26.2"), None);
+        assert_eq!(offer(&file("1.0", "0.1.0", DMG, "12.0", ""), "0.1.0", "26.2"), None);
         assert_eq!(parse_version("1.2"), None);
         assert_eq!(parse_version("1.2.3.4"), None);
         assert_eq!(parse_version("1.x.3"), None);
@@ -180,8 +200,13 @@ mod tests {
         assert!(offer(&file("0.2.0", "0.1.0", DMG, "26.2", ""), "0.1.0", "26.2.1").is_some());
         // No url (a preview build), or not https.
         assert_eq!(offer(&file("0.2.0", "0.1.0", "", "12.0", ""), "0.1.0", "26.2"), None);
-        assert_eq!(offer(&file("0.2.0", "0.1.0", "http://example.org/a.dmg", "12.0", ""), "0.1.0", "26.2"), None);
-        assert_eq!(offer(&file("0.2.0", "0.1.0", "javascript:alert(1)", "12.0", ""), "0.1.0", "26.2"), None);
+        // Nor on another website, or one that only looks like ours.
+        for url in [
+            "http://limaci.com/download.html", "javascript:alert(1)", "https://example.org/a.dmg", "https://limaci.com", "https://limaci.com.example.org/a.dmg",
+            "https://limaci.com@example.org/a.dmg", "https://limaci.community/a.dmg", "https://www.example.org/https://limaci.com/", "https://limaci.com/a b",
+        ] {
+            assert_eq!(offer(&file("0.2.0", "0.1.0", url, "12.0", ""), "0.1.0", "26.2"), None, "{url}");
+        }
         // A format this app doesn't know, or no format.
         let f2 = file("0.2.0", "0.1.0", DMG, "12.0", "").replace("\"format\":1", "\"format\":2");
         assert!(f2.contains("\"format\":2"));
@@ -234,7 +259,7 @@ mod tests {
         let headers: Vec<String> = lines.take_while(|l| !l.is_empty()).map(|l| l.split(':').next().unwrap().to_ascii_lowercase()).collect();
         let allowed = ["host", "user-agent", "accept", "accept-encoding"];
         assert!(headers.iter().all(|h| allowed.contains(&h.as_str())), "only {allowed:?}: {headers:?}");
-        assert!(req.contains(&format!("User-Agent: learning-skills-app/{}\r\n", env!("CARGO_PKG_VERSION"))), "{req}");
+        assert!(req.contains(&format!("User-Agent: Limaci/{}\r\n", env!("CARGO_PKG_VERSION"))), "{req}");
         // A URL with a query is never sent.
         assert_eq!(fetch(&format!("http://127.0.0.1:{port}/updates/mac.json?id=1")), None);
     }
@@ -269,6 +294,59 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), 1);
         // The redirect's target was never asked for.
         assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+    }
+
+    /// A server that gives `body` once, as `kind`.
+    fn serve_once(kind: &'static str, body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/updates/mac.json", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.read(&mut [0u8; 4096]);
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = s.write_all(&body);
+        });
+        url
+    }
+
+    /// The site answers an address it doesn't have with its home page and
+    /// 200, so that's what comes until the file is there: nothing is
+    /// offered, and nothing is said.
+    #[test]
+    fn a_web_page_in_the_files_place_offers_nothing() {
+        let page = b"<!DOCTYPE html><html><head><title>Limaci</title></head><body>Coming soon</body></html>".to_vec();
+        let got = fetch(&serve_once("text/html; charset=utf-8", page)).expect("the page was read");
+        assert_eq!(offer(&got, "0.1.0", "26.2"), None);
+    }
+
+    /// Anything much longer than the file is turned down, also where its
+    /// start would do.
+    #[test]
+    fn a_very_large_answer_is_turned_down() {
+        let mut big = file("9.0.0", "0.1.0", DMG, "12.0", "").into_bytes();
+        assert!(offer(std::str::from_utf8(&big).unwrap(), "0.1.0", "26.2").is_some());
+        big.resize(MAX_FILE as usize, b' ');
+        assert!(fetch(&serve_once("application/json", big.clone())).is_some(), "as long as it may be");
+        big.push(b' ');
+        assert_eq!(fetch(&serve_once("application/json", big.clone())), None);
+        big.resize(50 << 20, b' ');
+        assert_eq!(fetch(&serve_once("application/json", big)), None);
+    }
+
+    #[test]
+    fn only_limaci_itself_asks() {
+        let app = std::path::Path::new("/Applications/Limaci.app/Contents/MacOS/learning-skills-app");
+        assert!(asks(app, false, false));
+        assert!(!asks(app, true, false), "a debug build");
+        assert!(!asks(app, false, true), "a test copy or a throwaway run");
+        assert!(!asks(std::path::Path::new("/Users/someone/target/quick/learning-skills-app"), false, false), "cargo run");
+    }
+
+    /// This build's address: https, on the website the downloads are on.
+    #[test]
+    fn the_file_is_on_the_website() {
+        assert_eq!(UPDATE_URL, format!("{DOWNLOADS}updates/mac.json"));
     }
 
     #[test]

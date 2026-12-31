@@ -50,6 +50,11 @@ impl Recent {
         self.0.truncate(RECENT_KEPT);
     }
 
+    /// Newest first.
+    pub fn iter(&self) -> impl Iterator<Item = DocId> + '_ {
+        self.0.iter().copied()
+    }
+
     #[cfg(test)]
     pub fn ids(&self) -> Vec<DocId> {
         self.0.clone()
@@ -79,7 +84,7 @@ impl Recent {
     }
 }
 
-fn title_of(lib: &Library, id: DocId) -> String {
+pub(crate) fn title_of(lib: &Library, id: DocId) -> String {
     let t = lib
         .get(id)
         .map(|d| learning_skills_core::format::markdown::strip_markdown(&d.title.text))
@@ -182,7 +187,10 @@ impl Search {
             self.recent.hits(lib, RECENT_SHOWN)
         } else {
             let scope = if self.titles_only { Scope::Titles } else { Scope::All };
-            run_search_in(lib, &mut self.index, &q, RESULTS_LIMIT, scope)
+            let mut hits = run_search_in(lib, &mut self.index, &q, RESULTS_LIMIT, scope);
+            // A top-level note's path is its own title: the row says it once.
+            hits.iter_mut().filter(|h| lib.parent(h.id).is_none()).for_each(|h| h.path.clear());
+            hits
         };
         self.cursor = 0;
         self.scroll.scroll_to_item(0);
@@ -250,6 +258,13 @@ pub fn watch<H: SearchHost>(s: &Search, window: &mut Window, cx: &mut Context<H>
         }
     });
     Subscription::join(Subscription::join(events, jk), pressed)
+}
+
+impl Search {
+    /// Where it takes the keys.
+    pub(crate) fn keys_at(&self, cx: &App) -> FocusHandle {
+        self.field.focus_handle(cx)
+    }
 }
 
 /// Open the overlay: the last search selected (typing replaces it), its
@@ -410,7 +425,7 @@ fn marked(text: &str, words: &[String]) -> StyledText {
 pub fn render<H: SearchHost>(h: &H, window: &mut Window, cx: &mut Context<H>) -> AnyElement {
     let s = h.search();
     let does = Does { step: step::<H>, take: open_selected::<H>, close: close_search::<H> };
-    let card = s.keys.card(dialog::card("search-card", window.viewport_size()), h.vim(cx), does, window, cx);
+    let card = s.keys.card(dialog::card("search-card", window.viewport_size()).rounded(px(dialog::SEARCH_R)), h.vim(cx), does, window, cx);
     let lib = h.library(cx);
     let cursor = s.cursor.min(s.results.len().saturating_sub(1));
     let view = window.viewport_size();
@@ -502,7 +517,7 @@ fn results_pane<H: SearchHost>(s: &Search, cursor: usize, preview: bool, cx: &Co
 }
 
 fn result_row<H: SearchHost>(selected: bool, index: usize, hit: &SearchHit, words: &[String], cx: &Context<H>) -> AnyElement {
-    let searching = !words.is_empty();
+    let quiet = if selected { color::search_hit_quiet() } else { color::muted_foreground() };
     div()
         .id(("hit", index))
         .when(selected, |d| d.debug_selector(|| "search-hit-selected".into()))
@@ -514,8 +529,8 @@ fn result_row<H: SearchHost>(selected: bool, index: usize, hit: &SearchHit, word
         .mb(px(2.))
         .px(px(10.))
         .py(px(8.))
-        .rounded(px(crate::design::shape::radius()))
-        .when(selected, |d| d.bg(color::sidebar_selected()))
+        .rounded(px(dialog::SEARCH_ROW_R))
+        .when(selected, |d| d.bg(color::search_hit_selected()))
         .cursor_control()
         .child(
             div()
@@ -523,14 +538,14 @@ fn result_row<H: SearchHost>(selected: bool, index: usize, hit: &SearchHit, word
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_color(if searching { color::muted_foreground() } else { color::foreground() })
+                .text_color(color::foreground())
                 .child(marked(&hit.title, words)),
         )
         .when(!hit.path.is_empty(), |d| {
             d.child(
                 div()
                     .text_size(px(crate::design::shape::ui_caption()))
-                    .text_color(color::muted_foreground())
+                    .text_color(quiet)
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -541,7 +556,7 @@ fn result_row<H: SearchHost>(selected: bool, index: usize, hit: &SearchHit, word
             d.child(
                 div()
                     .text_size(px(crate::design::shape::ui_small()))
-                    .text_color(color::muted_foreground())
+                    .text_color(quiet)
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()

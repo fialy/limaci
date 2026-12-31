@@ -15,7 +15,7 @@ use crate::packs_download::show_toast;
 use crate::packs_ui::backend;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use learning_skills_net::packs::{MyPack, PackError};
+use learning_skills_net::packs::{Mine, MyPack, PackError, PackState, Stopped};
 
 actions!(packs_mine, [CloseMyPacks]);
 
@@ -40,10 +40,12 @@ struct Notice {
 pub struct MyPacks {
     list: List,
     notice: Option<Notice>,
-    /// Unpublish…'s question, while it asks: the pack's id and title.
-    confirm: Option<(String, String)>,
+    /// The account can't publish any more, and why.
+    stopped: Option<Stopped>,
+    /// Unpublish…'s question, while it asks: the pack's id, title and state.
+    confirm: Option<(String, String, PackState)>,
     busy: bool,
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
 }
 
 /// 1214 → "1,214".
@@ -63,14 +65,75 @@ fn downloads(n: u64) -> String {
     if n == 1 { "1 download".into() } else { format!("{} downloads", grouped(n)) }
 }
 
-/// The row's lines: title, badge, version and date, downloads.
+/// The row's lines: title, badge, version and date, downloads (empty for
+/// a pack others can't see).
 fn lines(p: &MyPack) -> [String; 4] {
+    let date = learning_skills_packs::long_date(p.updated_at);
+    if p.state == PackState::Held {
+        return [p.title.clone(), "Waiting for a check".into(), format!("version {} \u{b7} sent {date}", p.version), String::new()];
+    }
+    if p.state == PackState::Refused {
+        return [p.title.clone(), "Not accepted".into(), format!("version {} \u{b7} {date}", p.version), String::new()];
+    }
+    if p.state != PackState::Live {
+        let badge = if p.state == PackState::Stopped { "Stopped" } else { "Not public" };
+        return [p.title.clone(), badge.into(), format!("version {} \u{b7} others can\u{2019}t see it", p.version), String::new()];
+    }
     let when = if p.version > 1 { format!("updated {}", learning_skills_packs::long_date(p.updated_at)) } else { format!("published {}", learning_skills_packs::long_date(p.created_at)) };
     let mut d = downloads(p.downloads);
     if p.version > 1 {
         d.push_str(&format!(" \u{b7} {} on the latest version", grouped(p.downloads_latest)));
     }
     [p.title.clone(), if p.listed { "Public" } else { "Link only" }.into(), format!("version {} \u{b7} {when}", p.version), d]
+}
+
+/// A row's line about its newest version, when that isn't up.
+fn about_check(p: &MyPack) -> Option<String> {
+    if let Some(n) = p.waiting {
+        return Some(format!("Version {n} is waiting for a check. Version {} stays up until then.", p.version));
+    }
+    let r = p.refused.as_ref()?;
+    let what = if p.state == PackState::Refused { "This pack wasn\u{2019}t accepted".to_string() } else { format!("Version {} wasn\u{2019}t accepted, and version {} stays up", r.version, p.version) };
+    let mail = if r.mailed { ", or reply to our email" } else { "" };
+    Some(format!("{what}: {}. You can change it and publish again{mail}.", r.reason))
+}
+
+/// May its author publish it again from here, if its notes are here?
+fn takes_updates(p: &MyPack) -> bool {
+    matches!(p.state, PackState::Live | PackState::Refused)
+}
+
+/// The rows as the card shows them: nothing of a stopped account's waits,
+/// or can be published again.
+fn rows_of(mine: Mine) -> Vec<MyPack> {
+    let stopped = mine.stopped.is_some();
+    mine.packs
+        .into_iter()
+        .map(|p| if stopped { MyPack { state: if p.state == PackState::Live { PackState::Live } else { PackState::Stopped }, waiting: None, refused: None, ..p } } else { p })
+        .collect()
+}
+
+/// The words for taking a pack off the server: its button, the question's
+/// title, what it says, its button, and the line once it's done.
+fn removing(state: PackState) -> [&'static str; 5] {
+    match state {
+        PackState::Held => ["Take Back\u{2026}", "Take back", "Nobody will look at it, and its files are deleted from the server within a day. Your notes don\u{2019}t change.", "Take Back", "Took back "],
+        PackState::Refused => ["Remove\u{2026}", "Remove", "It leaves My Packs. Your notes don\u{2019}t change.", "Remove", "Removed "],
+        _ => [
+            "Unpublish\u{2026}",
+            "Unpublish",
+            "It leaves search and its page at once, and its files are deleted from the server within a day. People who downloaded it keep their copy. Your notes don\u{2019}t change.",
+            "Unpublish",
+            "Unpublished ",
+        ],
+    }
+}
+
+/// What the card says to an author who was stopped, after "You can't
+/// publish packs any more."
+fn stopped_words(s: &Stopped) -> String {
+    let mail = if s.mailed { " Reply to our email if you think this is wrong." } else { "" };
+    format!("Reason: {}. Your notes and sync work as before.{mail}", s.reason)
 }
 
 /// A failure, as the card says it.
@@ -85,14 +148,6 @@ fn notice_for(e: &PackError, unpublishing: bool) -> Notice {
     }
 }
 
-/// The token refused: forget it here, so Sign in… works.
-fn signed_out(cx: &mut App) {
-    if let Some(b) = backend(cx) {
-        let _ = b.tokens.clear();
-    }
-    crate::packs_ui::set_account(AccountState::SignedOut, cx);
-}
-
 impl Workspace {
     /// My packs, from the account menu: the card, then the list.
     pub fn open_my_packs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -101,7 +156,7 @@ impl Workspace {
         }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        self.packs.mine = Some(MyPacks { list: List::Loading, notice: None, confirm: None, busy: false, focus });
+        self.packs.mine = Some(MyPacks { list: List::Loading, notice: None, stopped: None, confirm: None, busy: false, focus });
         self.my_packs_load(cx);
     }
 
@@ -118,24 +173,50 @@ impl Workspace {
         m.notice = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let (packs, tokens, at) = (b.packs.clone(), b.tokens.clone(), server.clone());
             let r = cx
                 .background_executor()
                 .spawn(async move {
-                    let token = crate::account_client::token(b.tokens.as_ref(), &server).ok_or(PackError::SignedOut)?;
-                    b.packs.mine(&token)
+                    let token = crate::account_client::token(tokens.as_ref(), &at).ok_or(PackError::SignedOut)?;
+                    packs.mine(&token)
                 })
                 .await;
+            // Any sent from here without an answer? Asked about below, with
+            // the list on screen.
+            let sent = r.as_ref().map(|m| crate::packs_publish::unsure_among(&m.packs)).unwrap_or_default();
             let _ = this.update(cx, |ws, cx| {
                 if r == Err(PackError::SignedOut) {
-                    signed_out(cx);
+                    // Forgotten here, so Sign in… works.
+                    crate::account_sync::forget_sign_in(cx);
                 }
                 let Some(m) = ws.packs.mine.as_mut() else { return };
                 match r {
-                    Ok(list) => m.list = List::Loaded(list),
+                    Ok(mine) => {
+                        m.stopped = mine.stopped.clone();
+                        m.list = List::Loaded(rows_of(mine));
+                    }
                     Err(e) => m.notice = Some(notice_for(&e, false)),
                 }
                 cx.notify();
             });
+            for id in sent {
+                let (packs, tokens, at) = (b.packs.clone(), b.tokens.clone(), server.clone());
+                let d = cx.background_executor().spawn(async move { packs.detail(&id, crate::account_client::token(tokens.as_ref(), &at).as_deref()) }).await;
+                if let Ok(d) = d {
+                    let _ = this.update(cx, |ws, cx| {
+                        // Unpublished while its facts came.
+                        if matches!(ws.packs.mine.as_ref().map(|m| &m.list), Some(List::Loaded(l)) if !l.iter().any(|p| p.id == d.id)) {
+                            return;
+                        }
+                        if let Some(root) = crate::packs_publish::settle_unsure(&d, cx) {
+                            ws.publish_becomes_update(root, &d.id, &d.title, cx);
+                            let me = cx.entity_id();
+                            crate::shared::for_other_windows(cx, me, |ws, _, cx| ws.publish_becomes_update(root, &d.id, &d.title, cx));
+                        }
+                        cx.notify();
+                    });
+                }
+            }
         })
         .detach();
     }
@@ -144,14 +225,14 @@ impl Workspace {
         let Some(m) = self.packs.mine.as_mut() else { return };
         let List::Loaded(list) = &m.list else { return };
         if let Some(p) = list.get(i) {
-            m.confirm = Some((p.id.clone(), p.title.clone()));
+            m.confirm = Some((p.id.clone(), p.title.clone(), p.state));
         }
         cx.notify();
     }
 
     fn my_packs_unpublish(&mut self, cx: &mut Context<Self>) {
         let (Some(b), Some(m)) = (backend(cx), self.packs.mine.as_mut()) else { return };
-        let (Some(server), Some((id, title))) = (b.server.clone(), m.confirm.take()) else { return };
+        let (Some(server), Some((id, title, state))) = (b.server.clone(), m.confirm.take()) else { return };
         m.busy = true;
         m.notice = None;
         cx.notify();
@@ -166,16 +247,22 @@ impl Workspace {
                 .await;
             let _ = this.update(cx, |ws, cx| {
                 if r == Err(PackError::SignedOut) {
-                    signed_out(cx);
+                    // Forgotten here, so Sign in… works.
+                    crate::account_sync::forget_sign_in(cx);
                 }
                 let Some(m) = ws.packs.mine.as_mut() else { return };
                 m.busy = false;
                 match r {
                     Ok(()) => {
+                        let sha = match &m.list {
+                            List::Loaded(l) => l.iter().find(|p| p.id == id).and_then(|p| p.sha256.clone()),
+                            List::Loading => None,
+                        };
+                        crate::packs_publish::forget_published(&id, sha.as_deref());
                         if let List::Loaded(list) = &mut m.list {
                             list.retain(|p| p.id != id);
                         }
-                        show_toast(ws, "Unpublished ".into(), format!("\u{201C}{title}\u{201D}"), ".".into(), cx);
+                        show_toast(ws, removing(state)[4].into(), format!("\u{201C}{title}\u{201D}"), ".".into(), cx);
                     }
                     Err(e) => m.notice = Some(notice_for(&e, true)),
                 }
@@ -190,9 +277,13 @@ impl Workspace {
         if !self.packs.my_pack_can_update_in(i, self.lib(cx)) {
             return;
         }
-        let Some(id) = self.packs.my_pack(i).map(|p| p.id.clone()) else { return };
+        let Some((id, refused)) = self.packs.my_pack(i).map(|p| (p.id.clone(), p.refused.is_some())) else { return };
         self.close_my_packs(window, cx);
         self.open_publish_update(&id, window, cx);
+        // The name may be what wasn't accepted.
+        if refused {
+            self.publish_ask_name(window, cx);
+        }
     }
 }
 
@@ -205,7 +296,7 @@ impl crate::packs_ui::PacksState {
     }
 
     fn my_pack_can_update_in(&self, i: usize, lib: &learning_skills_core::Library) -> bool {
-        self.my_pack(i).is_some_and(|p| crate::packs_publish::published_from_here(lib, &p.id).is_some())
+        self.my_pack(i).is_some_and(|p| takes_updates(p) && crate::packs_publish::published_from_here(lib, &p.id).is_some())
     }
 }
 
@@ -214,11 +305,17 @@ impl crate::packs_ui::PacksState {
     pub fn my_pack_lines(&self, i: usize) -> Vec<String> {
         self.my_pack(i).map(|p| lines(p).to_vec()).unwrap_or_default()
     }
+    pub fn my_pack_check(&self, i: usize) -> Option<String> {
+        self.my_pack(i).and_then(about_check)
+    }
     pub fn my_packs_notice(&self) -> Option<String> {
         self.mine.as_ref()?.notice.as_ref().map(|n| n.text.clone())
     }
+    pub fn my_packs_stopped(&self) -> Option<String> {
+        self.mine.as_ref()?.stopped.as_ref().map(stopped_words)
+    }
     pub fn my_packs_confirm_title(&self) -> Option<String> {
-        self.mine.as_ref()?.confirm.as_ref().map(|(_, t)| format!("Unpublish \u{201C}{t}\u{201D}?"))
+        self.mine.as_ref()?.confirm.as_ref().map(|(_, t, s)| format!("{} \u{201C}{t}\u{201D}?", removing(*s)[1]))
     }
     pub fn my_pack_can_update(&self, i: usize, lib: &learning_skills_core::Library) -> bool {
         self.my_pack_can_update_in(i, lib)
@@ -228,7 +325,8 @@ impl crate::packs_ui::PacksState {
     }
 }
 
-fn page_url(server: &str, id: &str) -> String {
+/// Pack `id`'s page on `server`.
+pub(crate) fn page_url(server: &str, id: &str) -> String {
     format!("{}/p/{id}", server.trim_end_matches('/'))
 }
 
@@ -251,9 +349,10 @@ fn small_button(id: String, text: &'static str, enabled: bool) -> Stateful<Div> 
 
 fn render_row(i: usize, p: &MyPack, can_update: bool, cx: &mut Context<Workspace>) -> Stateful<Div> {
     let [title, badge, version, dl] = lines(p);
+    let live = p.state == PackState::Live;
     let id = format!("my-pack-{i}");
     let sel = id.clone();
-    let url = backend(cx).and_then(|b| b.server).map(|s| page_url(&s, &p.id));
+    let url = backend(cx).filter(|_| live).and_then(|b| b.server).map(|s| page_url(&s, &p.id));
     div()
         .id(SharedString::from(id))
         .debug_selector(move || sel.clone())
@@ -279,7 +378,8 @@ fn render_row(i: usize, p: &MyPack, can_update: bool, cx: &mut Context<Workspace
                         .child(div().px(px(8.)).py(px(1.)).rounded_full().bg(color::secondary()).text_size(px(shape::ui_caption())).child(badge)),
                 )
                 .child(div().text_size(px(shape::ui_text())).text_color(color::muted_foreground()).child(version))
-                .child(div().text_size(px(shape::ui_text())).text_color(color::muted_foreground()).child(dl))
+                .when(!dl.is_empty(), |d| d.child(div().text_size(px(shape::ui_text())).text_color(color::muted_foreground()).child(dl)))
+                .when_some(about_check(p), |d, t| d.child(div().text_size(px(shape::ui_text())).child(t)))
                 .when_some(url, |d, url| {
                     let sel = format!("my-pack-page-{i}");
                     let sel2 = sel.clone();
@@ -295,7 +395,7 @@ fn render_row(i: usize, p: &MyPack, can_update: bool, cx: &mut Context<Workspace
                             .child("Open its page"),
                     )
                 })
-                .when(!can_update, |d| {
+                .when(!can_update && takes_updates(p), |d| {
                     let sel = format!("my-pack-elsewhere-{i}");
                     let sel2 = sel.clone();
                     d.child(
@@ -313,8 +413,13 @@ fn render_row(i: usize, p: &MyPack, can_update: bool, cx: &mut Context<Workspace
                 .flex()
                 .flex_none()
                 .gap(px(10.))
-                .child(small_button(format!("my-pack-update-{i}"), "Publish an update\u{2026}", can_update).on_click(cx.listener(move |ws, _, window, cx| ws.my_packs_update(i, window, cx))))
-                .child(small_button(format!("my-pack-unpublish-{i}"), "Unpublish\u{2026}", true).on_click(cx.listener(move |ws, _, _, cx| ws.my_packs_ask_unpublish(i, cx)))),
+                .when(live, |d| d.child(small_button(format!("my-pack-update-{i}"), "Publish an update\u{2026}", can_update).on_click(cx.listener(move |ws, _, window, cx| ws.my_packs_update(i, window, cx)))))
+                .when(p.state == PackState::Refused && can_update, |d| {
+                    d.child(small_button(format!("my-pack-change-{i}"), "Change and Publish\u{2026}", true).on_click(cx.listener(move |ws, _, window, cx| ws.my_packs_update(i, window, cx))))
+                })
+                // A pack that's stopped is still on the server, and its
+                // author's to take off it.
+                .child(small_button(format!("my-pack-unpublish-{i}"), removing(p.state)[0], true).on_click(cx.listener(move |ws, _, _, cx| ws.my_packs_ask_unpublish(i, cx)))),
         )
 }
 
@@ -325,15 +430,31 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
     let (vw, vh) = (f32::from(view.width), f32::from(view.height));
     let lib = ws.lib(cx);
     let rows: Vec<(MyPack, bool)> = match &m.list {
-        List::Loaded(l) => l.iter().map(|p| (p.clone(), crate::packs_publish::published_from_here(lib, &p.id).is_some())).collect(),
+        List::Loaded(l) => l.iter().map(|p| (p.clone(), takes_updates(p) && crate::packs_publish::published_from_here(lib, &p.id).is_some())).collect(),
         List::Loading => vec![],
     };
-    let link_only = rows.iter().any(|(p, _)| !p.listed);
+    let link_only = rows.iter().any(|(p, _)| p.state == PackState::Live && !p.listed);
     let body = div()
         .flex()
         .flex_col()
         .gap(px(14.))
         .child(div().text_size(px(shape::ui_text())).text_color(color::muted_foreground()).child("What you\u{2019}ve published. Downloads are counted once per account; you never see who."))
+        .when_some(m.stopped.as_ref(), |d, s| {
+            d.child(
+                div()
+                    .id("my-packs-stopped")
+                    .debug_selector(|| "my-packs-stopped".into())
+                    .p(px(10.))
+                    .rounded(px(shape::radius()))
+                    .bg(color::warning_soft())
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .text_size(px(shape::ui_text()))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("You can\u{2019}t publish packs any more."))
+                    .child(div().child(stopped_words(s))),
+            )
+        })
         .when_some(m.notice.as_ref(), |d, n| {
             d.child(
                 div()
@@ -352,7 +473,7 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
             )
         })
         .when(matches!(m.list, List::Loading) && m.notice.is_none(), |d| d.child(div().text_size(px(shape::ui_text())).text_color(color::muted_foreground()).child("Loading\u{2026}")))
-        .when(matches!(&m.list, List::Loaded(l) if l.is_empty()), |d| {
+        .when(matches!(&m.list, List::Loaded(l) if l.is_empty()) && m.stopped.is_none(), |d| {
             d.child(
                 div()
                     .id("my-packs-none")
@@ -408,7 +529,8 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
                 ),
         )
         .child(div().id("my-packs-body").flex_1().min_h_0().overflow_y_scroll().px(px(24.)).py(px(16.)).child(body));
-    let confirm = m.confirm.as_ref().map(|(_, title)| {
+    let confirm = m.confirm.as_ref().map(|(_, title, state)| {
+        let [_, ask, what, go, _] = removing(*state);
         dialog::backdrop()
             .on_mouse_down(MouseButton::Left, cx.listener(|ws, _, _, cx| {
                 if let Some(m) = ws.packs.mine.as_mut() {
@@ -422,10 +544,8 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(div().text_size(px(crate::design::shape::dialog_title())).font_weight(FontWeight::SEMIBOLD).child(format!("Unpublish \u{201C}{title}\u{201D}?")))
-                    .child(div().text_size(px(shape::ui_text())).child(
-                        "It leaves search and its page at once, and its files are deleted from the server within a day. People who downloaded it keep their copy. Your notes don\u{2019}t change.",
-                    ))
+                    .child(div().text_size(px(crate::design::shape::dialog_title())).font_weight(FontWeight::SEMIBOLD).child(format!("{ask} \u{201C}{title}\u{201D}?")))
+                    .child(div().text_size(px(shape::ui_text())).child(what))
                     .child(
                         div()
                             .pt(px(8.))
@@ -450,7 +570,7 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
                                     .text_size(px(shape::ui_text()))
                                     .cursor_control()
                                     .on_click(cx.listener(|ws, _, _, cx| ws.my_packs_unpublish(cx)))
-                                    .child("Unpublish"),
+                                    .child(go),
                             ),
                     ),
             )

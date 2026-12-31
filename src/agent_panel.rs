@@ -1,11 +1,12 @@
 //! Agent panel: a chat column between the editor and the right column, on
-//! its own surface (`color::agent_surface()`), with the note plane's edge
-//! and a resizable left edge. The transcript on top, a composer card at
-//! the bottom (mic, the message field, send).
+//! a sheet of its own (`color::agent_surface()`) with a resizable left
+//! edge. Its header, the transcript, and a composer card at the bottom
+//! (mic, the message field, send).
 //!
 //! Your messages are bubbles on the right; replies are full width,
 //! rendered as Markdown by read-only editors (`Workspace::reply_views`),
-//! with a copy button under them; system lines are small and muted.
+//! with one copy button under a whole answer; system lines are small and
+//! muted.
 //!
 //! Also the pure parts of the agent wiring: reading `claude -p
 //! --output-format stream-json` lines, and trimming a chat's earlier turns
@@ -17,31 +18,19 @@ use crate::design::{Pointer, color, icon, shadow};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-/// The panel's width when nothing is saved (and on double-clicking its
-/// edge), and its limits.
-pub const AGENT_W: f32 = 320.;
-pub const AGENT_MIN_W: f32 = 280.;
+/// The panel's least width, which it also starts with (and goes back to on
+/// a double click on its edge), and its most. In a small window the side
+/// panels make way for it: `narrow`.
+pub const AGENT_MIN_W: f32 = 400.;
+pub const AGENT_W: f32 = AGENT_MIN_W;
 pub const AGENT_MAX_W: f32 = 640.;
 /// The editor never gets narrower than this because of the panel.
 pub const EDITOR_MIN_W: f32 = 360.;
 /// Within this of the bottom counts as at the bottom (a streaming reply
-/// The AI column's hairlines, in the title row and below it alike: the
-/// note's edge on its left, always; the right panel's on its right, when
-/// that's open.
-pub(crate) fn lines(right_open: bool) -> (bool, bool) {
-    (true, right_open)
-}
-
-/// `d` with the AI column's hairlines (`lines`).
-pub(crate) fn column_lines<E: Styled + FluentBuilder>(d: E, right_open: bool) -> E {
-    let (left, right) = lines(right_open);
-    d.when(left, |d| d.border_l_1()).when(right, |d| d.border_r_1()).border_color(color::panel_hairline())
-}
-
 /// keeps it there).
 pub const BOTTOM_SLOP: f32 = 24.;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Line {
     User(String),
     Assistant(String),
@@ -61,21 +50,52 @@ pub(crate) fn chat_markdown(lines: &[Line]) -> String {
     said.filter(|(_, t)| !t.is_empty()).map(|(who, t)| format!("**{who}:**\n\n{t}")).collect::<Vec<_>>().join("\n\n")
 }
 
-pub fn render(ws: &Workspace, width: f32, window: &Window, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// The answers in a chat: each turn's first and last piece of text (its
+/// steps come between them). A turn with no text has none.
+pub(crate) fn answers(log: &[Line]) -> Vec<(usize, usize)> {
+    let mut all: Vec<(usize, usize)> = Vec::new();
+    let mut open = false;
+    for (i, l) in log.iter().enumerate() {
+        match l {
+            Line::User(_) => open = false,
+            Line::Assistant(t) if !t.trim().is_empty() => match all.last_mut().filter(|_| open) {
+                Some(a) => a.1 = i,
+                None => {
+                    all.push((i, i));
+                    open = true;
+                }
+            },
+            _ => {}
+        }
+    }
+    all
+}
+
+/// The whole answer that line `i` is a piece of, in Markdown: its pieces
+/// in order, a blank line between two. The steps stay out.
+pub(crate) fn answer_markdown(log: &[Line], i: usize) -> Option<String> {
+    let (first, last) = answers(log).into_iter().find(|a| (a.0..=a.1).contains(&i))?;
+    let pieces: Vec<&str> = log[first..=last].iter().filter_map(|l| if let Line::Assistant(t) = l { Some(t.as_str()) } else { None }).filter(|t| !t.trim().is_empty()).collect();
+    Some(match pieces[..] {
+        [one] => one.to_string(),
+        _ => pieces.iter().map(|t| t.trim_matches('\n')).collect::<Vec<_>>().join("\n\n"),
+    })
+}
+
+pub fn render(ws: &Workspace, width: f32, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
     let scroll = ws.agent_scroll.clone();
+    // First: the chat's end follows the message field's height.
+    crate::field_size::frame(ws, window, cx);
     // The one chat's lines (`Chat`), as this window draws them.
-    let (log, error_details, changed_turns) = {
+    let (log, error_details) = {
         let c = ws.chat.read(cx);
-        (c.agent_log.clone(), c.error_details.clone(), c.changed_turns.clone())
+        (c.agent_log.clone(), c.error_details.clone())
     };
-    // Each changed-notes line's turn: whether anything of it is left to undo.
-    let turn_left: std::collections::HashMap<u64, bool> = {
-        let lib = ws.lib(cx);
-        let j = crate::ai_journal::journal();
-        changed_turns.values().map(|&t| (t, !j.turn_to_undo(t, lib).is_empty())).collect()
-    };
-    let is_empty = log.is_empty();
-    let last_reply = log.iter().rposition(|l| matches!(l, Line::Assistant(_)));
+    let is_empty = log.iter().all(crate::chat_lines::hidden);
+    // Each answer has one copy button, under its end once it's finished
+    // (stopped and failed too), seen as its line is (`quiet_line`).
+    let all_answers = answers(&log);
+    let writing = all_answers.last().copied().filter(|a| ws.chat.read(cx).agent_streaming && !log[a.1..].iter().any(|l| matches!(l, Line::User(_))));
     // Until the turn is over: the working mark at the end (`ai_mark`).
     let working = crate::ai_mark::working(ws.chat.read(cx));
     // Followed, and at its end when last laid out: at its end in this frame
@@ -86,35 +106,61 @@ pub fn render(ws: &Workspace, width: f32, window: &Window, cx: &mut Context<Work
     if working.is_some() && ws.agent_follow && at_bottom(&scroll) {
         scroll.scroll_to_bottom();
     }
-    // Tool lines, as their steps (`live_steps`).
-    let blocks: std::collections::HashMap<usize, crate::live_steps::Block> = step_blocks(ws, &log, cx).into_iter().map(|b| (b.start, b)).collect();
-    // Each edit step's journal entry: undone (true), or can be (false).
-    let undo_state: std::collections::HashMap<u64, bool> = {
+    // Tool lines: one line a turn, or their steps (`live_steps::Look`).
+    let one_line = crate::live_steps::look() == crate::live_steps::Look::OneLine;
+    let turns = crate::step_pill::pills(ws, &log, cx);
+    let pills = if one_line { turns.clone() } else { Default::default() };
+    let blocks: std::collections::HashMap<usize, crate::live_steps::Block> =
+        if one_line { Default::default() } else { step_blocks(ws, &log, cx).into_iter().map(|b| (b.start, b)).collect() };
+    // Each edit step's journal entry: undone or not, and can be redone.
+    let undo_state: std::collections::HashMap<u64, (bool, bool)> = {
         let ids: Vec<u64> = blocks.values().flat_map(|b| b.items.iter()).flat_map(|it| match it {
             crate::live_steps::Item::Step(s) => vec![s.journal],
             crate::live_steps::Item::Group { steps, .. } | crate::live_steps::Item::Fold { steps, .. } => steps.iter().map(|s| s.journal).collect(),
         }).flatten().collect();
         let lib = ws.lib(cx);
         let j = crate::ai_journal::journal();
-        j.entries.iter().filter(|e| ids.contains(&e.id) && e.can_undo()).map(|e| (e.id, e.is_undone(lib))).collect()
+        j.entries.iter().filter(|e| ids.contains(&e.id) && e.can_undo()).map(|e| (e.id, (e.is_undone(lib), e.can_redo()))).collect()
     };
     // The last turn (your last message and all after it) is at least the
     // room high: sent, the message is at the room's top, and the answer
     // grows down under it with nothing scrolling until it fills the room.
     let last_sent = log.iter().rposition(|l| matches!(l, Line::User(_)));
+    // The one sent from here stays at the top; and on its way there
+    // (`sent_lift`).
+    ws.sent.hold(&scroll, last_sent.is_some());
+    let lift = crate::sent_lift::now(ws, &log, width, window, cx);
+    let turn_start = ws.sent.turn_start(last_sent);
     // Where it starts in `transcript`, and the gap above it.
     let mut turn_at: Option<(usize, f32)> = None;
     let mut skip_to = 0;
+    // The transcript's length where the answer began, and after its last
+    // piece so far.
+    let mut next_answer = all_answers.iter().copied().peekable();
+    let mut answer_at = 0;
+    let mut piece_end = None;
     let mut transcript: Vec<AnyElement> = Vec::new();
     // The line at the cut: before the first line at or past it (after a
     // steps block it falls in), or at the end.
     let mut cut = ws.chat.read(cx).cut_line();
+    // The pill of the turn at hand: under your message, or with its text
+    // (below).
+    let mut turn_pill = None;
     for (i, l) in log.iter().enumerate() {
+        if let Some(t) = pills.get(&i) {
+            turn_pill = Some(t);
+            if t.last_text.is_none() {
+                transcript.extend(pill_row(ws, t, None, width, window, cx));
+            }
+        }
         if let Some((_, words)) = cut.filter(|&(at, _)| i >= at) {
             transcript.push(cut_line_view(words));
             cut = None;
         }
         if i < skip_to {
+            continue;
+        }
+        if one_line && crate::live_steps::tool_of(l).is_some() || crate::chat_lines::hidden(l) {
             continue;
         }
         if working.is_some() && i + 1 == log.len() && matches!(l, Line::Assistant(t) if t.is_empty()) {
@@ -128,54 +174,97 @@ pub fn render(ws: &Workspace, width: f32, window: &Window, cx: &mut Context<Work
             continue;
         }
         // 16pt between turns (before each message of yours), 8pt within.
-        let mut gap = if i == 0 { 0. } else if matches!(l, Line::User(_)) { 16. } else { 8. };
-        if Some(i) == last_sent {
-            turn_at = Some((transcript.len(), gap));
+        let mut gap = if log[..i].iter().all(crate::chat_lines::hidden) {
+            if matches!(l, Line::User(_)) { TOP_GAP } else { 0. }
+        } else if matches!(l, Line::User(_)) { 16. } else { 8. };
+        // Two pieces with nothing drawn between them read as two
+        // paragraphs: their own margins are the space.
+        if matches!(l, Line::Assistant(_)) && piece_end == Some(transcript.len()) {
             gap = 0.;
         }
+        while next_answer.peek().is_some_and(|a| a.1 < i) {
+            next_answer.next();
+        }
+        let answer = next_answer.peek().copied().filter(|a| a.0 <= i);
+        if answer.is_some_and(|a| a.0 == i) {
+            answer_at = transcript.len();
+        }
+        if Some(i) == turn_start {
+            // (The gap under the header is its turn's own, which is as tall
+            // as the room with it: nothing scrolls for it.)
+            turn_at = Some((transcript.len(), (gap - TOP_GAP).max(0.)));
+            gap = TOP_GAP;
+        }
         let row = match l {
-            Line::User(t) => user_bubble(ws, i, t, cx),
-            Line::Assistant(t) => reply(ws, i, t, Some(i) == last_reply, cx),
-            Line::System(t) => match changed_turns.get(&i).copied() {
+            Line::User(t) => user_bubble(ws, i, t, lift.as_ref().is_some_and(|l| l.line() == i), cx),
+            Line::Assistant(t) => reply(ws, i, t, width, cx),
+            Line::System(t) if t.starts_with(crate::chat_lines::HEARD_WRONG) => error_with_details(i, crate::chat_lines::RECORDING_STOPPED, t.clone(), cx),
+            Line::System(t) if crate::chat_lines::dictation_off(t) => dictation_off_line(i, t, cx),
+            Line::System(t) => match error_details.get(&i).cloned() {
                 None => system_line(t, false),
-                Some(turn) => changed_line(t, i, turn, turn_left.get(&turn).copied().unwrap_or(false), cx),
+                Some(details) => error_with_details(i, t, details, cx),
             },
             Line::Error(t) => match error_details.get(&i).cloned() {
                 None => system_line(t, true),
-                Some(details) => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(system_line(t, true))
-                    .child(
-                        div()
-                            .id(("error-details", i))
-                            .pl(px(20.))
-                            .text_size(px(crate::design::shape::ui_small()))
-                            .text_color(color::link())
-                            .cursor_pointer()
-                            .child("Copy Details")
-                            .map(|d| crate::agent_click::control(d, cx))
-                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(details.clone()))),
-                    )
-                    .into_any_element(),
+                Some(details) => error_with_details(i, t, details, cx),
             },
         };
         transcript.push(div().pt(px(gap)).child(row).into_any_element());
+        if matches!(l, Line::Assistant(_)) {
+            piece_end = Some(transcript.len());
+        }
+        // Pointing anywhere at the whole answer shows its line. Right under its
+        // text is the turn's line, which starts with Copy; an answer whose
+        // turn had no step has Copy alone.
+        if let Some(answer) = answer.filter(|a| a.1 == i) {
+            let pieces = transcript.split_off(answer_at);
+            let turn = turn_pill.filter(|t| t.last_text == Some(i));
+            let mut copy = (Some(answer) != writing).then(|| copy_place(ws, i, cx).into_any_element());
+            let pill = turn.filter(|t| t.running || !t.steps.is_empty()).and_then(|t| pill_row(ws, t, copy.take(), width, window, cx));
+            let pill = match turn {
+                // (One without a step has no line once it's over: nothing
+                // of this one fades.)
+                Some(t) if !(t.running && t.steps.is_empty()) => pill.map(|p| {
+                    let open = t.key().is_some_and(|k| ws.chat.read(cx).opened_steps.contains(&k));
+                    let stays = crate::quiet_line::stays(t, open) || crate::quiet_line::has_keys(ws, t, window);
+                    crate::quiet_line::drawn(ws, i, stays, p, window, cx)
+                }),
+                _ => pill,
+            };
+            // The last-three look has the turn's Undo beside Copy.
+            let undo = turns.values().find(|t| !one_line && t.last_text == Some(i)).and_then(|t| crate::step_pill::turn_undo(ws, t, cx));
+            let column = div().relative().flex().flex_col();
+            let column = match pill {
+                Some(pill) if turn.is_some_and(|t| crate::step_pill::moves(ws, t, cx)) => {
+                    column.child(crate::step_pill::uncovered(ws, div().flex().flex_col().children(pieces).into_any_element())).child(pill)
+                }
+                pill => column.children(pieces).children(pill),
+            };
+            let column = column
+                .children(copy.map(|c| {
+                    let stays = undo.is_some();
+                    let line = div().pt(px(COPY_GAP)).flex().items_center().child(c).child(div().flex_1()).children(undo);
+                    crate::quiet_line::drawn(ws, i, stays, line.into_any_element(), window, cx)
+                }))
+                .children(turn.and_then(|t| crate::step_pill::leaving(ws, t, COPY_GAP + crate::design::button::INLINE, window, cx)))
+                .child(crate::quiet_line::watch(i, cx));
+            transcript.push(column.into_any_element());
+            piece_end = None;
+        }
+    }
+    // Your message is the last line, or there's none.
+    if let Some(t) = pills.get(&log.len()) {
+        transcript.extend(pill_row(ws, t, None, width, window, cx));
     }
     if let Some((_, words)) = cut {
         transcript.push(cut_line_view(words));
     }
-    if let Some(a) = &working {
+    if let Some(a) = working.as_ref().filter(|_| !one_line) {
         let words = ws.chat.read(cx).state_words();
-        let mark = crate::ai_mark::placeholder(a, &words, cx);
-        let live = blocks.values().find_map(|b| b.live.map(|n| (b, n)));
-        let el = match live {
-            Some((b, n)) => live_line(mark, b, n, cx),
-            None => mark,
-        };
-        transcript.push(div().pt(px(8.)).child(el).into_any_element());
+        transcript.push(div().pt(px(8.)).child(crate::ai_mark::placeholder(a, &words, ws.mark_beside.draw(ws, cx))).into_any_element());
     }
+    // What he sent since waits under it.
+    transcript.extend(crate::waiting::rows(ws, cx));
     let empty = is_empty.then(|| empty_state(ws, cx));
     // What's above the last turn ends with the gap between turns; with no
     // message of yours, all of it as it was.
@@ -185,24 +274,29 @@ pub fn render(ws: &Workspace, width: f32, window: &Window, cx: &mut Context<Work
     };
     let at_bottom = at_bottom(&scroll);
     let dragging = ws.agent_drag.is_some();
-    let drop_shown = crate::tree_drag::ai_drop_shown(ws, cx);
-    crate::agent_click::watch(crate::tree_drag::track(div().id("agent-panel-root"), cx), cx)
+    crate::agent_click::watch(crate::agent_drop::drops(crate::tree_drag::track(div().id("agent-panel-root"), cx), cx), cx)
         .relative()
         .w(px(width))
         .flex_none()
         .h_full()
         .flex()
         .flex_col()
+        // A sheet beside the note's (the owner's pick, 2026-12-30).
         .bg(color::agent_surface())
-        // Its left edge shades over the note, as the note's does over the
-        // sidebar.
-        .shadow(shadow::plane())
-        // Its hairlines, the same as its strip's in the title row, so each
-        // runs the window's full height.
-        .map(|d| column_lines(d, ws.subtree_open))
+        .rounded(px(crate::design::shape::sheet_r()))
+        .shadow(shadow::page())
+        .overflow_hidden()
+        // Over the title row, which isn't pressed through it.
+        .when(ws.ai_top() < crate::app::HEADER_H, |d| d.occlude())
         .debug_selector(|| "agent-panel".into())
-        // Its header is in the title row above it (`app::title_bar`).
-        .pt(px(8.))
+        .on_key_down(cx.listener(|ws, ev: &gpui::KeyDownEvent, window, cx| {
+            if ws.tab(&ev.keystroke, window, cx) || crate::ai_first::arrow(ws, &ev.keystroke, window, cx) {
+                cx.stop_propagation();
+            }
+        }))
+        // In the flat layout it's in the title row.
+        .when(!crate::flat::on(), |d| d.child(crate::ai_panel_header::header(ws, cx)))
+        .children(crate::ai_panel_header::name_lost(ws, cx))
         .child(
             div()
                 .relative()
@@ -215,6 +309,7 @@ pub fn render(ws: &Workspace, width: f32, window: &Window, cx: &mut Context<Work
                 .child(ws.agent_pace.element({
                     let me = cx.entity().downgrade();
                     move |dy, _, cx| {
+                        let _ = me.update(cx, |ws, _| ws.sent.scrolled(dy, &ws.agent_scroll));
                         if dy > 0. {
                             let _ = me.update(cx, |ws, cx| {
                                 if ws.agent_follow {
@@ -243,70 +338,54 @@ pub fn render(ws: &Workspace, width: f32, window: &Window, cx: &mut Context<Work
                         // Scrolling up to read stops a streaming reply from
                         // pulling the view down; any scroll updates "↓".
                         .on_scroll(cx.listener(|ws, ev: &ScrollEvent, _, cx| {
-                            if f32::from(ev.delta.pixel_delta(px(20.)).y) > 0. {
+                            let d = ev.delta.pixel_delta(px(20.));
+                            let dy = f32::from(d.y);
+                            // (A sideways swipe is a table's.)
+                            if d.y.abs() >= d.x.abs() {
+                                ws.sent.scrolled(dy, &ws.agent_scroll);
+                            }
+                            if dy > 0. {
                                 ws.agent_follow = false;
                             }
                             cx.notify();
                         }))
-                        .child(
+                        .child(crate::sent_lift::above(
                             div()
                                 .flex()
                                 .flex_col()
                                 .px(px(12.))
                                 .pb(px(above_pb))
+                                // Nothing said yet: the room's height, for
+                                // what's in its middle (`new_chat`).
+                                .when(is_empty, |d| d.min_h_full())
                                 .children(empty)
                                 .children(transcript),
-                        )
+                            lift.as_ref(),
+                            &scroll,
+                        ))
                         // The room's own height at least (a share of the
                         // scroll area's, laid out in the same frame: no
                         // height is measured or kept).
-                        .children(turn.map(|turn| div().debug_selector(|| "agent-last-turn".into()).min_h_full().flex().flex_col().px(px(12.)).pb(px(12.)).children(turn))),
+                        .children(turn.map(|turn| div().debug_selector(|| "agent-last-turn".into()).min_h_full().flex().flex_col().px(px(12.)).pb(px(12.)).opacity(lift.as_ref().map_or(1., |l| l.turn_seen())).children(turn))),
                 )
+                .child(ws.sent.note_place(&scroll, at_bottom))
+                .children(ws.go_to_found())
                 .child(crate::design::scroll::bar("agent-bar", scroll.clone()))
-                .when(!at_bottom, |d| d.child(to_bottom_button(cx))),
+                // (An empty chat has no end to go to: it would only cover words.)
+                .when(!at_bottom && !is_empty, |d| d.child(to_bottom_button(cx))),
         )
-        .children(crate::ai_activity::render(ws, cx))
-        // Files dropped anywhere on the panel are handed to the AI; a
-        // note's tab, a chip as Ask About This Note makes (`tree_drag`
-        // takes a sidebar row).
-        .on_drop(cx.listener(|ws, paths: &ExternalPaths, _, cx| {
-            ws.files_over_ai = false;
-            ws.hand_over(paths.paths().to_vec(), cx)
-        }))
-        .on_drop(cx.listener(|ws, d: &crate::app::TabDrag, window, cx| {
-            let id = d.id;
-            ws.tab_drop = None;
-            cx.defer_in(window, move |ws, window, cx| ws.ask_about(id, window, cx));
-        }))
-        .on_drag_move(cx.listener(|ws, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
-            let over = ev.bounds.contains(&ev.event.position);
-            if over != ws.files_over_ai {
-                ws.files_over_ai = over;
-                cx.notify();
-            }
-        }))
-
         .children(crate::ai_panel_header::menus(ws, cx))
         .children(crate::ai_ask::card(cx))
         .children(crate::quiz::strip(ws, cx))
-        .child(composer(ws, window, cx))
-        .child(resize_handle(dragging, ws.divider_hover == Some("agent-resize"), cx))
+        .children(crate::first_steps::strip(ws, cx))
+        .children(crate::ai_first::where_it_goes(ws, is_empty, cx))
+        // The message on its way comes out from behind it.
+        .child(crate::sent_lift::behind(composer(ws, window, cx), lift, ws))
         .when(dragging, |d| d.child(drag_listeners(cx)))
-        // Where it's measured for a dragged row, and (last, over all) the
-        // wash while a drop here would take something.
-        .child(crate::tree_drag::measure(&ws.drop_zones.ai))
-        .when(drop_shown, |d| {
-            d.child(
-                div()
-                    .debug_selector(|| "agent-drop-mark".into())
-                    .absolute()
-                    .inset(px(6.))
-                    .rounded(px(12.))
-                    .bg(color::sidebar_drop_slot())
-                    .border_1()
-                    .border_color(crate::design::alpha(color::primary(), 0.5)),
-            )
-        })
+        // Where it's measured for what's dragged over it (`agent_drop`).
+        // In flat its header, in the title row, takes a drop too.
+        .child(div().absolute().inset_0().when(crate::flat::on(), |d| d.top(px(-crate::app::HEADER_H))).child(crate::tree_drag::measure(&ws.drop_zones.ai)))
+        .child(crate::tree_drag::measure(&ws.sent.size.panel))
 }
 
 /// Whether the transcript is scrolled to its end (within `BOTTOM_SLOP`).
@@ -326,48 +405,49 @@ pub fn at_bottom(scroll: &ScrollHandle) -> bool {
 }
 
 
-/// The empty panel: the helper and its state ("Claude Code · ready"),
-/// what to install while it's missing, and starter prompts while the
-/// composer is empty. Nothing of yours in it.
+/// The empty panel: the snail and its question (`new_chat`), or what to do
+/// while the helper is missing.
+/// Nothing of yours in it.
 fn empty_state(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     use crate::design::shape;
-    use crate::helper_check::{shown, state_line, visible_chips};
+    use crate::helper_check::{shown, state_line};
     let provider = ws.chat.read(cx).provider;
-    let mut line = state_line(provider, &shown(&ws.helper, provider));
-    if provider == crate::app::Provider::Local {
-        line.provider = crate::local_ai::program_name(&ws.ai_header.local_host).unwrap_or(crate::local_ai::ANY_NAME);
-    }
-    // No assistant chosen yet: the list, and nothing else to do first.
+    let helper = shown(&ws.helper, provider);
+    let mut line = state_line(provider, &helper);
+    line.provider = crate::ai_first::name(ws, provider);
+    // No assistant chosen yet: a row for each.
     if provider == crate::app::Provider::Nobody {
+        return div().id("agent-empty").debug_selector(|| "agent-empty".into()).child(crate::ai_first::choose(ws, cx)).into_any_element();
+    }
+    if !line.missing {
         return div()
             .id("agent-empty")
             .debug_selector(|| "agent-empty".into())
+            .flex_1()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .py(px(4.))
-            .child(div().debug_selector(|| "agent-choose".into()).text_size(px(shape::ui_small())).text_color(color::foreground()).child(crate::assistants::CHOOSE))
-            .child(crate::assistants::list("choose", provider, ws.assistants_found, cx, |ws, p, window, cx| ws.set_provider(p, None, window, cx)))
+            .child(crate::new_chat::middle(ws, cx))
             .into_any_element();
     }
-    let signed_out = shown(&ws.helper, provider) == crate::helper_check::Helper::ClaudeSignedOut;
-    // Signed out, no starter prompts: they couldn't be sent, and they'd
-    // read as more of the assistants offered below the help.
-    let chips = if signed_out { Vec::new() } else { visible_chips(ws.current.is_some(), &ws.agent_text(cx)) };
+    let signed_out = signed_out(ws, cx);
     let state = line
         .state_part()
         // A missing helper: something to do (warning), not an error.
-        .map(|st| div().text_color(if line.missing { color::warning_foreground() } else { color::muted_foreground() }).child(st));
-    let check_again = line.missing.then(|| {
-        div()
-            .id("agent-check-again")
-            .debug_selector(|| "agent-check-again".into())
-            .text_color(color::link())
-            .cursor_control()
-            .hover(|d| d.underline())
-            .child("Check Again")
-            .on_click(cx.listener(|ws, _, _, cx| ws.check_helper(cx)))
-    });
+        .map(|st| div().text_color(color::warning_foreground()).child(st));
+    let check_again = div()
+        .id("agent-check-again")
+        .debug_selector(|| "agent-check-again".into())
+        .text_color(color::link())
+        .cursor_control()
+        .hover(|d| d.underline())
+        .child("Check Again")
+        .on_click(cx.listener(|ws, _, _, cx| {
+            // Asked for: a Keychain that said no is asked once more.
+            if ws.chat.read(cx).provider == crate::app::Provider::OpenRouter {
+                crate::openrouter::unread_key();
+            }
+            ws.check_helper(cx)
+        }));
     div()
         .id("agent-empty")
         .debug_selector(|| "agent-empty".into())
@@ -384,33 +464,16 @@ fn empty_state(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                 .text_size(px(shape::ui_small()))
                 .child(div().text_color(color::foreground()).child(line.provider))
                 .children(state)
-                .children(check_again),
+                .child(check_again),
         )
         .children(line.help.as_deref().map(help_text))
         .children(signed_out.then(|| signed_out_others(ws, cx)))
-        .when(!chips.is_empty(), |d| {
-            d.child(div().flex().flex_col().gap(px(4.)).pt(px(4.)).children(chips.into_iter().enumerate().map(|(i, chip)| {
-                div()
-                    .id(("agent-chip", i))
-                    .debug_selector(move || format!("agent-chip-{i}"))
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(shape::radius()))
-                    .border_1()
-                    .border_color(color::panel_hairline())
-                    .text_size(px(shape::ui_small()))
-                    .text_color(color::foreground())
-                    .cursor_control()
-                    .hover(|d| d.bg(color::sidebar_hover()))
-                    .child(chip.label)
-                    .on_click(cx.listener(move |ws, _, window, cx| {
-                        fill_composer(&ws.agent_field, chip.fill, window, cx);
-                        cx.notify();
-                    }))
-            })))
-        })
         .into_any_element()
+}
+
+fn signed_out(ws: &Workspace, cx: &App) -> bool {
+    use crate::helper_check::Helper::{ClaudeOnlyInSettings, ClaudeSignedOut};
+    matches!(crate::helper_check::shown(&ws.helper, ws.chat.read(cx).provider), ClaudeSignedOut | ClaudeOnlyInSettings)
 }
 
 /// What to do about a missing helper: muted, its link underlined and
@@ -420,10 +483,7 @@ fn empty_state(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
 fn signed_out_others(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     use crate::assistants::{OTHERS_IN_SETTINGS, OTHERS_READY, key, others_ready};
     use crate::design::shape;
-    #[cfg(feature = "openrouter")]
     let has_key = crate::openrouter::key().is_some();
-    #[cfg(not(feature = "openrouter"))]
-    let has_key = false;
     let small = || div().text_size(px(shape::ui_small())).line_height(px(16.)).text_color(color::muted_foreground());
     let others = others_ready(ws.assistants_found, has_key);
     if others.is_empty() {
@@ -449,7 +509,7 @@ fn signed_out_others(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement 
                 .border_1()
                 .border_color(color::panel_hairline())
                 .cursor_control()
-                .hover(|d| d.bg(color::sidebar_hover()))
+                .hover(|d| d.bg(color::hover_on_ai()))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -485,21 +545,19 @@ fn help_text(text: &str) -> AnyElement {
     }
 }
 
-/// A starter prompt into the composer, the caret at its end and the keys
-/// there. Nothing is sent.
-pub fn fill_composer(field: &Entity<crate::design::text_field::TextField>, text: &str, window: &mut Window, cx: &mut App) {
-    field.update(cx, |f, cx| f.set_text(text, cx));
-    let focus = field.focus_handle(cx);
-    window.focus(&focus, cx);
-}
+/// From the header to a message at the top of the chat's room.
+pub(crate) const TOP_GAP: f32 = 14.;
 
 /// Your message: a bubble on the right, at most 85% of the width, drawn
-/// by a read-only editor so it can be selected; under it, on hover, the
-/// copy button a reply has.
-fn user_bubble(ws: &Workspace, i: usize, text: &str, cx: &mut Context<Workspace>) -> AnyElement {
+/// by a read-only editor so it can be selected, a long one folded
+/// (`sent_prompt`); under it, on hover, the copy button an answer has.
+/// `lifting`: still on its way here, so only its room is.
+fn user_bubble(ws: &Workspace, i: usize, text: &str, lifting: bool, cx: &mut Context<Workspace>) -> AnyElement {
     let group = SharedString::from(format!("agent-message-{i}"));
+    let quoted = ws.chat.read(cx).quoted(i, text).cloned();
+    let text = quoted.as_ref().map_or(text, |q| &q.seen);
     let body = match ws.reply_views.get(&i) {
-        Some(v) => div().debug_selector(move || format!("agent-message-{i}")).child(v.editor.clone()).into_any_element(),
+        Some(v) => div().debug_selector(move || format!("agent-message-{i}")).child(crate::sent_prompt::body(ws, i, text, v.editor.clone(), cx)).into_any_element(),
         None => div().child(text.to_string()).into_any_element(),
     };
     let copied = ws.copied_reply == Some(i);
@@ -511,48 +569,47 @@ fn user_bubble(ws: &Workspace, i: usize, text: &str, cx: &mut Context<Workspace>
         .items_end()
         .child(
             div()
+                .relative()
+                .when(lifting, |d| d.opacity(0.))
                 .max_w(relative(0.85))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(12.))
-                .bg(color::muted())
+                .px(px(crate::sent_prompt::PAD_X))
+                .py(px(crate::sent_prompt::PAD_Y))
+                .rounded(px(crate::sent_prompt::RADIUS))
+                .bg(color::own_message())
                 .text_size(px(crate::editor::text::COMPACT_SIZE))
                 .line_height(px(crate::editor::text::COMPACT_LINE))
                 .text_color(color::foreground())
-                .child(body),
+                .children(quoted.as_ref().map(|q| crate::ask_quote::in_bubble(&q.quotes).debug_selector(move || format!("agent-quote-{i}"))))
+                .child(body)
+                .child(crate::tree_drag::measure(&ws.sent.bubble(i))),
         )
-        .child(div().flex().pt(px(2.)).debug_selector(move || format!("agent-copy-message-{i}")).child(copy_button(("agent-copy-message", i), group, copied, false, cx).on_click(cx.listener(move |ws, _, _, cx| ws.copy_reply(i, cx)))))
+        .child(div().flex().pt(px(2.)).debug_selector(move || format!("agent-copy-message-{i}")).child(copy_button(("agent-copy-message", i), Some(group), copied, cx).on_click(cx.listener(move |ws, _, _, cx| ws.copy_reply(i, cx)))))
         .into_any_element()
 }
 
-/// The copy button under a reply or a message: on hover (always under
-/// the latest reply), a check for a moment after copying.
-fn copy_button(id: impl Into<ElementId>, group: SharedString, copied: bool, always: bool, cx: &mut Context<Workspace>) -> Stateful<Div> {
-    let button = crate::design::button::icon_inline(id, if copied { "check" } else { "copy" }, color::muted_foreground(), color::sidebar_hover())
-        .when(!always && !copied, |d| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
+/// The copy button under a message (while its `group` is hovered) or in an
+/// answer's line: a check for a moment after copying.
+fn copy_button(id: impl Into<ElementId>, group: Option<SharedString>, copied: bool, cx: &mut Context<Workspace>) -> Stateful<Div> {
+    let button = crate::design::button::icon_inline(id, if copied { "check" } else { "copy" }, color::muted_foreground(), color::hover_on_ai())
+        .when_some(group.filter(|_| !copied), |d, group| d.opacity(0.).group_hover(group, |s| s.opacity(1.)))
         .tip("Copy", None);
     crate::agent_click::control(button, cx)
 }
 
-/// A reply: full width on the surface, as Markdown (its read-only
-/// editor), then a row with the copy button once it's finished: shown on
-/// hover, and always under the latest reply.
-fn reply(ws: &Workspace, i: usize, text: &str, latest: bool, cx: &mut Context<Workspace>) -> AnyElement {
+/// A piece of an answer: full width on the surface, as Markdown (its
+/// read-only editor).
+fn reply(ws: &Workspace, i: usize, text: &str, width: f32, cx: &mut Context<Workspace>) -> AnyElement {
     let chat = ws.chat.read(cx);
-    let streaming = chat.agent_streaming && latest;
-    let group = SharedString::from(format!("agent-reply-{i}"));
     let label = chat
         .line_providers
         .get(&i)
         .filter(|p| **p != chat.provider)
         .map(|p| crate::app::provider_label(*p));
-    // OpenRouter's: the model and what the answer cost, under it.
-    #[cfg(feature = "openrouter")]
-    let cost = chat.line_costs.get(&i).cloned();
-    #[cfg(not(feature = "openrouter"))]
-    let cost: Option<String> = None;
+    // Claude Code's: that another model answered than the one chosen.
+    // (What an answer cost is behind Usage, `chat_usage`.)
+    let note = chat.line_notes.get(&i).cloned();
     let body = match ws.reply_views.get(&i) {
-        Some(v) => div().debug_selector(move || format!("agent-reply-{i}")).child(v.editor.clone()).into_any_element(),
+        Some(v) => div().debug_selector(move || format!("agent-reply-{i}")).child(crate::far_reply::far_reply(v, width, ws.looks_for(i), cx)).into_any_element(),
         None => div()
             .text_size(px(crate::editor::text::COMPACT_SIZE))
             .line_height(px(crate::editor::text::COMPACT_LINE))
@@ -560,9 +617,7 @@ fn reply(ws: &Workspace, i: usize, text: &str, latest: bool, cx: &mut Context<Wo
             .child(if text.is_empty() { "\u{2026}".to_string() } else { text.to_string() })
             .into_any_element(),
     };
-    let copied = ws.copied_reply == Some(i);
     div()
-        .group(group.clone())
         .w_full()
         .flex()
         .flex_col()
@@ -574,117 +629,51 @@ fn reply(ws: &Workspace, i: usize, text: &str, latest: bool, cx: &mut Context<Wo
                 .child(l)
         }))
         .child(body)
-        .children(cost.map(|c| {
+        .children(note.map(|words| {
             div()
-                .debug_selector(move || format!("agent-cost-{i}"))
+                .debug_selector(move || format!("agent-note-{i}"))
                 .text_size(px(crate::design::shape::ui_caption()))
                 .line_height(px(16.))
                 .text_color(color::muted_foreground())
-                .child(c)
+                .child(words)
         }))
-        .when(!streaming && !text.is_empty(), |d| {
-            d.child(
-                div()
-                    .flex()
-                    .pt(px(2.))
-                    .child(copy_button(("agent-copy", i), group.clone(), copied, latest, cx).on_click(cx.listener(move |ws, _, _, cx| ws.copy_reply(i, cx)))),
-            )
-        })
         .into_any_element()
 }
 
-/// A system line: 12pt, muted; an error has an alert icon.
-/// A run of tool steps: folded into one line (a click opens it, a click
+/// Above the copy button.
+const COPY_GAP: f32 = 2.;
+
+/// The Copy button of a finished answer whose last piece is line `i`.
+fn copy_place(ws: &Workspace, i: usize, cx: &mut Context<Workspace>) -> Div {
+    let copied = ws.copied_reply == Some(i);
+    div()
+        .debug_selector(move || format!("agent-copy-{i}"))
+        .flex()
+        .child(copy_button(("agent-copy", i), None, copied, cx).on_click(cx.listener(move |ws, _, _, cx| ws.copy_answer(i, cx))))
+}
+
+/// Turn `t`'s line (`step_pill`) in the transcript, if it has one, under
+/// what's above it.
+fn pill_row(ws: &Workspace, t: &crate::step_pill::Turn, copy: Option<AnyElement>, width: f32, window: &Window, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+    let pill = crate::step_pill::view(ws, t, copy, width - 24., window, cx)?;
+    let row = div().pt(px(crate::step_pill::GAP)).child(pill).into_any_element();
+    Some(if crate::step_pill::moves(ws, t, cx) { crate::step_pill::gliding(ws, t, row, cx) } else { row })
+}
+
+/// The last-three look's steps: folded into one line (a click opens it, a click
 /// on it closes it), its steps under it, then the edits; each finished
 /// step with its tick, repeats grouped, an edit with the journal's Undo.
-/// The one-line look's live line: the rings and what runs now, then the
-/// count of steps so far; a click opens the finished ones, above it.
-fn live_line(mark: AnyElement, b: &crate::live_steps::Block, n: usize, cx: &mut Context<Workspace>) -> AnyElement {
-    let start = b.start;
-    let more = b.folded.is_some();
-    let count = crate::live_steps::count_words(n);
-    div()
-        .id("agent-steps-live")
-        .debug_selector(|| "agent-steps-live".into())
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .child(div().min_w_0().flex_shrink(1.).child(mark))
-        .child(
-            div()
-                .id(("agent-steps-count", start))
-                .debug_selector(|| "agent-steps-count".into())
-                .flex_none()
-                .text_size(px(crate::design::shape::ui_small()))
-                .text_color(color::muted_foreground())
-                .when(more, |d| {
-                    d.role(gpui::Role::Button)
-                        .aria_label(crate::live_steps::spoken_fold(&count, b.open))
-                        .aria_expanded(b.open)
-                        .cursor_control()
-                        .on_click(cx.listener(move |ws, _, _, cx| {
-                            ws.chat.update(cx, |c, cx| {
-                                c.toggle_steps(start);
-                                cx.notify();
-                            });
-                        }))
-                })
-                .when(!more, |d| d.aria_label(count.clone()))
-                .child(crate::live_steps::count_line(n, more, b.open)),
-        )
-        .into_any_element()
-}
-
 fn steps_block(
     ws: &Workspace,
     b: &crate::live_steps::Block,
-    undo_state: &std::collections::HashMap<u64, bool>,
+    undo_state: &std::collections::HashMap<u64, (bool, bool)>,
     cx: &mut Context<Workspace>,
 ) -> Option<AnyElement> {
     use crate::live_steps::{Item, Shown};
     let small = crate::design::shape::ui_small();
-    let step = |s: &Shown, cx: &mut Context<Workspace>| -> AnyElement {
-        let at = s.at;
-        let undo = s.journal.and_then(|id| {
-            let undone = *undo_state.get(&id)?;
-            Some(if undone {
-                div().debug_selector(move || format!("agent-step-undone-{at}")).child("Undone").into_any_element()
-            } else {
-                div()
-                    .id(("agent-step-undo", at))
-                    .debug_selector(move || format!("agent-step-undo-{at}"))
-                    .px(px(6.))
-                    .rounded(px(crate::design::shape::radius()))
-                    .cursor_control()
-                    .text_color(color::foreground())
-                    .hover(|d| d.bg(color::muted()))
-                    .child("Undo")
-                    .on_click(cx.listener(move |ws, _, _, cx| {
-                        ws.undo_ai_entry(id, cx);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-        });
-        div()
-            .id(("agent-step", at))
-            .debug_selector(move || format!("agent-step-{at}"))
-            .aria_label(crate::live_steps::spoken_step(s))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            // The cross in the theme's warning red; the words stay muted.
-            .child(div().when(s.failed || s.missed, |d| d.text_color(crate::live_steps::cross_color())).child(crate::live_steps::mark(s)))
-            .child(div().flex_1().min_w_0().truncate().child(s.words.clone()))
-            .children(undo)
-            // A page's whole address, or a web search's whole text; or why
-            // a step didn't work.
-            .when_some(crate::live_steps::hover(s), |d, t| d.tip_wrapped(t))
-            .into_any_element()
-    };
+    let step = |s: &Shown, cx: &mut Context<Workspace>| step_row(s, s.journal.and_then(|id| undo_state.get(&id).copied()), cx);
     let mut rows: Vec<AnyElement> = Vec::new();
-    // In the one-line look the running block's line is the live line.
-    if let Some(words) = b.folded.as_ref().filter(|_| b.live.is_none()) {
+    if let Some(words) = b.folded.as_ref() {
         let start = b.start;
         rows.push(
             div()
@@ -728,7 +717,7 @@ fn steps_block(
             Item::Fold { first, words, steps, open } => {
                 let (first, open) = (*first, *open);
                 let journal: Vec<u64> = steps.iter().filter_map(|s| s.journal).collect();
-                let FoldNow { state, left, all_undone } = fold_now(steps, ws.lib(cx));
+                let FoldNow { state, left, all_undone, redo } = fold_now(steps, ws.lib(cx));
                 let focus = ws.edit_fold_focus.borrow_mut().entry(first).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
                 let all = left.then(|| {
                     div()
@@ -754,6 +743,8 @@ fn steps_block(
                         }))
                         .into_any_element()
                 });
+                let redo = (!redo.is_empty())
+                    .then(|| redo_word(("agent-edits-redo-all", first), "Redo all of them".into(), redo, cx).debug_selector(move || format!("agent-edits-redo-all-{first}")));
                 let toggle = move |ws: &mut Workspace, cx: &mut Context<Workspace>| {
                     ws.chat.update(cx, |c, cx| {
                         c.toggle_edits(first);
@@ -764,6 +755,11 @@ fn steps_block(
                     .id(("agent-edits-fold", first))
                     .debug_selector(move || format!("agent-edits-fold-{first}"))
                     .track_focus(&focus)
+                    // As the grey line's: a press leaves the keys where
+                    // they are, and the ring is the keyboard's.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .rounded(px(crate::design::shape::radius()))
+                    .focus_visible(|d| d.shadow(crate::design::shadow::focus()))
                     .role(gpui::Role::Button)
                     .aria_label(crate::live_steps::spoken_edit_fold(words, &state, open))
                     .flex()
@@ -772,7 +768,14 @@ fn steps_block(
                     .cursor_control()
                     .child(div().flex_1().min_w_0().truncate().child(format!("{words}{state} {}", if open { "\u{25BE}" } else { "\u{25B8}" })))
                     .children(all.or_else(|| all_undone.then(|| div().debug_selector(move || format!("agent-edits-undone-{first}")).child("Undone").into_any_element())))
-                    .on_click(cx.listener(move |ws, _, _, cx| toggle(ws, cx)))
+                    .children(redo)
+                    .on_click(cx.listener(move |ws, ev: &gpui::ClickEvent, _, cx| {
+                        // Enter and Space are below: GPUI makes a click
+                        // of them too.
+                        if !ev.is_keyboard() {
+                            toggle(ws, cx);
+                        }
+                    }))
                     .on_key_down(cx.listener(move |ws, ev: &gpui::KeyDownEvent, _, cx| {
                         if matches!(ev.keystroke.key.as_str(), "enter" | "space") && !ev.keystroke.modifiers.modified() {
                             cx.stop_propagation();
@@ -807,12 +810,139 @@ fn steps_block(
     )
 }
 
+/// What a row says of its changes: all of them undone, those left to undo
+/// (newest first) and to redo (oldest first), and when they were made.
+#[derive(Default)]
+pub(crate) struct RowUndo {
+    pub undone: bool,
+    pub left: Vec<u64>,
+    pub redo: Vec<u64>,
+    pub time: Option<String>,
+}
+
+/// An undone change's words.
+pub(crate) fn undone(words: &str) -> String {
+    format!("Undone: {words}")
+}
+
+/// The word "Undo" as a button that takes back the changes `ids` (newest
+/// first), after this event: one that can't put everything back doesn't
+/// stop the rest, and says so on its row. `says`: for VoiceOver.
+pub(crate) fn undo_word(id: impl Into<ElementId>, says: String, ids: Vec<u64>, cx: &mut Context<Workspace>) -> Stateful<Div> {
+    word("Undo", id, says, cx, move |ws, cx| {
+        for &id in &ids {
+            ws.undo_ai_entry(id, cx);
+        }
+    })
+}
+
+/// "Redo", which makes the undone changes `ids` (oldest first) again: one
+/// that can't be made any more is passed over; one that fails stops it.
+pub(crate) fn redo_word(id: impl Into<ElementId>, says: String, ids: Vec<u64>, cx: &mut Context<Workspace>) -> Stateful<Div> {
+    word("Redo", id, says, cx, move |ws, cx| {
+        for &id in &ids {
+            // (As it is now: the one before may have brought back the
+            // note this one goes under.)
+            let e = crate::ai_journal::journal().entries.iter().find(|e| e.id == id).cloned();
+            if e.is_some_and(|e| e.can_redo()) && ws.redo_ai_entry(id, cx).is_none() {
+                break;
+            }
+        }
+    })
+}
+
+/// A word as a button, whose click needs the window (`waiting`).
+pub(crate) fn word_button(name: &'static str, id: impl Into<ElementId>, says: String, cx: &mut Context<Workspace>, run: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> Stateful<Div> {
+    let el = word_look(name, id, says).on_click(cx.listener(move |ws, _, window, cx| {
+        cx.stop_propagation();
+        run(ws, window, cx);
+    }));
+    crate::agent_click::control(el, cx)
+}
+
+fn word_look(name: &'static str, id: impl Into<ElementId>, says: String) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(says)
+        .flex_none()
+        .px(px(6.))
+        .rounded(px(crate::design::shape::radius()))
+        .cursor_control()
+        .text_size(px(crate::design::shape::ui_small()))
+        .text_color(color::foreground())
+        .hover(|d| d.bg(color::muted()))
+        .child(name)
+}
+
+fn word(name: &'static str, id: impl Into<ElementId>, says: String, cx: &mut Context<Workspace>, run: impl Fn(&mut Workspace, &mut Context<Workspace>) + Clone + 'static) -> Stateful<Div> {
+    let el = word_look(name, id, says)
+        .on_click(cx.listener(move |_, _, window, cx| {
+            cx.stop_propagation();
+            let run = run.clone();
+            cx.defer_in(window, move |ws, _, cx| {
+                run(ws, cx);
+                cx.notify();
+            });
+        }));
+    crate::agent_click::control(el, cx)
+}
+
+/// One step's row: its mark, its words and its change's Undo (`undone`:
+/// `None` when there's nothing to undo; else undone, and can be redone).
+pub(crate) fn step_row(s: &crate::live_steps::Shown, state: Option<(bool, bool)>, cx: &mut Context<Workspace>) -> AnyElement {
+    let mut s = s.clone();
+    let is_undone = state.is_some_and(|s| s.0);
+    if is_undone {
+        s.words = undone(&s.words);
+    }
+    let left = s.journal.filter(|_| state.is_some_and(|s| !s.0)).into_iter().collect();
+    let redo = s.journal.filter(|_| state.is_some_and(|s| s.1)).into_iter().collect();
+    step_row_with(&s, RowUndo { undone: is_undone, left, redo, time: None }, None, cx)
+}
+
+/// `step_row`; `what`: the mark and the words as a button of their own,
+/// beside the Undo (the opened list, `step_pill`).
+pub(crate) fn step_row_with(s: &crate::live_steps::Shown, state: RowUndo, what: Option<AnyElement>, cx: &mut Context<Workspace>) -> AnyElement {
+    let at = s.at;
+    let undo = (!state.left.is_empty())
+        .then(|| undo_word(("agent-step-undo", at), format!("Undo: {}", s.words), state.left, cx).debug_selector(move || format!("agent-step-undo-{at}")));
+    let redo = (!state.redo.is_empty())
+        .then(|| redo_word(("agent-step-redo", at), format!("Redo: {}", s.words.trim_start_matches("Undone: ")), state.redo, cx).debug_selector(move || format!("agent-step-redo-{at}")));
+    // A page's whole address, or a web search's whole text; or why a step
+    // didn't work. And when a change was made.
+    let tip: Vec<String> = crate::live_steps::hover(s).into_iter().chain(state.time).collect();
+    div()
+        .id(("agent-step", at))
+        .debug_selector(move || format!("agent-step-{at}"))
+        .aria_label(crate::live_steps::spoken_step(s))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .map(|d| match what {
+            Some(what) => d.child(what),
+            None => d.child(step_mark(s)).child(div().flex_1().min_w_0().truncate().child(s.words.clone())),
+        })
+        // (For the tests.)
+        .when(state.undone, |d| d.child(div().size_0().debug_selector(move || format!("agent-step-undone-{at}"))))
+        .children(undo)
+        .children(redo)
+        .when(!tip.is_empty(), |d| d.tip_wrapped(tip.join("\n")))
+        .into_any_element()
+}
+
+/// A step's mark: the cross in the theme's warning red; the words stay
+/// muted.
+pub(crate) fn step_mark(s: &crate::live_steps::Shown) -> Div {
+    div().flex_none().when(s.failed || s.missed, |d| d.text_color(crate::live_steps::cross_color())).child(crate::live_steps::mark(s))
+}
+
 /// The tool lines of `log` as the panel draws them: `live_steps::view`,
 /// then repeated edits to one note folded (`fold_edits`), the note being
 /// that of each journal entry that touched exactly one.
 pub(crate) fn step_blocks(ws: &Workspace, log: &[Line], cx: &App) -> Vec<crate::live_steps::Block> {
     let c = ws.chat.read(cx);
-    let mut blocks = crate::live_steps::view(log, c.agent_streaming, &c.steps, &c.opened_steps, crate::live_steps::look());
+    let mut blocks = crate::live_steps::view(log, c.agent_streaming, &c.steps, &c.opened_steps);
     let notes: std::collections::HashMap<u64, learning_skills_core::DocId> = crate::ai_journal::journal()
         .entries
         .iter()
@@ -832,6 +962,8 @@ pub(crate) struct FoldNow {
     pub state: String,
     pub left: bool,
     pub all_undone: bool,
+    /// Its undone ones that can be redone, oldest first.
+    pub redo: Vec<u64>,
 }
 
 pub(crate) fn fold_now(steps: &[crate::live_steps::Shown], lib: &learning_skills_core::Library) -> FoldNow {
@@ -840,8 +972,9 @@ pub(crate) fn fold_now(steps: &[crate::live_steps::Shown], lib: &learning_skills
     let undone = entries.iter().filter(|e| e.is_undone(lib)).count();
     let partly = entries.iter().filter(|e| e.is_undone(lib) && e.outcome.is_some()).count();
     let ids: Vec<u64> = entries.iter().map(|e| e.id).collect();
+    let redo = if entries.iter().any(|e| e.can_redo()) { entries.iter().filter(|e| e.may_redo()).map(|e| e.id).collect() } else { Vec::new() };
     drop(j);
-    FoldNow { state: crate::live_steps::fold_state(steps.len(), undone, partly), left: !left_newest_first(&ids, lib).is_empty(), all_undone: !ids.is_empty() && undone == ids.len() }
+    FoldNow { state: crate::live_steps::fold_state(steps.len(), undone, partly), left: !left_newest_first(&ids, lib).is_empty(), all_undone: !ids.is_empty() && undone == ids.len(), redo }
 }
 
 /// What Undo All would undo now, newest first: a fold's entries not yet
@@ -863,36 +996,6 @@ fn left_newest_first(ids: &[u64], lib: &learning_skills_core::Library) -> Vec<u6
     out
 }
 
-/// "Changed in this turn: …", with "Undo this turn" while any of it is
-/// left to undo, then "Undone".
-fn changed_line(text: &str, i: usize, turn: u64, left: bool, cx: &mut Context<Workspace>) -> AnyElement {
-    let action = if left {
-        div()
-            .id(("agent-undo-turn", i))
-            .debug_selector(move || format!("agent-undo-turn-{i}"))
-            .pl(px(20.))
-            .text_size(px(crate::design::shape::ui_small()))
-            .text_color(color::link())
-            .cursor_control()
-            .hover(|d| d.underline())
-            .child("Undo this turn")
-            .on_click(cx.listener(move |ws, _, _, cx| {
-                ws.undo_ai_turn(turn, cx);
-                cx.notify();
-            }))
-            .into_any_element()
-    } else {
-        div()
-            .debug_selector(move || format!("agent-undone-turn-{i}"))
-            .pl(px(20.))
-            .text_size(px(crate::design::shape::ui_small()))
-            .text_color(color::muted_foreground())
-            .child("Undone")
-            .into_any_element()
-    };
-    div().flex().flex_col().gap(px(2.)).child(system_line(text, false)).child(action).into_any_element()
-}
-
 /// The line at a chat's cut: plain text between two hairlines, so it reads
 /// as a boundary and VoiceOver reads its words.
 fn cut_line_view(words: &'static str) -> AnyElement {
@@ -910,6 +1013,40 @@ fn cut_line_view(words: &'static str) -> AnyElement {
         .into_any_element()
 }
 
+/// An error, with its technical text behind Copy Details.
+fn error_with_details(i: usize, text: &str, details: String, cx: &mut Context<Workspace>) -> AnyElement {
+    let copy = move |cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
+    line_with_button(i, text, true, ("error-details", "Copy Details"), copy, cx)
+}
+
+/// That Dictation is off, with the way to where it's turned on.
+fn dictation_off_line(i: usize, text: &str, cx: &mut Context<Workspace>) -> AnyElement {
+    line_with_button(i, text, false, ("open-settings", "Open Settings"), |cx| cx.open_url(crate::chat_lines::KEYBOARD_SETTINGS_URL), cx)
+}
+
+/// `system_line` with a button (its name and its words) under it.
+fn line_with_button(i: usize, text: &str, error: bool, (name, words): (&'static str, &'static str), click: impl Fn(&mut App) + 'static, cx: &mut Context<Workspace>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(system_line(text, error))
+        .child(
+            div()
+                .id((name, i))
+                .debug_selector(move || format!("{name}-{i}"))
+                .when(error, |d| d.pl(px(20.)))
+                .text_size(px(crate::design::shape::ui_small()))
+                .text_color(color::link())
+                .cursor_pointer()
+                .child(words)
+                .map(|d| crate::agent_click::control(d, cx))
+                .on_click(move |_, _, cx| click(cx)),
+        )
+        .into_any_element()
+}
+
+/// A system line: 12pt, muted; an error has an alert icon.
 fn system_line(text: &str, error: bool) -> AnyElement {
     let (before, link, _) = split_link(text);
     let body = match link {
@@ -974,6 +1111,7 @@ fn to_bottom_button(cx: &mut Context<Workspace>) -> AnyElement {
         .child(
             div()
                 .id("agent-to-bottom")
+                .debug_selector(|| "agent-to-bottom".into())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -984,6 +1122,7 @@ fn to_bottom_button(cx: &mut Context<Workspace>) -> AnyElement {
                 .cursor_control()
                 .child(icon("arrow-down", 14., color::foreground()))
                 .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.sent.held.set(false);
                     ws.agent_follow = true;
                     ws.agent_scroll.scroll_to_bottom();
                     ws.agent_pace.stop();
@@ -993,32 +1132,38 @@ fn to_bottom_button(cx: &mut Context<Workspace>) -> AnyElement {
         .into_any_element()
 }
 
+/// A live drag of the panel's left edge.
+pub struct AgentDrag {
+    /// The mouse's x, and the panel's width as drawn, when it was pressed.
+    x: f32,
+    w: f32,
+    moved: bool,
+}
+
+impl AgentDrag {
+    pub(crate) fn moved(&self) -> bool {
+        self.moved
+    }
+}
+
 /// The left edge: resizes the panel, as the side panels' dividers do and
-/// looking as they do (`divider::line`, `divider::HIT_W`). A double click
-/// goes back to `AGENT_W`.
-fn resize_handle(dragging: bool, hovered: bool, cx: &mut Context<Workspace>) -> AnyElement {
-    div()
-        .id("agent-resize")
-        .debug_selector(|| "agent-resize".into())
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left(px(-crate::divider::HIT_W / 2.))
-        .w(px(crate::divider::HIT_W))
-        .flex()
-        .justify_center()
-        .cursor(CursorStyle::ResizeLeftRight)
-        .on_hover(cx.listener(|ws, on: &bool, _, cx| crate::divider::hover(ws, "agent-resize", *on, cx)))
-        .child(crate::divider::line("agent-resize", dragging || hovered))
+/// looking as they do (`divider::strip`). A double click
+/// goes back to the width it starts with.
+pub(crate) fn resize_handle(at: crate::divider::At, ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
+    let id = "agent-resize";
+    crate::divider::strip(id, at, crate::divider::lit(ws, id, ws.agent_drag.is_some()), cx)
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|ws, ev: &MouseDownEvent, window, cx| {
+            cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                if crate::design::scroll::thumb_pressed(ev) {
+                    return;
+                }
                 cx.stop_propagation();
                 if ev.click_count >= 2 {
-                    ws.agent_drag = None;
-                    ws.set_agent_width(AGENT_W, window, true);
+                    ws.reset_agent_width(cx);
                 } else {
-                    ws.agent_drag = Some((f32::from(ev.position.x), ws.agent_width));
+                    // From the edge as drawn, so it doesn't jump.
+                    ws.agent_drag = Some(AgentDrag { x: f32::from(ev.position.x), w: ws.agent_width_in(), moved: false });
                 }
                 cx.notify();
             }),
@@ -1039,13 +1184,19 @@ fn drag_listeners(cx: &mut Context<Workspace>) -> AnyElement {
                     return;
                 }
                 e.update(cx, |ws, cx| {
-                    let Some((x0, w0)) = ws.agent_drag else { return };
+                    let Some(drag) = &mut ws.agent_drag else { return };
                     if ev.pressed_button != Some(MouseButton::Left) {
-                        ws.agent_drag = None;
-                        ws.set_agent_width(ws.agent_width, window, true);
+                        ws.end_agent_drag(window, cx);
                     } else {
+                        let by = f32::from(ev.position.x) - drag.x;
+                        // A press that hasn't moved the edge chooses nothing.
+                        drag.moved |= by != 0.;
+                        if !drag.moved {
+                            return;
+                        }
                         // The edge is on the left: dragging left widens.
-                        ws.set_agent_width(w0 - (f32::from(ev.position.x) - x0), window, false);
+                        let w = drag.w - by;
+                        ws.set_agent_width(w, window, false);
                     }
                     cx.notify();
                 });
@@ -1054,9 +1205,7 @@ fn drag_listeners(cx: &mut Context<Workspace>) -> AnyElement {
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
                     e.update(cx, |ws, cx| {
-                        if ws.agent_drag.take().is_some() {
-                            ws.set_agent_width(ws.agent_width, window, true);
-                        }
+                        ws.end_agent_drag(window, cx);
                         cx.notify();
                     });
                 }
@@ -1073,46 +1222,18 @@ const BUTTON: f32 = 28.;
 const BUTTON_R: f32 = 8.;
 const BUTTON_ICON: f32 = 16.;
 
-/// Hold-to-dictate: mouse-down starts the recognizer, mouse-up (or the
-/// pointer leaving the button) stops it. Red while active.
-fn mic_button(dictating: bool, cx: &mut Context<Workspace>) -> AnyElement {
-    div()
-        .id("agent-mic")
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(BUTTON))
-        .rounded(px(BUTTON_R))
-        .cursor_control()
-        .when(dictating, |d| d.bg(color::destructive()))
-        .when(!dictating, |d| d.hover(|d| d.bg(color::sidebar_hover())))
-        .child(icon(
-            "mic",
-            BUTTON_ICON,
-            if dictating { color::destructive_fg() } else { color::muted_foreground() },
-        ))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|ws, _, _, cx| ws.start_dictation(cx)),
-        )
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|ws, _, _, cx| ws.stop_dictation(cx)),
-        )
-        .on_hover(cx.listener(|ws, hovered: &bool, _, cx| {
-            if !*hovered && ws.dictation.is_some() {
-                ws.stop_dictation(cx);
-            }
-        }))
-        .into_any_element()
+/// Send's ground and arrow: the icon's colour while it can be pressed, else
+/// neutral. With `true` also Stop's and Live's (`filled_or_line`).
+pub(crate) fn send_colours(enabled: bool) -> (gpui::Hsla, gpui::Hsla) {
+    if enabled { (color::send(), color::send_foreground()) } else { (color::signature(), color::signature_foreground()) }
 }
 
-/// Send: the primary colour; 40% and inert with nothing to send, while
-/// a reply streams, or while the helper is missing (`blocked`: why, in
+/// Send (`send_colours`); 40% and inert with nothing to send, or while
+/// the helper is missing (`blocked`: why, in
 /// its tooltip).
 fn send_button(enabled: bool, blocked: Option<String>, cx: &mut Context<Workspace>) -> AnyElement {
     let enabled = enabled && blocked.is_none();
+    let (ground, arrow) = send_colours(enabled);
     div()
         .id("agent-send")
         .debug_selector(|| "agent-send".into())
@@ -1123,32 +1244,38 @@ fn send_button(enabled: bool, blocked: Option<String>, cx: &mut Context<Workspac
         .justify_center()
         .size(px(BUTTON))
         .rounded(px(BUTTON_R))
-        .bg(color::signature())
-        .child(icon("arrow-up", BUTTON_ICON, color::signature_foreground()))
+        .bg(ground)
+        .child(icon("arrow-up", BUTTON_ICON, arrow))
         .when(!enabled, |d| d.opacity(0.4))
         .when(enabled, |d| {
             d.cursor_control()
-                .hover(|d| d.bg(color::signature_hover()))
+                .hover(|d| d.bg(color::send_hover()))
                 .on_click(cx.listener(|ws, _, window, cx| ws.send_agent_message(window, cx)))
         })
         .into_any_element()
 }
 
+/// The ground of Stop, and of Live while the AI thinks or answers: Send's
+/// colours, or, `quiet`, a line only, with a filled one beside it, so one of
+/// them is coloured. With what's drawn on it.
+pub(crate) fn filled_or_line(d: Stateful<Div>, quiet: bool) -> (Stateful<Div>, gpui::Hsla) {
+    if quiet {
+        return (d.border_1().border_color(color::input()).hover(|d| d.bg(color::on_ai_box())), color::foreground());
+    }
+    let (ground, ink) = send_colours(true);
+    (d.bg(ground).hover(|d| d.bg(color::send_hover())), ink)
+}
+
 /// Stop, in Send's place while a reply runs: a filled square, still until
 /// the turn ends (the owner: no animation while it waits). A click is ⌘.
-/// (`StopAi`).
-fn stop_button(provider: crate::app::Provider, cx: &mut Context<Workspace>) -> AnyElement {
+/// (`StopAi`). It keeps Send's colours (the owner, 2026-12-30). `quiet`: a
+/// line only, with Send beside it (`filled_or_line`).
+fn stop_button(provider: crate::app::Provider, quiet: bool, cx: &mut Context<Workspace>) -> AnyElement {
     // "Stop" and the key bound to it. What OpenRouter was already sent
     // may be billed whatever Stop does: its own sentence, alone.
     let stop: (SharedString, _) = ("Stop".into(), crate::shortcuts::key_of(&crate::app::StopAi, cx));
-    #[cfg(feature = "openrouter")]
     let (tip, key) = if provider == crate::app::Provider::OpenRouter { (crate::openrouter::stop_tip(cx).into(), None) } else { stop };
-    #[cfg(not(feature = "openrouter"))]
-    let (tip, key) = {
-        let _ = provider;
-        stop
-    };
-    div()
+    let stop = div()
         .id("agent-stop")
         .debug_selector(|| "agent-stop".into())
         .aria_label("Stop")
@@ -1160,23 +1287,21 @@ fn stop_button(provider: crate::app::Provider, cx: &mut Context<Workspace>) -> A
         .justify_center()
         .size(px(BUTTON))
         .rounded(px(BUTTON_R))
-        .bg(color::signature())
-        .cursor_control()
-        .hover(|d| d.bg(color::signature_hover()))
-        .child(div().size(px(10.)).rounded(px(2.)).bg(color::signature_foreground()))
+        .cursor_control();
+    let (stop, square) = filled_or_line(stop, quiet);
+    stop.child(div().size(px(10.)).rounded(px(2.)).bg(square))
         .on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(crate::app::StopAi), cx)))
         .into_any_element()
 }
 
-/// How long Send takes to turn into Stop: what pops in (150 ms, Ink 120).
+/// How long Send takes to turn into Stop: what pops in.
 pub(crate) fn swap_fade() -> std::time::Duration {
     crate::design::motion::pop()
 }
 
-/// Send turning into Stop, or back: one fade in (`swap_fade`, the app's
+/// Stop coming: one fade in (`swap_fade`, the app's
 /// one motion, `design::motion`), played once for turn `turn`; at once under
-/// Reduce Motion or with fades off. The fade is on a wrapper, so a disabled
-/// Send keeps its own dimming.
+/// Reduce Motion or with fades off.
 fn swapped_in(button: AnyElement, id: &'static str, turn: u64, _cx: &App) -> AnyElement {
     if crate::design::motion::reduced() {
         return button;
@@ -1192,21 +1317,21 @@ fn swapped_in(button: AnyElement, id: &'static str, turn: u64, _cx: &App) -> Any
         .into_any_element()
 }
 
-/// The composer: a card at the bottom with the message field (growing to 6
-/// lines) over a row with the mic, the model and send. (Beside them, the
+/// The composer: a card at the bottom with the message field (`field_size`:
+/// one line to ten) over a row with the files, the model, the microphone and Send
+/// (`live_button`). (Beside them, the
 /// field had no room left in a narrow panel.)
 fn composer(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> AnyElement {
     let field = composer_field(ws, window, cx);
+    let one_line = crate::live_steps::look() == crate::live_steps::Look::OneLine;
     let (phone, activity) = {
         let c = ws.chat.read(cx);
-        // The state shows once: at the transcript's end while that can be
-        // seen, else here.
-        let placeholder_seen = crate::ai_mark::working(c).is_some() && at_bottom(&ws.agent_scroll);
+        // The state shows once: in the transcript (the pill, or the mark at
+        // its end) while that can be seen, else here.
+        let in_view = if one_line { crate::step_pill::in_view(ws) } else { at_bottom(&ws.agent_scroll) };
+        let placeholder_seen = crate::ai_mark::working(c).is_some() && in_view;
         (c.phone_turn, c.activity_line().filter(|_| !placeholder_seen))
     };
-    if !phone && activity.is_none() {
-        return field;
-    }
     let line = |id: &'static str, text: String| {
         div()
             .id(id)
@@ -1217,6 +1342,10 @@ fn composer(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> Any
             .text_color(color::muted_foreground())
             .child(text)
     };
+    // (The last-three look has it at the transcript's end otherwise.)
+    if activity.is_none() && (one_line || crate::ai_mark::working(ws.chat.read(cx)).is_none()) {
+        ws.mark_beside.gone();
+    }
     #[cfg(test)]
     crate::ai_mark::ABOVE.with(|a| a.set(a.get() + usize::from(activity.is_some())));
     div()
@@ -1230,10 +1359,12 @@ fn composer(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> Any
             div()
                 .flex()
                 .items_center()
-                .child(div().ml(px(16.)).mb(px(4.)).child(crate::ai_mark::mark(crate::ai_mark::SMALL, true, cx)))
+                .child(div().ml(px(16.)).mb(px(4.)).child(ws.mark_beside.draw(ws, cx)))
                 .child(line("agent-activity", a).ml(px(6.)))
         }))
+        .children(crate::chat_lines::notice_view(ws, cx))
         .child(field)
+        .child(crate::ai_first::line_under(ws, cx))
         .into_any_element()
 }
 
@@ -1243,40 +1374,59 @@ thread_local! {
     pub static RINGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The composer's shadow: its frame, and with the keys the focus ring
-/// over it (`shadow::focus`: a 1pt ring of the accent, Ink's a glow).
+/// The composer's border and shadow. With the keys only the border's colour
+/// changes (the owner, 2026-12-30: softer); something held over it has the
+/// border and a ring, 2pt in all.
+pub(crate) fn composer_edge(drop: bool, keys: bool) -> (gpui::Hsla, Vec<gpui::BoxShadow>) {
+    match (drop, keys) {
+        (true, _) => (color::ring(), shadow::focus_in(color::ring())),
+        (_, true) => (color::ai_box_focus(), composer_shadow(true)),
+        _ => (color::ai_box_edge(), composer_shadow(false)),
+    }
+}
+
+/// The composer's shadow: its frame, and with the keys a quiet ring over
+/// it. None for a box with an edge of its own (the look that shows).
 pub(crate) fn composer_shadow(keys: bool) -> Vec<gpui::BoxShadow> {
+    if color::ai_box_edge().a > 0. {
+        return Vec::new();
+    }
     let mut s = shadow::frame();
     if keys {
-        s.extend(shadow::focus());
+        s.extend(shadow::focus_in(color::quiet_line()));
     }
     s
 }
 
 fn composer_field(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> AnyElement {
-    // The one focus ring while the field has the keys (text_field::ring's
-    // look: the border and `shadow::focus` in the ring colour), over the box's
-    // own shadow; the border is always there, clear, so nothing moves.
+    // While the field has the keys its border says so (`composer_edge`); the
+    // border is always there, so nothing moves.
     let keys = crate::design::text_field::has_keys(&ws.agent_field, window, cx);
     #[cfg(test)]
     RINGED.with(|r| r.set(keys));
-    let dictating = ws.dictation.is_some();
-    let (streaming, provider, turn) = {
+    // Something the panel takes is held over it (`agent_drop`).
+    let drop = ws.drop_says().is_some();
+    let (edge, around) = composer_edge(drop, keys);
+    let (provider, turn) = {
         let c = ws.chat.read(cx);
-        (c.agent_streaming, c.provider, c.turns())
+        (c.provider, c.turns())
     };
-    let can_send = !streaming && !ws.agent_text(cx).trim().is_empty();
+    let after = crate::live_button::after(ws, cx);
+    let buttons = usize::from(after.stop.is_some()) + usize::from(after.send.is_some());
     div()
         .debug_selector(|| "agent-composer".into())
+        .relative()
         .flex_none()
         .mx(px(12.))
-        .mb(px(12.))
+        .mb(px(6.))
         .p(px(7.))
         .border_1()
-        .border_color(if keys { color::ring() } else { gpui::transparent_black() })
+        .border_color(edge)
         .rounded(px(crate::design::shape::composer_r()))
-        .bg(color::popover())
-        .shadow(composer_shadow(keys))
+        .bg(color::ai_box())
+        .shadow(around)
+        // (For the tests: the edge is all that shows with words typed.)
+        .when(drop, |d| d.child(div().debug_selector(|| "agent-drop-edge".into()).absolute().inset_0()))
         .flex()
         .flex_col()
         .gap(px(4.))
@@ -1296,18 +1446,25 @@ fn composer_field(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) 
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(mic_button(dictating, cx))
                 .child(crate::file_chips::add_button(BUTTON, BUTTON_R, BUTTON_ICON, cx))
                 .child(div().flex_1())
-                .child(crate::ai_panel_header::model_chip(ws, cx))
-                .child(if streaming {
-                    swapped_in(stop_button(provider, cx), "agent-stop-in", turn, cx)
-                } else {
-                    let send = send_button(can_send, crate::helper_check::shown(&ws.helper, provider).send_blocked(), cx);
-                    // Back from Stop after a turn; before any, just there.
-                    if turn > 0 { swapped_in(send, "agent-send-in", turn, cx) } else { send }
-                }),
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(crate::ai_panel_header::model_chip(ws, cx))
+                        .child(crate::live_button::mic(ws, buttons, cx).size(px(BUTTON)).rounded(px(BUTTON_R)))
+                        .children(after.stop.map(|quiet| swapped_in(stop_button(provider, quiet, cx), "agent-stop-in", turn, cx)))
+                        .children(after.send.map(|on| {
+                            // (While it answers, Send is for what waits.)
+                            let blocked = if after.stop.is_some() { None } else { crate::helper_check::shown(&ws.helper, provider).send_blocked() };
+                            send_button(on, blocked, cx)
+                        })),
+                ),
         )
+        .child(crate::tree_drag::measure(&ws.sent.composer))
         .into_any_element()
 }
 
@@ -1471,14 +1628,6 @@ mod message_menu_tests;
 #[cfg(test)]
 mod tests {
 
-    /// The AI column's lines, the same in the title row and below it: the
-    /// note's edge always, the right panel's only when it's open.
-    #[test]
-    fn the_ai_columns_lines_run_the_full_height() {
-        assert_eq!(super::lines(false), (true, false));
-        assert_eq!(super::lines(true), (true, true));
-    }
-
     /// A window following the end keeps following when new text comes
     /// before it was laid out (the end not reached for a moment); only
     /// scrolling up stops it. One at the end starts following again.
@@ -1489,42 +1638,7 @@ mod tests {
         assert!(!follow_after_change(false, false), "scrolled up: not following");
     }
     // By name: `super::*` would bring in gpui's `test` attribute too.
-    use super::{ClaudeEvent, HISTORY_BUDGET, Line, conversation_section, fill_composer, follow_after_change, ollama_history, parse_stream_line, split_link, trim_turns};
-    use crate::design::text_field::{TextField, TextFieldEvent};
-    use gpui::{AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext, Window, div};
-
-    struct Composer {
-        field: Entity<TextField>,
-        sent: usize,
-    }
-    impl Render for Composer {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(self.field.clone())
-        }
-    }
-
-    #[gpui::test]
-    fn a_starter_prompt_fills_the_composer_and_sends_nothing(cx: &mut TestAppContext) {
-        cx.update(crate::design::text_field::init);
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            let field = cx.new(|cx| TextField::new(cx).multi_line(6));
-            cx.subscribe(&field, |c: &mut Composer, _, ev: &TextFieldEvent, _| {
-                if matches!(ev, TextFieldEvent::Submit { .. }) {
-                    c.sent += 1;
-                }
-            })
-            .detach();
-            Composer { field, sent: 0 }
-        });
-        let field = view.read_with(cx, |c, _| c.field.clone());
-        let chip = crate::helper_check::chips(false).remove(0);
-        view.update_in(cx, |_, window, cx| fill_composer(&field, chip.fill, window, cx));
-        cx.run_until_parked();
-        // The keys are in the field, the caret after "about ".
-        cx.simulate_input("rust");
-        assert_eq!(field.read_with(cx, |f, _| f.text().to_string()), "Find notes about rust");
-        assert_eq!(view.read_with(cx, |c, _| c.sent), 0, "nothing is sent");
-    }
+    use super::{ClaudeEvent, HISTORY_BUDGET, Line, conversation_section, follow_after_change, ollama_history, parse_stream_line, split_link, trim_turns};
 
     /// Lines from a real `claude -p "Reply with exactly: hello there"
     /// --output-format stream-json --verbose --include-partial-messages`

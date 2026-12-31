@@ -77,6 +77,14 @@ fn styles_load_nothing_from_outside() {
     refused("url() in a style attribute", &svg(r#"<rect width="9" height="9" style="fill:url(https://example.org/x#p)"/>"#));
     refused("an escape in a style attribute", &svg(r#"<rect width="9" height="9" style="fill:u\rl(//example.org/x)"/>"#));
     refused("url() in a fill attribute", &svg(r#"<rect width="9" height="9" fill="url(https://example.org/x.svg#p)"/>"#));
+    refused("a comment's marks between quotes", &svg(r#"<style>a{font-family:"/*";fill:url(https://example.org/x);stroke:"*/"}</style>"#));
+    refused("the same after other quotes", &svg(r#"<style>a{font-family:'"' "/*";fill:url(https://example.org/x);stroke:"*/"}</style>"#));
+    refused("the same in a style attribute", &svg(r#"<rect width="9" height="9" style="font-family:'/*';fill:url(https://example.org/x);stroke:'*/'"/>"#));
+    refused("a comment's marks in an address", &svg(r#"<style>a{mask:url(/*);fill:url(https://example.org/x);stroke:url(*/#a)}</style>"#));
+    refused("quotes a line's end closes", &svg("<style>a{font-family:\"x\n;stroke:\"/*\";fill:url(https://example.org/x);stroke:\"*/}</style>"));
+    refused("a lone quote in an address", &svg(r##"<style>a{mask:url(#a");stroke:")/*";fill:url(https://example.org/x);stroke:"*/}</style>"##));
+    refused("the same in a style attribute", &svg(r##"<rect width="9" height="9" style='mask:url(#a");stroke:")/*";fill:url(https://example.org/x);stroke:"*/'/>"##));
+    refused("quotes left open for the next part", &svg(r#"<style>a{font-family:"}<!-- -->b{font-family:a/*";fill:url(https://example.org/x);stroke:"*/}</style>"#));
     refused("an unclosed comment", &svg(r#"<style>rect { fill: red } /* </style>"#));
     refused("an entity-encoded url in a style", &svg(r#"<style>rect { fill: &#117;rl(https://example.org/x) }</style>"#));
 }
@@ -195,4 +203,94 @@ fn a_gzipped_drawing_is_checked_inside() {
     let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     z.write_all(&svg("<script>alert(1)</script>")).unwrap();
     refused("a script, gzipped", &z.finish().unwrap());
+}
+
+const INKSCAPE: &str = "http://www.inkscape.org/namespaces/inkscape";
+
+/// `start`, then a plain drawing.
+fn after(start: &str) -> Vec<u8> {
+    format!(r#"{start}<svg {NS} viewBox="0 0 10 10"><rect width="5" height="5"/></svg>"#).into_bytes()
+}
+
+/// What stands before the drawing isn't in the tree the check walks, and a
+/// web page's HTML parser ends a DOCTYPE or an XML line at its first `>`:
+/// what follows is markup there.
+#[test]
+fn nothing_hides_before_the_drawing() {
+    refused("markup in an entity nothing uses", &after(r#"<!DOCTYPE svg [<!ENTITY x "><script>alert(1)</script>">]>"#));
+    refused("markup in an Illustrator-like entity", &after(r#"<!DOCTYPE svg [<!ENTITY ns_x "http://a.b/><script>alert(1)</script>">]>"#));
+    refused("markup in single quotes", &after(r#"<!DOCTYPE svg [<!ENTITY ns_x 'http://a.b/><script>alert(1)</script>'>]>"#));
+    refused("markup in a comment there", &after("<!DOCTYPE svg [<!-- ><script>alert(1)</script> -->]>"));
+    refused("markup in an instruction there", &after("<!DOCTYPE svg [<?x ><script>alert(1)</script> ?>]>"));
+    refused("markup in the public name", &after(r#"<!DOCTYPE svg PUBLIC "><script>alert(1)</script>" "x">"#));
+    refused("markup in the address, single quotes", &after("<!DOCTYPE svg SYSTEM '><script>alert(1)</script>'>"));
+    refused("a bracket in the address", &after(r#"<!DOCTYPE svg SYSTEM "[" [<!ENTITY x "><script>alert(1)</script>">]>"#));
+    refused("markup in the XML line", &after(r#"<?xml version="1.0" encoding=">x"?>"#));
+    refused("an attribute given to every drawing", &after(r#"<!DOCTYPE svg [<!ATTLIST svg onload CDATA "alert(1)">]>"#));
+    refused("a file from outside", &after(r#"<!DOCTYPE svg [<!ENTITY % x SYSTEM "https://example.org/x.dtd">]>"#));
+    // After a comment too.
+    refused("markup in an entity, after a comment", &after("<!-- Made by hand -->\n<!DOCTYPE svg [<!ENTITY x \"><script>alert(1)</script>\">]>"));
+}
+
+/// An entity's name is what HTML reads: `&lpar;` is `(` there, whatever
+/// the file says it is, and one HTML doesn't know stays as it's written.
+#[test]
+fn an_entity_reads_the_same_everywhere() {
+    let with = |entities: &str, inner: &str| format!(r#"<!DOCTYPE svg [{entities}]><svg {NS} viewBox="0 0 10 10">{inner}</svg>"#).into_bytes();
+    refused("HTML's own names given other meanings", &with(r#"<!ENTITY lpar "a"><!ENTITY rpar "b"><!ENTITY colon "c"><!ENTITY sol "d">"#, r#"<rect width="5" height="5" fill="url&lpar;https&colon;&sol;&sol;example.org&rpar;"/>"#));
+    refused("an entity in a style", &with(r#"<!ENTITY ns_x "http://a/">"#, r#"<style>a{fill:&ns_x;*} b{fill:url(https://example.org/x)} /**/ }</style>"#));
+    refused("an entity as part of an address", &with(r#"<!ENTITY ns_x "http://a/">"#, r#"<g xmlns:a="&ns_x;b"/>"#));
+}
+
+/// An HTML parser goes by the prefix: `xlink:href` is a link there, in
+/// any case, whatever namespace the file gives `xlink`.
+#[test]
+fn a_prefix_is_what_it_says() {
+    let bound = |prefix: &str, attribute: &str| {
+        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:{prefix}="{INKSCAPE}" viewBox="0 0 10 10"><use {attribute}="https://example.org/x.svg#a"/></svg>"##).into_bytes()
+    };
+    refused("xlink as Inkscape's", &bound("xlink", "xlink:href"));
+    refused("XLINK as Inkscape's", &bound("XLINK", "XLINK:HREF"));
+    refused("bound further in", &svg(&format!(r##"<g xmlns:xLink="{INKSCAPE}"><use xLink:href="https://example.org/x.svg#a"/></g>"##)));
+}
+
+/// On an editor's own element, a name counts in any case, and a link or a
+/// styling address points inside the file or nowhere.
+#[test]
+fn an_editors_element_links_nowhere() {
+    let page = |attribute: &str| svg(&format!(r#"<inkscape:page xmlns:inkscape="{INKSCAPE}" {attribute}/>"#));
+    refused("a style in upper case", &page(r#"STYLE="fill:url(https://example.org/x)""#));
+    refused("a fill from outside", &page(r#"fill="url(https://example.org/x)""#));
+    refused("a mask from outside, in upper case", &page(r#"MASK="url(https://example.org/x)""#));
+    refused("href", &page(r#"href="https://example.org/""#));
+    refused("xlink:href", &page(r#"xlink:href="https://example.org/""#));
+    refused("src", &page(r#"src="https://example.org/x.png""#));
+    // As Inkscape writes them.
+    check_shared(&page(r##"x="0" width="210" id="page1" color="#3f3fff" opacity="0.15" xlink:href="#path1""##)).unwrap();
+}
+
+/// A title or a description holds words. In a web page what's in them is
+/// HTML, and a `<style>` there reads `/&#42;` as it's written: no comment.
+#[test]
+fn a_title_and_a_description_hold_only_words() {
+    let style = "<style>a{fill:red /&#42;} b{fill:url(https://example.org/x)} /&#42;&#42;/ }</style>";
+    refused("a style in a description", &svg(&format!("<desc>{style}</desc>")));
+    refused("a style in a title", &svg(&format!("<title>{style}</title>")));
+    refused("a style deeper in a title", &svg(&format!("<title><g>{style}</g></title>")));
+    check_shared(&svg("<title id=\"t\">Two &amp; three<!-- words --></title><desc>A drawing.</desc><g><title>Layer 1</title></g>")).unwrap();
+}
+
+/// As older Illustrators export: a DOCTYPE, with and without the names
+/// they give the namespaces.
+#[test]
+fn illustrators_doctypes_are_taken() {
+    let doctype = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\"";
+    let head = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<!-- Generator: Adobe Illustrator 15.0.0, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->\r\n";
+    check_shared(&after(&format!("{head}{doctype}>\r\n"))).unwrap();
+    let named = format!(
+        "\u{feff}{head}{doctype} [\r\n\t<!ENTITY ns_svg \"http://www.w3.org/2000/svg\">\r\n\t<!ENTITY ns_xlink \"http://www.w3.org/1999/xlink\">\r\n\t<!ENTITY ns_extend \"http://ns.adobe.com/Extensibility/1.0/\">\r\n]>\r\n\
+         <svg  version=\"1.1\" id=\"Layer_1\" xmlns=\"&ns_svg;\" xmlns:xlink=\"&ns_xlink;\" width=\"200\" height=\"100\" viewBox=\"0 0 200 100\"\r\n\t overflow=\"visible\" enable-background=\"new 0 0 200 100\" xml:space=\"preserve\">\
+         <rect x=\"10\" y=\"10\" fill=\"#E30613\" width=\"60\" height=\"40\"/></svg>"
+    );
+    check_shared(named.as_bytes()).unwrap();
 }

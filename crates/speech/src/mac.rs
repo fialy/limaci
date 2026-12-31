@@ -140,9 +140,9 @@ impl Backend {
                         let _ = tx_for_result.send_blocking(Transcript { text, is_final });
                     } else if !error.is_null() {
                         let e: &NSError = &*error;
-                        let msg = e.localizedDescription().to_string();
+                        let text = crate::error_text(&e.domain().to_string(), e.code(), &e.localizedDescription().to_string());
                         let _ = tx_for_result.send_blocking(Transcript {
-                            text: format!("(recognition error: {msg})"),
+                            text,
                             is_final: true,
                         });
                     }
@@ -340,6 +340,39 @@ pub fn clip_length(path: &std::path::Path) -> Option<f32> {
 }
 
 pub fn peaks(path: &std::path::Path, n: usize) -> Option<Vec<f32>> {
+    let mut out = vec![0f32; n.max(1)];
+    let mut at = 0;
+    let read = read_file(path, &mut |channels, _, total| {
+        for (i, s) in channels[0].iter().enumerate() {
+            let k = ((at + i) * out.len() / total).min(out.len() - 1);
+            out[k] = out[k].max(s.abs().min(1.));
+        }
+        at += channels[0].len();
+        true
+    });
+    // What could be read of it, if not all.
+    let _ = read;
+    (at > 0).then_some(out)
+}
+
+/// The samples of the file at `path`, its channels made one, bit by bit,
+/// with their rate. `f` says whether to go on; false when it said no.
+/// `Err`: it can't be read, or not to its end.
+pub fn read_samples(path: &std::path::Path, f: &mut dyn FnMut(&[f32], f64) -> bool) -> Result<bool, String> {
+    let mut mono = Vec::new();
+    read_file(path, &mut |channels, rate, _| {
+        mono.clear();
+        mono.extend((0..channels[0].len()).map(|i| channels.iter().map(|c| c[i]).sum::<f32>() / channels.len() as f32));
+        f(&mono, rate)
+    })
+}
+
+/// A bit of a file: its channels, their rate, and how many samples the
+/// file has in all. Whether to go on.
+type Piece<'a> = &'a mut dyn FnMut(&[&[f32]], f64, usize) -> bool;
+
+/// `f` gets each bit of the file.
+fn read_file(path: &std::path::Path, f: Piece) -> Result<bool, String> {
     use objc2_avf_audio::AVAudioFile;
     /// Read this many frames at a time.
     const CHUNK: u32 = 32_768;
@@ -349,28 +382,26 @@ pub fn peaks(path: &std::path::Path, n: usize) -> Option<Vec<f32>> {
     // least `frameLength` samples, one apart (the processing format is
     // deinterleaved floats), valid while `buffer` is.
     unsafe {
-        let file = AVAudioFile::initForReading_error(AVAudioFile::alloc(), &url).ok()?;
-        let total = usize::try_from(file.length()).ok().filter(|t| *t > 0)?;
+        let file = AVAudioFile::initForReading_error(AVAudioFile::alloc(), &url).map_err(|e| e.localizedDescription().to_string())?;
+        let total = usize::try_from(file.length()).ok().filter(|t| *t > 0).ok_or("the recording is empty")?;
         let format = file.processingFormat();
-        let buffer = AVAudioPCMBuffer::initWithPCMFormat_frameCapacity(AVAudioPCMBuffer::alloc(), &format, CHUNK)?;
-        let mut out = vec![0f32; n.max(1)];
+        let buffer = AVAudioPCMBuffer::initWithPCMFormat_frameCapacity(AVAudioPCMBuffer::alloc(), &format, CHUNK).ok_or("no buffer")?;
+        let (rate, count) = (format.sampleRate(), format.channelCount() as usize);
         let mut at = 0;
         while at < total {
-            if file.readIntoBuffer_error(&buffer).is_err() {
-                break;
-            }
+            file.readIntoBuffer_error(&buffer).map_err(|e| e.localizedDescription().to_string())?;
             let got = buffer.frameLength() as usize;
             let data = buffer.floatChannelData();
-            if got == 0 || data.is_null() {
-                break;
+            if got == 0 || data.is_null() || count == 0 {
+                return Err("the recording ends early".into());
             }
-            for (i, s) in std::slice::from_raw_parts((*data).as_ptr(), got).iter().enumerate() {
-                let k = ((at + i) * out.len() / total).min(out.len() - 1);
-                out[k] = out[k].max(s.abs().min(1.));
+            let channels: Vec<&[f32]> = (0..count).map(|c| std::slice::from_raw_parts((*data.add(c)).as_ptr(), got)).collect();
+            if !f(&channels, rate, total) {
+                return Ok(false);
             }
             at += got;
         }
-        (at > 0).then_some(out)
+        Ok(true)
     }
 }
 
@@ -379,13 +410,17 @@ pub struct PlayerBackend {
 }
 
 impl PlayerBackend {
-    pub fn play(path: &std::path::Path, at: f32) -> Result<Self, SpeechError> {
+    pub fn play(path: &std::path::Path, at: f32, rate: f32) -> Result<Self, SpeechError> {
         unsafe {
             let path_s = path.to_string_lossy().into_owned();
             let url_ns = NSURL::fileURLWithPath(&NSString::from_str(&path_s));
             let player =
                 AVAudioPlayer::initWithContentsOfURL_error(AVAudioPlayer::alloc(), &url_ns)
                     .map_err(|e| SpeechError::Backend(format!("player init: {e:?}")))?;
+            if rate != 1. {
+                player.setEnableRate(true);
+                player.setRate(rate);
+            }
             player.setCurrentTime(at as f64);
             if !player.play() {
                 return Err(SpeechError::Backend("player.play() returned false".into()));

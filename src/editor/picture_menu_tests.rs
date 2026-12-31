@@ -92,7 +92,7 @@ fn a_pictures_menu_has_its_own_rows(cx: &mut TestAppContext) {
     let (_dir, _file, ed, cx) = with_cat(cx, "pic-menu-rows", None);
     right_click_picture(&ed, cx);
     let mut last = gpui::px(-1.);
-    for id in ["ctx-pic-open", "ctx-pic-copy", "ctx-pic-save", "ctx-pic-finder", "ctx-pic-replace", "ctx-pic-size", "ctx-pic-delete"] {
+    for id in ["ctx-pic-ask", "ctx-pic-link", "ctx-pic-open", "ctx-pic-copy", "ctx-pic-save", "ctx-pic-finder", "ctx-pic-replace", "ctx-pic-size", "ctx-pic-delete"] {
         let b = row(cx, id).unwrap_or_else(|| panic!("{id} is shown"));
         assert!(b.top() > last, "{id} in order");
         last = b.top();
@@ -113,6 +113,35 @@ fn open_and_show_in_finder_use_its_file(cx: &mut TestAppContext) {
     right_click_picture(&ed, cx);
     click_row(cx, "ctx-pic-finder");
     assert_eq!(image::LAUNCHED.with(|l| l.borrow().clone()), [("open", file.clone()), ("reveal", file)]);
+}
+
+/// Open on an SVG, a harmless one too, opens the PNG drawn of it, never
+/// the SVG (a browser would run what's in it); Show in Finder has the SVG.
+#[gpui::test]
+fn open_on_an_svg_opens_its_png(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("pic-menu-open-svg");
+    for inside in ["", "<script>fetch('https://one.invalid/')</script>"] {
+        let svg = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 300 200\"><rect width=\"300\" height=\"200\" fill=\"red\"/>{inside}</svg>");
+        let src = image::store_svg_in(&crate::persistence::assets_dir(), svg.as_bytes()).unwrap();
+        let file = crate::persistence::assets_dir().join(&src);
+        let (ed, cx) = open(cx, note(&src, None));
+        for _ in 0..5 {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+        }
+        image::LAUNCHED.with(|l| l.borrow_mut().clear());
+        right_click_picture(&ed, cx);
+        click_row(cx, "ctx-pic-open");
+        cx.run_until_parked();
+        right_click_picture(&ed, cx);
+        click_row(cx, "ctx-pic-finder");
+        let went = image::LAUNCHED.with(|l| l.borrow().clone());
+        assert_eq!((went.len(), went[0].0, went[1].clone()), (2, "open", ("reveal", file.clone())), "{went:?}");
+        assert_eq!(went[0].1.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(::image::open(&went[0].1).unwrap().to_rgb8().get_pixel(5, 5).0, [255, 0, 0], "the drawing");
+        assert_eq!(std::fs::read(&file).unwrap(), svg.as_bytes(), "the SVG as it was");
+    }
 }
 
 /// Copy Image puts the file's own bytes on the clipboard, as a PNG.
@@ -196,7 +225,6 @@ fn a_web_picture_copies_its_address(cx: &mut TestAppContext) {
     right_click_picture(&ed, cx);
     click_row(cx, "ctx-pic-open");
     assert!(image::LAUNCHED.with(|l| l.borrow().is_empty()), "no file: nothing opens");
-    image::set_web_pictures(true);
 }
 
 /// The menu's file is only ever a plain name inside assets.
@@ -462,7 +490,7 @@ fn the_pictures_menu_opens_on_the_drawn_picture(cx: &mut TestAppContext) {
             ed.open_menu_from_keys(window, cx);
         });
         cx.run_until_parked();
-        let first = row(cx, "ctx-pic-open").unwrap_or_else(|| panic!("{what}: ⇧F10 opens it"));
+        let first = row(cx, "ctx-pic-ask").unwrap_or_else(|| panic!("{what}: ⇧F10 opens it"));
         let c = drawn.center();
         assert!((first.left() - c.x).abs() < gpui::px(24.) && (first.top() - c.y).abs() < gpui::px(24.), "{what}: {first:?} by {c:?}");
         ed.update(cx, |ed, cx| ed.close_context_menu(cx));
@@ -510,4 +538,21 @@ fn a_save_that_fails_says_what_to_do() {
     assert_eq!(shown, "Couldn't save the picture. Choose another folder, then try again.");
     assert!(!shown.contains(&e.to_string()));
     assert!(details.contains(&e.to_string()), "{details}");
+}
+
+/// Copy Link is a link to the picture in its note; pasted, it shows the
+/// picture's name.
+#[gpui::test]
+fn copy_link_points_at_the_picture(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let (_dir, _file, ed, cx) = with_cat(cx, "pic-menu-link", None);
+    let mut lib = learning_skills_core::Library::default();
+    let id = lib.create_note("SYNC TEST", None).unwrap();
+    let slug = lib.slug(id).unwrap().to_string();
+    crate::editor::wikilink::set_index(crate::editor::wikilink::LinkIndex::build(&lib, Some(id)));
+    right_click_picture(&ed, cx);
+    click_row(cx, "ctx-pic-link");
+    let anchor = ed.read_with(cx, |ed, _| ed.core.doc.blocks[1].anchor.clone()).expect("the picture has an anchor");
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text())).unwrap();
+    assert_eq!(copied, format!("[[{slug}#^{anchor}]]"));
 }

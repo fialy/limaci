@@ -269,8 +269,8 @@ fn in_a_panel_brackets_move_the_highlight_and_q_goes_back(cx: &mut TestAppContex
     assert_eq!(panel(&ws, cx), None);
 }
 
-/// ⌥h and ⌥l, as his Neovim maps them to Ctrl+W h and l: in Vim's Normal
-/// mode and in a panel, never while typing.
+/// ⌥h, as his Neovim maps it to Ctrl+W h: in Vim's Normal mode and in a
+/// panel, never while typing. ⌥l goes right and comes back.
 #[gpui::test]
 fn alt_h_and_l_move_along_the_panels_as_ctrl_w_does(cx: &mut TestAppContext) {
     let (_dir, ws, _, cx) = open(cx, "focus-alt-hl");
@@ -286,9 +286,10 @@ fn alt_h_and_l_move_along_the_panels_as_ctrl_w_does(cx: &mut TestAppContext) {
     assert!(editor_has_keys(&ws, cx));
     cx.simulate_keystrokes("alt-h");
     assert_eq!(panel(&ws, cx).map(|p| p.0), Some(crate::app::PanelKeys::Sidebar));
-    // In Insert mode ⌥l types its character, as always.
     cx.simulate_keystrokes("alt-l");
-    cx.simulate_keystrokes("i alt-l");
+    assert!(editor_has_keys(&ws, cx), "from the left sidebar: the note");
+    // In Insert mode ⌥h types its character, as always.
+    cx.simulate_keystrokes("i alt-h");
     assert!(editor_has_keys(&ws, cx), "still in the note");
 }
 
@@ -313,10 +314,10 @@ fn on_a_note_with_no_children_the_ring_is_on_the_plus(cx: &mut TestAppContext) {
         cx.run_until_parked();
         if how == "a click" {
             // A click alone draws no ring (the owner, 2026-12-24); the
-            // first key there does (k: nothing to move to).
+            // first key there does (j: nothing to move to).
             click(below, cx);
             assert!(!ring(cx), "a click: no ring until a key");
-            cx.simulate_keystrokes("k");
+            cx.simulate_keystrokes("j");
         } else {
             cx.simulate_keystrokes(how);
         }
@@ -947,16 +948,371 @@ fn a_clicked_row_is_remembered_as_well(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_remembered_rows_are_bounded(cx: &mut TestAppContext) {
     let (_dir, ws, n, cx) = open(cx, "focus-right-remembers-bound");
-    ws.update(cx, |ws, _| {
+    ws.update(cx, |ws, cx| {
         let open = ws.current;
         for i in 0..200 {
             ws.current = Some(DocId(10_000 + i));
-            ws.remember_subtree_row(n.b);
-            ws.remember_subtree_row(n.c);
+            ws.remember_subtree_row(n.b, cx);
+            ws.remember_subtree_row(n.c, cx);
         }
         ws.current = open;
         assert_eq!(ws.subtree_rows.len(), 64);
         assert_eq!(ws.subtree_rows.last(), Some(&(DocId(10_199), n.c)), "the latest kept, one row a note");
         assert_eq!(ws.subtree_rows.first().map(|r| r.0), Some(DocId(10_136)), "the oldest dropped");
     });
+}
+
+/// The open note's text, selection, scroll and Vim mode.
+fn note_state(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    ws.read_with(cx, |ws, cx| {
+        let ed = ws.editor.read(cx);
+        let words: Vec<&str> = ed.core.doc.blocks.iter().map(|b| b.text.text.as_str()).collect();
+        format!("{:?} {:?} {:?} {:?}", ed.core.sel, ed.list.logical_scroll_top(), ed.vim.mode, words)
+    })
+}
+
+fn message(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    ws.read_with(cx, |ws, cx| ws.agent_field.read(cx).text().to_string())
+}
+
+/// A long note, scrolled down, with words selected in the block at the top
+/// of the view.
+fn selected_far_down(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    ws.update_in(cx, |ws, window, cx| {
+        ws.editor.update(cx, |ed, cx| {
+            ed.core.doc.blocks = (0..120)
+                .map(|i| {
+                    let mut b = Block::new(BlockId(1000 + i), BlockKind::Text);
+                    b.text = RichText::plain(&format!("SYNC TEST line {i}"));
+                    b
+                })
+                .collect();
+            cx.notify();
+        });
+        ws.refocus_editor(window, cx);
+    });
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| {
+        ws.editor.update(cx, |ed, cx| {
+            let at = |offset| learning_skills_core::editor::Pos { block: BlockId(1060), offset };
+            ed.core.sel = Some(learning_skills_core::editor::Sel { anchor: at(2), caret: at(7) });
+            ed.list.scroll_to(gpui::ListOffset { item_ix: 58, offset_in_item: gpui::px(3.) });
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+}
+
+/// The owner, 2026-12-27: ⌥L from the note to the right side, and there
+/// ⌥L back to where the cursor was. While typing too, and it types nothing.
+#[gpui::test]
+fn alt_l_goes_to_the_right_panel_and_back_to_the_same_place(cx: &mut TestAppContext) {
+    let (_dir, ws, n, cx) = open(cx, "alt-l-right-panel");
+    right_panel_open(&ws, cx);
+    selected_far_down(&ws, cx);
+    for vim in ["off", "Insert"] {
+        if vim == "Insert" {
+            vim_on(&ws, cx);
+            cx.simulate_keystrokes("i");
+        }
+        let before = note_state(&ws, cx);
+        cx.simulate_keystrokes("alt-l->\u{ac}");
+        ring_on(n.b, &ws, cx, vim);
+        cx.simulate_keystrokes("alt-l->\u{ac}");
+        cx.run_until_parked();
+        assert!(editor_has_keys(&ws, cx), "Vim {vim}: back in the note");
+        assert_eq!(note_state(&ws, cx), before, "Vim {vim}: as it was left, nothing typed");
+    }
+}
+
+#[gpui::test]
+fn alt_l_goes_to_the_ai_field_and_back_and_types_in_neither(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, "alt-l-ai");
+    ws.update(cx, |ws, cx| {
+        ws.subtree_open = false;
+        ws.agent_open = true;
+        cx.notify();
+    });
+    selected_far_down(&ws, cx);
+    let before = note_state(&ws, cx);
+    cx.simulate_keystrokes("alt-l->\u{ac}");
+    assert!(field_has_keys(&ws, cx), "the right panel is closed: the AI field");
+    cx.simulate_input("hello");
+    cx.simulate_keystrokes("alt-l->\u{ac}");
+    cx.run_until_parked();
+    assert!(editor_has_keys(&ws, cx));
+    assert_eq!(note_state(&ws, cx), before);
+    assert_eq!(message(&ws, cx), "hello", "the message is kept, nothing added");
+    // With both open: where it last came back from.
+    right_panel_open(&ws, cx);
+    cx.simulate_keystrokes("alt-l");
+    assert!(field_has_keys(&ws, cx), "the AI field again");
+    cx.simulate_keystrokes("alt-l cmd-alt-r alt-l alt-l");
+    assert_eq!(panel(&ws, cx).map(|p| p.0), Some(crate::app::PanelKeys::Subtree), "now the right panel");
+}
+
+/// The other fields on the right come back too: a child's name typed in
+/// the right panel (kept), the AI panel's search in its chats (closed).
+#[gpui::test]
+fn alt_l_comes_back_from_the_other_fields_on_the_right(cx: &mut TestAppContext) {
+    let (_dir, ws, n, cx) = open(cx, "alt-l-right-fields");
+    right_panel_open(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| ws.start_rename(n.b, Some(crate::sidebar::Slot::Subtree), window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("SYNC TEST new");
+    cx.simulate_keystrokes("alt-l->\u{ac}");
+    cx.run_until_parked();
+    assert!(editor_has_keys(&ws, cx));
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.lib(cx).get(n.b).unwrap().title.text.clone()), "SYNC TEST new");
+    // More chats than the history lists without its search field.
+    for i in 0..12 {
+        crate::persistence::save_chat(None, &format!("SYNC TEST {i}"), &[crate::agent_panel::Line::User("x".into())]).unwrap();
+    }
+    ws.update_in(cx, |ws, window, cx| {
+        ws.shared.update(cx, |sh, _| sh.chats = crate::persistence::list_chats());
+        ws.open_history(window, cx);
+    });
+    cx.run_until_parked();
+    let searching = cx.update(|window, cx| ws.read(cx).ai_header.history_field.focus_handle(cx).is_focused(window));
+    assert!(searching, "its search field has the keys");
+    cx.simulate_keystrokes("alt-l->\u{ac}");
+    cx.run_until_parked();
+    assert!(editor_has_keys(&ws, cx));
+    assert!(ws.read_with(cx, |ws, _| ws.ai_header.history.is_none()), "the history closed");
+    // The model menu, open: closed too.
+    ws.update_in(cx, |ws, window, cx| {
+        ws.ai_header.models_menu = Some(gpui::point(gpui::px(300.), gpui::px(300.)));
+        let f = ws.agent_field.focus_handle(cx);
+        window.focus(&f, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-l->\u{ac}");
+    cx.run_until_parked();
+    assert!(editor_has_keys(&ws, cx));
+    assert!(ws.read_with(cx, |ws, _| ws.ai_header.models_menu.is_none()), "the model menu closed");
+}
+
+/// The title being renamed and the find box are the note's: ⌥L goes from
+/// them too, and a layout with a sign on it types it there, whatever
+/// Vim's mode in the note.
+#[gpui::test]
+fn alt_l_in_the_title_and_the_find_box(cx: &mut TestAppContext) {
+    let (_dir, ws, n, cx) = open(cx, "alt-l-title");
+    right_panel_open(&ws, cx);
+    vim_on(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| ws.start_rename(n.a, None, window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end alt-l->@");
+    cx.run_until_parked();
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.rename_field.read(cx).text().to_string()), "SYNC TEST A@", "typed in the title");
+    assert_eq!(ws.read_with(cx, |ws, _| ws.renaming), Some(n.a), "still naming it");
+    cx.simulate_keystrokes("alt-l->\u{ac}");
+    cx.run_until_parked();
+    assert_eq!(panel(&ws, cx).map(|p| p.0), Some(crate::app::PanelKeys::Subtree), "from the title");
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.lib(cx).get(n.a).unwrap().title.text.clone()), "SYNC TEST A@", "the name is kept, no \u{ac} in it");
+    cx.simulate_keystrokes("alt-l cmd-f alt-l->@");
+    cx.run_until_parked();
+    assert!(!editor_has_keys(&ws, cx) && panel(&ws, cx).is_none(), "typed in the find box");
+    cx.simulate_keystrokes("alt-l->\u{ac}");
+    cx.run_until_parked();
+    assert_eq!(panel(&ws, cx).map(|p| p.0), Some(crate::app::PanelKeys::Subtree), "from the find box");
+}
+
+#[gpui::test]
+fn alt_l_opens_the_right_panel_and_comes_back_to_the_note_open_now(cx: &mut TestAppContext) {
+    let (_dir, ws, n, cx) = open(cx, "alt-l-closed");
+    ws.update(cx, |ws, cx| {
+        ws.subtree_open = false;
+        ws.agent_open = false;
+        cx.notify();
+    });
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-l");
+    assert!(ws.read_with(cx, |ws, _| ws.subtree_open), "opened");
+    ring_on(n.b, &ws, cx, "with the keys");
+    ws.update_in(cx, |ws, window, cx| {
+        ws.open(n.c, window, cx);
+        ws.give_panel_keys(crate::app::PanelKeys::Subtree, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-l");
+    assert!(editor_has_keys(&ws, cx));
+    assert_eq!(current(&ws, cx), Some(n.c), "the other note stays open");
+}
+
+/// Search isn't the note or the right side: ⌥L types there. And a layout
+/// that has a letter or a sign on it (German: @) keeps it while typing.
+#[gpui::test]
+fn alt_l_types_in_search_and_where_the_layout_needs_it(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, "alt-l-types");
+    right_panel_open(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    cx.simulate_keystrokes("alt-l->@");
+    cx.run_until_parked();
+    assert!(editor_has_keys(&ws, cx), "German: still in the note");
+    assert!(note_state(&ws, cx).contains('@'), "typed: {}", note_state(&ws, cx));
+    vim_on(&ws, cx);
+    cx.simulate_keystrokes("alt-l->@");
+    assert_eq!(panel(&ws, cx).map(|p| p.0), Some(crate::app::PanelKeys::Subtree), "Vim's Normal mode types nothing: it goes");
+    cx.simulate_keystrokes("alt-l->@ cmd-k");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-l->\u{ac}");
+    assert!(ws.read_with(cx, |ws, _| ws.search.open), "search stays");
+    assert!(!editor_has_keys(&ws, cx) && panel(&ws, cx).is_none(), "the keys stay in it");
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.search.field.read(cx).text().to_string()), "\u{ac}", "typed there");
+}
+
+/// The chat history open from the note, with more chats than it lists
+/// without its search field; the chats' ids, oldest first.
+fn history_searching(ws: &Entity<Workspace>, vim: bool, cx: &mut VisualTestContext) -> Vec<i64> {
+    if vim {
+        vim_on(ws, cx);
+    }
+    let ids = (0..12)
+        .map(|i| {
+            let title = if i == 4 { "SYNC TEST violin 2".to_string() } else { format!("SYNC TEST {i}") };
+            crate::persistence::save_chat(None, &title, &[crate::agent_panel::Line::User("x".into())]).unwrap()
+        })
+        .collect();
+    ws.update_in(cx, |ws, window, cx| {
+        ws.refocus_editor(window, cx);
+        ws.shared.update(cx, |sh, _| sh.chats = crate::persistence::list_chats());
+        ws.open_history(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| ws.read(cx).ai_header.history_field.focus_handle(cx).is_focused(window)), "its search field has the keys");
+    ids
+}
+
+fn searched(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    ws.read_with(cx, |ws, cx| ws.ai_header.history_field.read(cx).text().to_string())
+}
+
+fn shown(selector: String, cx: &mut VisualTestContext) -> bool {
+    cx.debug_bounds(Box::leak(selector.into_boxed_str())).is_some()
+}
+
+/// Letters, a space and a number typed in the history's search field are
+/// the field's, not the menu's jump to a row; the chat it found is lit,
+/// and Return opens it. The note stays as it was.
+fn typing_finds_a_chat(vim: bool, name: &str, cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, name);
+    let ids = history_searching(&ws, vim, cx);
+    let before = note_state(&ws, cx);
+    cx.simulate_input("violin 2");
+    assert_eq!(searched(&ws, cx), "violin 2", "typed in the field");
+    assert!(shown(format!("ai-history-{}", ids[4]), cx), "found");
+    assert!(!shown(format!("ai-history-{}", ids[0]), cx), "the others are filtered out");
+    assert!(shown(format!("ai-history-{}-lit", ids[4]), cx), "and lit");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).current_chat), Some(ids[4]), "Return opens it");
+    assert!(ws.read_with(cx, |ws, _| ws.ai_header.history.is_none()), "the list closed");
+    assert!(field_has_keys(&ws, cx), "on to the AI field");
+    assert_eq!(note_state(&ws, cx), before, "the note is untouched");
+}
+
+#[gpui::test]
+fn typing_in_the_chat_search_finds_a_chat(cx: &mut TestAppContext) {
+    typing_finds_a_chat(false, "chat-search-types", cx);
+}
+
+#[gpui::test]
+fn typing_in_the_chat_search_finds_a_chat_with_vim_keys(cx: &mut TestAppContext) {
+    typing_finds_a_chat(true, "chat-search-types-vim", cx);
+}
+
+/// ↓ and ↑ go through the rows from the search field, and what's typed
+/// stays. Esc closes the list, and the note has the keys again, as it was.
+fn arrows_and_escape_are_the_lists(vim: bool, name: &str, cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, name);
+    let ids = history_searching(&ws, vim, cx);
+    let before = note_state(&ws, cx);
+    cx.simulate_input("sync");
+    assert!(shown(format!("ai-history-{}-lit", ids[11]), cx), "the first it found, newest first");
+    cx.simulate_keystrokes("down");
+    assert!(shown(format!("ai-history-{}-lit", ids[10]), cx), "the second");
+    cx.simulate_keystrokes("up");
+    assert!(shown(format!("ai-history-{}-lit", ids[11]), cx), "back to the first");
+    assert_eq!(searched(&ws, cx), "sync", "still typed");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(ws.read_with(cx, |ws, _| ws.ai_header.history.is_none()), "Esc closed it");
+    assert!(editor_has_keys(&ws, cx), "the note has the keys again");
+    assert_eq!(note_state(&ws, cx), before, "the note is untouched");
+}
+
+#[gpui::test]
+fn the_chat_search_leaves_the_arrows_and_escape_to_the_list(cx: &mut TestAppContext) {
+    arrows_and_escape_are_the_lists(false, "chat-search-keys", cx);
+}
+
+#[gpui::test]
+fn the_chat_search_leaves_the_arrows_and_escape_to_the_list_with_vim_keys(cx: &mut TestAppContext) {
+    arrows_and_escape_are_the_lists(true, "chat-search-keys-vim", cx);
+}
+
+/// ↑ from the search field goes round to the last row, past what fits:
+/// the list scrolls to it, so Return never opens a chat out of sight.
+#[gpui::test]
+fn the_arrows_from_the_chat_search_keep_the_lit_chat_in_view(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, "chat-search-scrolls");
+    let ids = history_searching(&ws, false, cx);
+    let bounds = |s: String, cx: &mut VisualTestContext| cx.debug_bounds(Box::leak(s.into_boxed_str())).expect("drawn");
+    let oldest = format!("ai-history-{}", ids[0]);
+    let menu = bounds("ai-history-menu".into(), cx);
+    assert!(bounds(oldest.clone(), cx).bottom() > menu.bottom(), "more than fits");
+    cx.simulate_keystrokes("up");
+    cx.run_until_parked();
+    assert!(shown(format!("{oldest}-lit"), cx), "the last is lit");
+    assert!(bounds(oldest, cx).bottom() <= menu.bottom(), "and in view");
+}
+
+/// Each change of the search lights the first chat it finds, wherever the
+/// highlight was, by the arrows or under a pointer at rest; with none
+/// found, nothing is lit and Return opens nothing.
+#[gpui::test]
+fn a_changed_chat_search_lights_its_first_chat_or_none(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, "chat-search-relights");
+    let ids = history_searching(&ws, false, cx);
+    let lit = |cx: &mut VisualTestContext| ids.iter().copied().filter(|id| shown(format!("ai-history-{id}-lit"), cx)).collect::<Vec<_>>();
+    assert!(lit(cx).is_empty(), "nothing before typing or an arrow");
+    cx.simulate_input("sync");
+    cx.simulate_keystrokes("down down");
+    assert_eq!(lit(cx), [ids[9]]);
+    cx.simulate_input(" test 1");
+    assert_eq!(lit(cx), [ids[11]], "the first of 11, 10 and 1");
+    cx.simulate_input("x");
+    assert!(lit(cx).is_empty(), "none found, none lit");
+    let chat = ws.read_with(cx, |ws, cx| ws.chat.read(cx).current_chat);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).current_chat), chat, "Return opens nothing");
+    assert!(ws.read_with(cx, |ws, _| ws.ai_header.history.is_some()), "and the list stays");
+    cx.simulate_keystrokes("cmd-a backspace");
+    assert_eq!(lit(cx), [ids[11]], "emptied: the first of them all");
+    // The pointer on the one it will find, then still.
+    let at = cx.debug_bounds(Box::leak(format!("ai-history-{}", ids[4]).into_boxed_str())).expect("listed").center();
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(lit(cx), [ids[4]], "under the pointer");
+    cx.simulate_input("violin");
+    cx.run_until_parked();
+    assert_eq!(lit(cx), [ids[4]], "found, and still lit");
+}
+
+/// Return from the search field opens the chat lit under a pointer at rest.
+#[gpui::test]
+fn return_in_the_chat_search_opens_the_chat_under_the_pointer(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, "chat-search-pointer");
+    let ids = history_searching(&ws, false, cx);
+    let at = cx.debug_bounds(Box::leak(format!("ai-history-{}", ids[4]).into_boxed_str())).expect("listed").center();
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(shown(format!("ai-history-{}-lit", ids[4]), cx), "under the pointer");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).current_chat), Some(ids[4]));
 }

@@ -15,8 +15,9 @@ fn ctx() -> super::Ctx<'static> {
 /// Two notes it may edit, and a locked one under the old slug `1a2`.
 fn library() -> (Library, AiAccess, DocId, DocId) {
     let mut lib = Library::new();
-    let one = lib.create_note("SYNC TEST one", None).unwrap();
-    let two = lib.create_note("SYNC TEST two", None).unwrap();
+    // Fixed ids: a random one can hold `1a2` itself.
+    let one = lib.add_with_slug("SYNC TEST one", None, "11111111-1111-4111-8111-111111111111").unwrap();
+    let two = lib.add_with_slug("SYNC TEST two", None, "22222222-2222-4222-8222-222222222222").unwrap();
     let locked = lib.add_with_slug("SYNC TEST hidden", None, "1a2").unwrap();
     lib.get_mut(locked).unwrap().blocks = learning_skills_core::format::markdown::from_markdown("Its own words.");
     (lib, AiAccess::new(Trust::EditsAllowed, [locked], []), one, two)
@@ -85,7 +86,7 @@ fn search_reads_both_alike() {
 fn what_already_reads_alike_stays_so() {
     let (mut lib, a, one, _) = library();
     let err = |lib: &mut Library, tool: &str, args: Value| call(lib, &a, tool, args).unwrap_err();
-    for (tool, key) in [("read_note", "id_or_slug"), ("list_notes", "parent"), ("view_image", "id_or_slug")] {
+    for (tool, key) in [("read_note", "id_or_slug"), ("list_notes", "parent"), ("view_image", "id_or_slug"), ("practice_history", "note")] {
         let (e1, e2) = (err(&mut lib, tool, json!({ key: "1a2" })), err(&mut lib, tool, json!({ key: "9z9" })));
         assert_eq!(e1.replace("1a2", "X"), e2.replace("9z9", "X"), "{tool}");
     }
@@ -114,4 +115,40 @@ fn his_links_stay_and_a_seen_link_stays_a_link() {
     call(&mut lib, &a, "append_to_note", json!({ "id_or_slug": one.0.to_string(), "markdown": format!("See [[{slug}]].") })).unwrap();
     let last = lib.get(one).unwrap().blocks.last().unwrap().text.clone();
     assert!(last.text.contains("SYNC TEST two") && last.spans().any(|(_, m)| m.link.is_some()), "{last:?}");
+}
+
+/// Through the tools: a link not shown, put where its words would show
+/// (inside code, after a stray `[[`), is refused and nothing changes;
+/// inside a web link's brackets it stays hidden.
+#[test]
+fn a_link_not_shown_never_comes_back_as_words() {
+    let (mut lib, a, one, two) = library();
+    let id = |d: DocId| d.0.to_string();
+    let mut typed = learning_skills_core::Block::new(learning_skills_core::BlockId(70), learning_skills_core::BlockKind::Text);
+    typed.text = learning_skills_core::RichText::plain("See [[SYNC TEST hidden]] there.");
+    lib.get_mut(one).unwrap().blocks = vec![typed];
+    let markdown = |lib: &mut Library, d: DocId| {
+        let r = call(lib, &a, "read_note", json!({ "id_or_slug": id(d) })).unwrap();
+        serde_json::from_str::<Value>(&r).unwrap()["markdown"].as_str().unwrap().to_string()
+    };
+    let read = markdown(&mut lib, one);
+    let p = &read[read.find("[[").unwrap()..read.find("]]").unwrap() + 2];
+    assert!(p.starts_with("[[link not shown "), "{read}");
+    for md in [format!("`{p}`"), format!("[[a{p}")] {
+        for (tool, args) in [
+            ("append_to_note", json!({ "id_or_slug": id(two), "markdown": md })),
+            ("write_note", json!({ "id_or_slug": id(two), "markdown": md })),
+            ("create_note", json!({ "title": "SYNC TEST new", "markdown": md })),
+        ] {
+            let before = lib.roots().len();
+            assert!(call(&mut lib, &a, tool, args).unwrap_err().contains("nothing was changed"), "{tool} {md}");
+            assert!(lib.get(two).unwrap().blocks.is_empty() && lib.roots().len() == before, "{tool} {md}");
+        }
+    }
+    call(&mut lib, &a, "append_to_note", json!({ "id_or_slug": id(two), "markdown": format!("[x {p}](http://a.b)") })).unwrap();
+    let back = markdown(&mut lib, two);
+    assert!(!back.contains("hidden") && back.contains("link not shown"), "{back}");
+    // And a plain write back of what was read is taken.
+    call(&mut lib, &a, "write_note", json!({ "id_or_slug": id(one), "markdown": read })).unwrap();
+    assert_eq!(lib.get(one).unwrap().blocks[0].text.text, "See [[SYNC TEST hidden]] there.");
 }

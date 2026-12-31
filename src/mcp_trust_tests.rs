@@ -56,8 +56,8 @@ fn each_call_is_planned_with_its_effect_and_notes() {
     let del = p("delete_note", json!({ "id_or_slug": id(l.private), "recursive": true }));
     assert_eq!((del.effect, del.notes), (Effect::Delete, with_descendants(&l.lib, l.private)));
     assert_eq!(del.question, "Delete \u{201C}Private\u{201D} and the note under it? This can't be undone.");
-    for tool in ["read_note", "list_notes", "search", "view_image"] {
-        assert_eq!(p(tool, json!({ "id_or_slug": id(l.scales), "query": "x" })).effect, Effect::Read, "{tool}");
+    for tool in ["read_note", "list_notes", "search", "view_image", "practice_history"] {
+        assert_eq!(p(tool, json!({ "id_or_slug": id(l.scales), "note": id(l.scales), "query": "x" })).effect, Effect::Read, "{tool}");
     }
 }
 
@@ -254,7 +254,7 @@ fn list_commands_shows_only_what_the_ai_may_run() {
     let list: Vec<Value> = serde_json::from_str(parts[0]["text"].as_str().unwrap()).unwrap();
     let ids: Vec<&str> = list.iter().map(|c| c["id"].as_str().unwrap()).collect();
     assert!(ids.contains(&"note.new") && ids.contains(&"tab.next") && ids.contains(&"search.open"));
-    for never in ["window.close", "window.new", "app.settings", "ai.provider", "live.toggle", "editor.vim", "ai.undo", "study.session"] {
+    for never in ["window.close", "window.new", "app.settings", "ai.provider", "live.toggle", "editor.vim", "ai.undo"] {
         assert!(!ids.contains(&never), "{never}");
     }
     let go = list.iter().find(|c| c["id"] == "tab.go").unwrap();
@@ -461,7 +461,7 @@ fn a_picture_the_ai_writes_is_kept_only_if_its_in_the_library() {
         for tool in ["write_note", "append_to_note", "insert_after_block", "replace_block", "create_note"] {
             let mut l = library();
             let block = l.lib.get(l.scales).unwrap().blocks[0].id.0;
-            let args = json!({ "id_or_slug": id(l.scales), "markdown": md, "block": block, "title": "New" });
+            let args = writing(tool, &id(l.scales), block, &md);
             run(&mut l, Trust::EditsAllowed, tool, args, Asked::No).unwrap();
             let note = if tool == "create_note" { *l.lib.roots().iter().find(|&&r| r != l.piano).unwrap() } else { l.scales };
             let (pics, links) = shown(&l.lib, note);
@@ -531,6 +531,15 @@ fn words_hidden_in_a_recording_survive_the_ai() {
     }
 }
 
+/// The call that puts `md` in with `tool`, with that tool's own fields.
+fn writing(tool: &str, note: &str, block: u64, md: &str) -> Value {
+    match tool {
+        "create_note" => json!({ "title": "New", "markdown": md }),
+        "write_note" | "append_to_note" => json!({ "id_or_slug": note, "markdown": md }),
+        _ => json!({ "id_or_slug": note, "block": block, "markdown": md }),
+    }
+}
+
 /// A recording the AI writes that isn't in that note stays text: it could
 /// name any file on this Mac. Also the second time round.
 #[test]
@@ -540,7 +549,7 @@ fn a_recording_the_ai_makes_up_stays_text() {
     for tool in ["write_note", "append_to_note", "insert_after_block", "replace_block", "create_note"] {
         let mut l = library();
         let block = l.lib.get(l.scales).unwrap().blocks[0].id.0;
-        let args = json!({ "id_or_slug": id(l.scales), "markdown": format!("Text.\n\n{line}\n\n- item\n\n  {line}"), "block": block, "title": "New" });
+        let args = writing(tool, &id(l.scales), block, &format!("Text.\n\n{line}\n\n- item\n\n  {line}"));
         run(&mut l, Trust::EditsAllowed, tool, args, Asked::No).unwrap();
         let note = if tool == "create_note" { *l.lib.roots().iter().find(|&&r| r != l.piano).unwrap() } else { l.scales };
         let doc = l.lib.get(note).unwrap().clone();

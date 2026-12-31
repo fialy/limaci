@@ -257,6 +257,23 @@ impl Attachments {
         Ok(n)
     }
 
+    /// A file checked before, with its own copy at `from`, in the list
+    /// again (`waiting`): its new number.
+    pub(crate) fn adopt(&mut self, name: &str, kind: Kind, size: u64, pages: Option<u32>, from_note: Option<DocId>, from: &Path) -> Result<usize, String> {
+        let n = self.last + 1;
+        let copy = self.dir.join(n.to_string());
+        crate::waiting::link(from, &copy).map_err(|_| CANT_OPEN)?;
+        self.last = n;
+        self.files.push(Handed { n, name: clean_name(name), kind, size, pages, from_note, sent: false, copy });
+        Ok(n)
+    }
+
+    /// Files `ns` count as sent, or not: they stay out of a message that
+    /// isn't theirs.
+    pub(crate) fn set_sent(&mut self, ns: &[usize], sent: bool) {
+        self.files.iter_mut().filter(|f| ns.contains(&f.n)).for_each(|f| f.sent = sent);
+    }
+
     /// A PDF's page count, from its helper.
     pub fn set_pages(&mut self, n: usize, pages: u32) {
         if let Some(f) = self.files.iter_mut().find(|f| f.n == n) {

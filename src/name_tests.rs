@@ -1,5 +1,6 @@
-//! The app's visible name is Robora (robora-rename.md). The old name may
-//! stay only where users don't see it; each kind is listed here, with why.
+//! The app's visible name is Limaci (owner, 2026-12-28; Robora before it,
+//! learning-skills-app before that). An old name may stay only where users
+//! don't see it; each kind is listed here, with why.
 
 /// What may still say the old name.
 const KEPT: &[(&str, &str)] = &[
@@ -10,15 +11,19 @@ const KEPT: &[(&str, &str)] = &[
     ("mcp__learning-skills-app__", "the MCP tool prefix, from that key"),
     ("OUR_SERVER: &str = \"learning-skills-app\"", "that key again, as Claude Code's init names the server (claude_health)"),
     ("--allowedTools=mcp__learning-skills-app\"", "an argument to Claude Code: all of that key's tools"),
-    ("\"learning-skills-app/\"", "the User-Agent the update server sees"),
-    ("User-Agent: learning-skills-app/", "the User-Agent, in a test"),
     ("\"learning-skills-app: ", "a message on stderr, its text on its own line"),
     ("learning-skills-app.account", "the Keychain service, which stays"),
     ("learning-skills-app.hub-key", "the hub key's Keychain service (hub-tls.md §1), which stays like the account's"),
+    ("learning-skills-app.openrouter", "the OpenRouter key's Keychain service, and a sandbox run's, like the account's"),
     ("learning-skills-app.sandbox", "the Keychain service of a test run"),
     ("target/debug/learning-skills-app", "the binary's file name, in a test"),
+    ("target/quick/learning-skills-app", "the binary's file name, in a test"),
     ("target/release/learning-skills-app", "the binary's file name, in a test"),
     ("MacOS/learning-skills-app", "the binary's file name, in a test"),
+    ("io.github.fialy.robora", "the old app's ID, which this one looks for at launch"),
+    ("robora://", "the links' scheme, which stays: pack pages and pairing codes hold it"),
+    ("robora-reply-svgs-", "the temporary folders of drawn replies: a copy finds its source by it"),
+    ("Robora test copies", "the folder test copies keep their notes in"),
 ];
 
 fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -47,7 +52,7 @@ fn no_visible_string_has_the_old_name() {
         let text = std::fs::read_to_string(&f).unwrap();
         for (i, line) in text.lines().enumerate() {
             let t = line.trim_start();
-            if t.starts_with("//") || !(line.contains("learning-skills-app") || line.contains("Learning Skills")) {
+            if t.starts_with("//") || !(["learning-skills-app", "Learning Skills", "Robora", "robora"].iter().any(|old| line.contains(old))) {
                 continue;
             }
             if KEPT.iter().any(|(k, _)| line.contains(k)) {
@@ -59,12 +64,39 @@ fn no_visible_string_has_the_old_name() {
     assert!(found.is_empty(), "the old name, where users see it:\n{}", found.join("\n"));
 }
 
-/// The Mac app's ID (owner, 2026-12-24): one name in the app and in every
-/// script that writes an Info.plist, and the old one nowhere. It may change
-/// again before the first public build (docs/parked/tasks/bundle-id.md).
+/// What keeps its name when the app's visible name changes: his notes,
+/// sign-in, permissions, pairing and links are found by these.
+#[test]
+fn the_new_name_changes_nothing_that_is_looked_up() {
+    assert!(crate::persistence::real_app_dir().ends_with("learning-skills-app"));
+    assert_eq!(crate::keychain::SERVICE, "learning-skills-app.account");
+    assert_eq!(crate::keychain::OPENROUTER_SERVICE, "learning-skills-app.openrouter");
+    assert_eq!(crate::hub_key::SERVICE, "learning-skills-app.hub-key");
+    assert_eq!(crate::claude_health::OUR_SERVER, "learning-skills-app");
+    assert_eq!(crate::APP_ID, "com.limaci.mac");
+    assert_eq!(learning_skills_packs::APP_SCHEME, "robora");
+    assert_eq!(learning_skills_net::SERVICE_TYPE, "_lskills._tcp.local.");
+    let copies = crate::sandbox::copys_folder("x", std::path::Path::new("/nowhere/learning-skills-app")).unwrap();
+    assert!(copies.ends_with("Robora test copies/x"), "{}", copies.display());
+}
+
+/// The iPhone knows a newer version's library by the store's words, both
+/// built into one app: what it looks for is in what the store says.
+/// (`ios/` isn't in the public repository.)
+#[test]
+fn the_iphone_looks_for_the_words_the_store_says() {
+    let swift = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("ios/LearningSkills/LearningSkillsApp.swift");
+    let Ok(swift) = std::fs::read_to_string(swift) else { return };
+    let looked_for = swift.split("error.contains(\"").nth(1).and_then(|s| s.split('"').next()).expect("LibraryError.isNewer");
+    assert!(learning_skills_store::format::NEWER.contains(looked_for), "{looked_for}");
+}
+
+/// The Mac app's ID (owner, 2026-12-29): one name in the app and in every
+/// script that writes an Info.plist, and the first one nowhere. It never
+/// changes again (docs/parked/tasks/bundle-id.md).
 #[test]
 fn the_app_id_is_one_name_in_the_app_and_its_scripts() {
-    const ID: &str = "io.github.fialy.robora";
+    const ID: &str = "com.limaci.mac";
     assert_eq!(crate::APP_ID, ID);
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let script = |name: &str| std::fs::read_to_string(root.join("scripts").join(name)).unwrap();

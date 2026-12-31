@@ -176,6 +176,19 @@ pub fn text_width(text: &str, semibold: bool, size: f32, cx: &App) -> f32 {
     w
 }
 
+/// `title` cut to `room`, "\u{2026}" at its end. Its box is as wide as these
+/// words, so "/" is as far from a cut name as from a whole one.
+fn cut_to(title: &str, room: f32, semibold: bool, size: f32, cx: &App) -> String {
+    let ends: Vec<usize> = title.char_indices().map(|(i, _)| i).collect();
+    let cut = |n: usize| format!("{}\u{2026}", title[..ends.get(n).copied().unwrap_or(title.len())].trim_end());
+    let (mut lo, mut hi) = (0, ends.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if text_width(&cut(mid), semibold, size, cx) <= room { lo = mid } else { hi = mid - 1 }
+    }
+    cut(lo)
+}
+
 /// A chain's titles, as the sidebar shows them.
 pub fn titles(ws: &Workspace, chain: &[DocId], cx: &App) -> Vec<String> {
     chain
@@ -246,10 +259,12 @@ pub fn crumbs(ws: &Workspace, cx: &mut Context<Workspace>) -> Div {
                     .text_ellipsis()
                     .rounded(px(crate::design::shape::radius_small()))
                     .text_size(px(crate::design::shape::ui_text()))
-                    // Cut: as wide as it was given, the whole name on hover.
-                    .when(cut, |d| d.w(px(w + PAD)).tip_keeping_name(title.clone(), None));
+                    // Cut: the whole name on hover.
+                    .when(cut, |d| d.max_w(px(w + PAD)).tip_keeping_name(title.clone(), None));
                 // Right-click and Control-click: the crumb's menu.
                 let seg = crate::context_menu::on_row(seg, crate::sidebar::RowKey::Crumb(id), cx);
+                let mark = if crate::ai_lock_ui::badge(ws, id).is_some() { MARK_W } else { 0. };
+                let title = if cut { cut_to(&title, w - mark, is_last, crate::design::shape::ui_text(), cx) } else { title };
                 let label = crate::ai_lock_ui::row_title(ws, id, title);
                 // Tests tell a cut name by its label.
                 let label = if cut { div().min_w_0().overflow_hidden().text_ellipsis().debug_selector(move || format!("crumb-cut-{}", id.0)).child(label).into_any_element() } else { label };
@@ -327,7 +342,7 @@ fn more_list(ws: &Workspace, hidden: &[DocId], titles: &[String], cx: &mut Conte
 /// list row's icon.
 fn lock_icon(ws: &Workspace, id: DocId) -> Option<&'static str> {
     crate::ai_lock_ui::badge(ws, id)?;
-    Some(if crate::quiz::locked(id) { "lock" } else { "pencil-off" })
+    Some(if crate::quiz::locked(id) { "lock" } else { "snail-off" })
 }
 
 #[cfg(test)]

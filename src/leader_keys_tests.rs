@@ -1,10 +1,9 @@
 //! Vim's leader in the app (vim-leader-keys.md, step 1): Space in Normal
-//! mode waits `LEADER_TIMEOUT` for the next key, through GPUI's test
-//! clock; a finished sequence does its table row's command.
+//! mode waits for the next key, however long, and after a pause lists them
+//! (`editor::leader_list`), through GPUI's test clock; a finished sequence does its table row's command.
 
 use crate::app::Workspace;
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use learning_skills_core::editor::vim::LEADER_TIMEOUT;
 use learning_skills_core::{Block, BlockId, BlockKind, DocId, Pos, RichText, Sel};
 use std::time::Duration;
 
@@ -53,45 +52,210 @@ fn wait(ms: u64, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-/// A Space with nothing after it waits, then is Vim's step right.
-#[gpui::test]
-fn a_lone_space_steps_right_when_the_leader_gives_up(cx: &mut TestAppContext) {
-    let (_dir, ws, _, cx) = open(cx, "leader-lone-space");
-    assert_eq!(LEADER_TIMEOUT, Duration::from_millis(300));
-    cx.simulate_keystrokes("space");
-    wait(290, cx);
-    assert_eq!(caret(&ws, cx), 0, "still waiting for a leader key");
-    wait(20, cx);
-    assert_eq!(caret(&ws, cx), 1, "a step right");
-    assert!(ws.read_with(cx, |ws, cx| ws.editor.read(cx).vim.pending().is_empty()));
+fn typed(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
+    ws.read_with(cx, |ws, cx| ws.editor.read(cx).vim.leader_typed().map(str::to_string))
 }
 
-/// Each key restarts the wait: Space, z, c a little apart, all within the
-/// wait of the key before, is `␣zc`, a new note under this one.
+/// The list's keys, if it shows.
+fn listed(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<Vec<String>> {
+    let rows = ws.read_with(cx, |ws, cx| ws.editor.read(cx).leader_rows());
+    assert_eq!(rows.is_some(), cx.debug_bounds("leader-list").is_some(), "drawn as it says");
+    rows.map(|r| r.into_iter().map(|(keys, _)| keys).collect())
+}
+
+fn text(ws: &Entity<Workspace>, a: DocId, cx: &mut VisualTestContext) -> String {
+    ws.read_with(cx, |ws, cx| ws.lib(cx).get(a).unwrap().blocks[0].text.text.clone())
+}
+
+/// However long between them, Space z c is `␣zc`: a new note under this one.
 #[gpui::test]
-fn each_key_restarts_the_leaders_wait(cx: &mut TestAppContext) {
-    let (_dir, ws, a, cx) = open(cx, "leader-restarts");
+fn a_sequence_finished_after_a_long_pause_still_runs(cx: &mut TestAppContext) {
+    let (_dir, ws, a, cx) = open(cx, "leader-slow");
     cx.simulate_keystrokes("space");
-    wait(200, cx);
+    wait(20_000, cx);
+    assert_eq!((caret(&ws, cx), typed(&ws, cx).as_deref()), (0, Some("")), "no step right");
     cx.simulate_keystrokes("z");
-    wait(200, cx);
+    wait(20_000, cx);
     cx.simulate_keystrokes("c");
     cx.run_until_parked();
     assert_eq!(ws.read_with(cx, |ws, cx| ws.lib(cx).children(a).len()), 1, "a child of A was made");
-    assert_eq!(ws.read_with(cx, |ws, cx| ws.lib(cx).get(a).unwrap().blocks[0].text.text.clone()), "SYNC TEST", "A untouched on the way");
+    assert_eq!(text(&ws, a, cx), "SYNC TEST", "A untouched on the way");
 }
 
-/// Too slow: Space, then `z` after the wait, is a step right and then
-/// Vim's own `z` waiting for `zz` / `zt`.
+/// A slow ␣zD asks to delete the note. It was: `D` after the time ran out
+/// deleted the rest of the line.
 #[gpui::test]
-fn a_key_after_the_wait_is_vims_own(cx: &mut TestAppContext) {
-    let (_dir, ws, a, cx) = open(cx, "leader-too-slow");
-    cx.simulate_keystrokes("space");
-    wait(400, cx);
-    cx.simulate_keystrokes("z c");
+fn a_slow_space_z_d_asks_and_never_deletes_text(cx: &mut TestAppContext) {
+    let (_dir, ws, a, cx) = open(cx, "leader-slow-delete");
+    for k in ["space", "z", "shift-d"] {
+        wait(2_000, cx);
+        cx.simulate_keystrokes(k);
+    }
     cx.run_until_parked();
-    assert_eq!(caret(&ws, cx), 1);
-    assert_eq!(ws.read_with(cx, |ws, cx| ws.lib(cx).children(a).len()), 0, "no child made");
+    assert!(cx.has_pending_prompt(), "it asks");
+    assert_eq!(text(&ws, a, cx), "SYNC TEST");
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(text(&ws, a, cx), "SYNC TEST");
+}
+
+/// The list shows after 200 ms without a key, so not to a fast typist; it
+/// narrows with each key, Backspace widens it again, Escape ends it, and
+/// the note keeps the keys throughout.
+#[gpui::test]
+fn the_next_keys_show_after_a_pause(cx: &mut TestAppContext) {
+    let (_dir, ws, a, cx) = open(cx, "leader-list");
+    for k in ["space", "z", "k"] {
+        cx.simulate_keystrokes(k);
+        wait(190, cx);
+        assert_eq!(listed(&ws, cx), None, "typing on: never");
+    }
+    wait(400, cx);
+    assert_eq!(listed(&ws, cx), None, "nor after it ran");
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    cx.simulate_keystrokes("space");
+    wait(190, cx);
+    assert_eq!(listed(&ws, cx), None);
+    wait(20, cx);
+    let first = listed(&ws, cx).expect("the list");
+    assert!(first.contains(&"e".into()) && first.contains(&"z".into()) && first.contains(&"\u{2423}".into()), "{first:?}");
+    let has_keys = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.update_in(cx, |ws, window, cx| ws.editor.read(cx).focus.is_focused(window));
+    assert!(has_keys(&ws, cx), "the note keeps the keys");
+    cx.simulate_keystrokes("z");
+    cx.run_until_parked();
+    let z = listed(&ws, cx).expect("at once, once it shows");
+    assert!(z.contains(&"D".into()) && !z.contains(&"e".into()), "{z:?}");
+    cx.simulate_keystrokes("backspace");
+    cx.run_until_parked();
+    assert_eq!(listed(&ws, cx), Some(first));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!((listed(&ws, cx), typed(&ws, cx)), (None, None));
+    assert!(has_keys(&ws, cx));
+    assert_eq!((caret(&ws, cx), text(&ws, a, cx)), (0, "SYNC TEST".into()));
+    // The next one waits its own 200 ms.
+    cx.simulate_keystrokes("space");
+    wait(190, cx);
+    assert_eq!(listed(&ws, cx), None);
+}
+
+/// The list is clear of the cursor's line, wherever that is.
+#[gpui::test]
+fn the_list_is_off_the_cursors_line(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, "leader-line");
+    ws.update(cx, |ws, cx| {
+        ws.editor.update(cx, |ed, cx| {
+            ed.core.doc.blocks = (0..60).map(|i| {
+                let mut b = Block::new(BlockId(600 + i), BlockKind::Text);
+                b.text = RichText::plain("SYNC TEST line");
+                b
+            }).collect();
+            ed.core.sel = Some(Sel::caret(Pos { block: BlockId(600), offset: 0 }));
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    for _ in 0..12 {
+        cx.simulate_keystrokes("3 j space");
+        wait(210, cx);
+        let card = cx.debug_bounds("leader-list").expect("the list");
+        let line = ws.read_with(cx, |ws, cx| ws.editor.read(cx).cursor_line()).expect("the cursor");
+        assert!(card.bottom() <= line.top() || card.top() >= line.bottom(), "{card:?} over {line:?}");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+    // Scrolled under the card: it's placed again.
+    cx.simulate_keystrokes("space");
+    wait(210, cx);
+    for dy in [-40., -40., -40., 40., 40., 40., 40., 40., 40.] {
+        cx.simulate_event(gpui::ScrollEvent { position: gpui::point(gpui::px(500.), gpui::px(300.)), delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))), ..Default::default() });
+        wait(500, cx);
+        let card = cx.debug_bounds("leader-list").expect("the list");
+        if let Some(line) = ws.read_with(cx, |ws, cx| ws.editor.read(cx).cursor_line()) {
+            assert!(card.bottom() <= line.top() || card.top() >= line.bottom(), "{card:?} over {line:?}, scrolled {dy}");
+        }
+    }
+    // The window made shorter in one step, the cursor's line where it was.
+    cx.simulate_keystrokes("escape g g space");
+    wait(210, cx);
+    let line = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.editor.read(cx).cursor_line()).expect("the cursor");
+    let (before, was) = (line(cx), cx.debug_bounds("leader-list").expect("the list"));
+    let size = cx.update(|window, _| window.viewport_size());
+    let short = was.bottom() - gpui::px(60.);
+    cx.simulate_resize(gpui::size(size.width, short));
+    wait(500, cx);
+    assert_eq!(line(cx), before, "the line stayed");
+    let card = cx.debug_bounds("leader-list").expect("the list");
+    assert!(card.bottom() <= short, "{card:?} below a window {short:?} high");
+}
+
+/// A click (in the note, or on something that takes no keys), the keys
+/// going elsewhere, another app, another note, Vim turned off and on:
+/// each ends the sequence, and `D` after it finishes nothing.
+#[gpui::test]
+fn what_else_ends_a_sequence(cx: &mut TestAppContext) {
+    let (_dir, ws, a, cx) = open(cx, "leader-ends");
+    let b = ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| sh.library.create_note("SYNC TEST B", None).unwrap()));
+    type End = fn(&Entity<Workspace>, DocId, &mut VisualTestContext);
+    let press = |at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| cx.simulate_mouse_down(at, gpui::MouseButton::Left, gpui::Modifiers::default());
+    let ends: &[(&str, End)] = &[
+        ("the keys to the sidebar", |_, _, cx| cx.simulate_keystrokes("cmd-alt-l")),
+        ("search", |_, _, cx| cx.simulate_keystrokes("cmd-k")),
+        ("another app", |_, _, cx| cx.deactivate_window()),
+        ("another note", |ws, b, cx| ws.update_in(cx, |ws, window, cx| ws.open(b, window, cx))),
+        ("Vim off and on", |_, _, cx| {
+            cx.dispatch_action(crate::editor::vim::ToggleVim);
+            cx.dispatch_action(crate::editor::vim::ToggleVim);
+        }),
+    ];
+    for shown in [false, true] {
+        for (what, end) in ends {
+            ws.update_in(cx, |ws, window, cx| {
+                window.activate_window();
+                if ws.search.open {
+                    crate::search_overlay::close_search(ws, window, cx);
+                }
+                ws.open(a, window, cx);
+                ws.refocus_editor(window, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("space z");
+            if shown {
+                wait(300, cx);
+            }
+            assert_eq!(typed(&ws, cx).as_deref(), Some("z"), "{what}");
+            end(&ws, b, cx);
+            cx.run_until_parked();
+            assert_eq!((typed(&ws, cx), listed(&ws, cx)), (None, None), "{what}");
+        }
+        for at in [gpui::point(gpui::px(500.), gpui::px(300.)), gpui::point(gpui::px(3.), gpui::px(500.))] {
+            ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("space z");
+            wait(if shown { 300 } else { 0 }, cx);
+            assert_eq!(typed(&ws, cx).as_deref(), Some("z"));
+            press(at, cx);
+            cx.run_until_parked();
+            assert_eq!((typed(&ws, cx), listed(&ws, cx)), (None, None), "a click at {at:?}");
+            cx.simulate_mouse_up(at, gpui::MouseButton::Left, gpui::Modifiers::default());
+        }
+    }
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(text(&ws, a, cx), "SYNC TEST");
+}
+
+/// In Visual, Escape ends the sequence and keeps the selection; a second
+/// one leaves Visual.
+#[gpui::test]
+fn escape_in_visual_ends_only_the_sequence(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, "leader-visual");
+    let visual = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.editor.read(cx).vim.is_visual());
+    cx.simulate_keystrokes("v l space escape");
+    cx.run_until_parked();
+    assert_eq!((typed(&ws, cx), visual(cx)), (None, true));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!visual(cx));
 }
 
 /// A row that runs one of the app's commands runs it from the catalog, as
@@ -369,4 +533,22 @@ fn space_q_closes_the_tab_but_never_the_window(cx: &mut TestAppContext) {
         ws.read_with(cx, |ws, cx| ws.editor.read(cx).notice.clone()).as_deref(),
         Some("The last tab stays open: \u{2318}W closes the window")
     );
+}
+
+/// ⇧⌘J, one slip from ⌘J, no longer switches Vim (owner, 2026-12-24); the
+/// command, as Settings, still does.
+#[gpui::test]
+fn shift_cmd_j_leaves_vim_as_it_is(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open(cx, "leader-no-vim-key");
+    let vim = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.editor.read(cx).vim.on);
+    assert!(vim(cx));
+    cx.simulate_keystrokes("cmd-shift-j");
+    cx.run_until_parked();
+    assert!(vim(cx), "on stays on");
+    cx.dispatch_action(crate::editor::vim::ToggleVim);
+    cx.run_until_parked();
+    assert!(!vim(cx), "the command switches it");
+    cx.simulate_keystrokes("cmd-shift-j");
+    cx.run_until_parked();
+    assert!(!vim(cx), "off stays off");
 }

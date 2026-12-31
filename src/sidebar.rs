@@ -3,12 +3,12 @@
 //! fixed 20pt icon column, then 9pt, then the title, so titles line up at
 //! every depth (14pt per level). Hover and selection are subtle washes
 //! (`color::sidebar_*`). The sidebar has no background, border or shadow
-//! of its own: the note's left edge shades over it (`shadow::plane`).
+//! of its own: the note's sheet stands beside it (`shadow::page`).
 //!
 //! The row list is still virtualized via `uniform_list` so 1,600+ docs
 //! stay smooth. Collapsed docs skip their children in `flat_rows`.
 
-use crate::app::{SIDEBAR_MAX_W, SIDEBAR_MIN_W, Workspace};
+use crate::app::Workspace;
 use crate::design::menu::{self, MenuItem, MenuSeparator, Popover};
 use crate::design::tooltip::Tipped;
 use crate::design::{Pointer, color, icon};
@@ -29,13 +29,13 @@ pub(crate) const ROW_R: f32 = 9.;
 pub(crate) const INDENT_UNIT: f32 = 14.;
 /// A row's left padding at depth 0 (before its icon column).
 pub(crate) const ROW_PAD: f32 = 6.;
-/// The icon column, then the gap before the title.
-pub(crate) const ICON_BOX: f32 = 20.;
 /// A doc row's chevron column (before the icon), its hover square, and the
 /// chevron in it.
 pub(crate) const CHEVRON_BOX: f32 = 16.;
 const CHEVRON_ICON: f32 = 12.;
 pub(crate) const ICON_GAP: f32 = 9.;
+/// A note's title after its chevron: no picture between them.
+pub(crate) const TITLE_GAP: f32 = 4.;
 /// Lucide's 2pt strokes read heavy at 18pt next to 13pt text: 16.
 pub(crate) const ROW_ICON: f32 = 16.;
 pub(crate) const TEXT: f32 = 13.;
@@ -89,8 +89,6 @@ pub enum RowKey {
     /// A saved chat in the AI panel: its header's ⋯ and title, and a row
     /// of its history.
     PanelChat(i64),
-    /// An earlier study session in the Study tab.
-    Session(i64),
     /// The account chip at the foot of the sidebar.
     Account,
     /// A tab, by its note (right-click only: no ⋯).
@@ -111,7 +109,6 @@ impl RowKey {
             RowKey::Doc(id, _) => ("row-menu", id.0 as usize),
             RowKey::Chat(id) => ("chat-menu", id as usize),
             RowKey::PanelChat(id) => ("panel-chat-menu", id as usize),
-            RowKey::Session(id) => ("session-menu", id as usize),
             RowKey::Account => ("account-chip", 0),
             RowKey::Tab(id) => ("tab-menu", id.0 as usize),
             RowKey::NotesSpace => ("space-menu", 0),
@@ -144,19 +141,19 @@ pub enum SidebarTab {
     #[default]
     Notes,
     Chats,
-    Study,
 }
 
 impl SidebarTab {
-    const ALL: [SidebarTab; 3] = [SidebarTab::Notes, SidebarTab::Chats, SidebarTab::Study];
+    const ALL: [SidebarTab; 2] = [SidebarTab::Notes, SidebarTab::Chats];
 
     pub fn to_meta(self) -> &'static str {
         match self {
             SidebarTab::Notes => "notes",
             SidebarTab::Chats => "chats",
-            SidebarTab::Study => "study",
         }
     }
+    /// ("study", kept by a version with study sessions, is none of them:
+    /// Notes.)
     pub fn from_meta(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|t| t.to_meta() == s)
     }
@@ -164,14 +161,12 @@ impl SidebarTab {
         match self {
             SidebarTab::Notes => "Notes",
             SidebarTab::Chats => "Chats",
-            SidebarTab::Study => "Study",
         }
     }
     fn icon(self) -> &'static str {
         match self {
             SidebarTab::Notes => "file-text",
             SidebarTab::Chats => "message-circle",
-            SidebarTab::Study => "graduation-cap",
         }
     }
 }
@@ -187,11 +182,10 @@ const TAB_ICON_GAP: f32 = 6.;
 const TAB_SPACING: f32 = 2.;
 
 pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let width = ws.sidebar_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+    let width = ws.sidebar_w();
     let body = match ws.sidebar_tab {
         SidebarTab::Notes => notes_tab(ws, cx),
         SidebarTab::Chats => chats_tab(ws, window, cx),
-        SidebarTab::Study => crate::study::sidebar_list(ws, window, cx),
     };
 
     div()
@@ -211,12 +205,14 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
                 .child(div().flex_1().min_h_0().flex().flex_col().child(body))
                 .child(footer(ws, cx)),
         )
-        .child(crate::divider::handle(crate::divider::Side::Left, ws, cx))
+        // Over the note, its divider is its own, on its edge; else the row of
+        // panels has it (`divider::all`).
+        .when(ws.sidebar_over(), |d| d.child(crate::divider::handle(crate::divider::Side::Left, crate::divider::At::Left(width), ws, cx)))
 }
 
-/// Notes, Chats, Study: one tight group in the middle. The selected one
-/// is a pill with its icon and name; the others are 28pt icon squares,
-/// named in a tooltip.
+/// Notes, Chats: one tight group, from the search field's left edge. The
+/// selected one is a pill with its icon and name; the other is a 28pt icon
+/// square, named in a tooltip.
 fn tab_switcher(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     div()
         .flex_none()
@@ -224,20 +220,9 @@ fn tab_switcher(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
         .mb(px(8.))
         .flex()
         .items_center()
-        .justify_center()
         .gap(px(TAB_SPACING))
         .children(SidebarTab::ALL.into_iter().enumerate().map(|(i, tab)| {
             let selected = ws.sidebar_tab == tab;
-            // Study, during a session: a dot on its icon (green running,
-            // amber paused) and the clock in its tooltip.
-            let session = (tab == SidebarTab::Study)
-                .then(|| ws.sh(cx).active_session.as_ref())
-                .flatten()
-                .map(|a| (a.paused_at.is_none(), a.elapsed(crate::persistence::now())));
-            let tip: SharedString = match session {
-                Some((running, secs)) => study_tip(running, secs).into(),
-                None => tab.label().into(),
-            };
             div()
                 .id(("sidebar-tab", i))
                 .flex_none()
@@ -246,22 +231,7 @@ fn tab_switcher(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                 .items_center()
                 .rounded(px(TAB_R))
                 .cursor_control()
-                .child(
-                    div()
-                        .flex_none()
-                        .relative()
-                        .flex()
-                        .child(icon(tab.icon(), TAB_ICON, color::sidebar_text()))
-                        .children(session.map(|(running, _)| {
-                            div()
-                                .absolute()
-                                .top(px(-1.))
-                                .right(px(-2.))
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(crate::study::status_color(running))
-                        })),
-                )
+                .child(icon(tab.icon(), TAB_ICON, color::sidebar_text()))
                 .map(|d| {
                     if selected {
                         d.px(px(TAB_PAD))
@@ -278,7 +248,7 @@ fn tab_switcher(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                         d.w(px(TAB_H))
                             .justify_center()
                             .hover(|s| s.bg(color::sidebar_hover()))
-                            .tip(tip, None)
+                            .tip(tab.label(), None)
                     }
                 })
                 .on_click(cx.listener(move |ws, _, _, cx| ws.set_sidebar_tab(tab, cx)))
@@ -316,7 +286,8 @@ pub(crate) fn placeholder(text: [SharedString; 2]) -> AnyElement {
 /// too; a release anywhere else cancels it.
 fn notes_tab(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     let flat = std::rc::Rc::new(flat_rows(ws, cx));
-    let total = flat.len();
+    let tops = Tops::of(&flat);
+    let total = tops.slots();
     let pinned = shown_pinned(ws, cx);
     let tab = div()
         .id("notes-tab")
@@ -332,10 +303,18 @@ fn notes_tab(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                 "sidebar-rows",
                 total,
                 cx.processor(move |ws, range: std::ops::Range<usize>, _window, cx| {
+                    let first = range.start;
                     range
-                        .map(|i| {
-                            let (id, depth, has_children) = flat[i];
-                            row_slot(doc_row(ws, id, Slot::Tree, depth, has_children, cx))
+                        .map(|slot| {
+                            let rows: Vec<AnyElement> = tops
+                                .in_slot(slot, slot == first)
+                                .map(|i| {
+                                    let (id, depth, has_children) = flat[i];
+                                    let row = row_slot(doc_row(ws, id, Slot::Tree, depth, has_children, cx));
+                                    div().absolute().top(px(tops.top(i) - slot as f32 * PITCH)).left_0().right_0().child(row).into_any_element()
+                                })
+                                .collect();
+                            div().relative().w_full().h(px(PITCH)).children(rows)
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -351,6 +330,80 @@ fn notes_tab(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
     // Right-click below the rows (a row's own menu stops it first).
     let tab = crate::context_menu::on_row(tab, RowKey::NotesSpace, cx);
     crate::tree_drag::track(tab, cx).into_any_element()
+}
+
+/// The room above each top-level note after the first, besides a row's own.
+pub(crate) const SKILL_GAP: f32 = 8.;
+
+/// Where the tree's rows are down its list. `uniform_list` draws slots of
+/// `PITCH`; the rows stand in them, each further down by the gaps above it.
+/// Two rows never start in one slot.
+pub(crate) struct Tops(Vec<f32>);
+
+impl Tops {
+    pub(crate) fn of(rows: &[(DocId, usize, bool)]) -> Self {
+        let mut gaps = 0.;
+        Tops(rows.iter().enumerate().map(|(i, r)| {
+            if i > 0 && r.1 == 0 {
+                gaps += SKILL_GAP;
+            }
+            i as f32 * PITCH + gaps
+        }).collect())
+    }
+
+    pub(crate) fn top(&self, row: usize) -> f32 {
+        self.0.get(row).copied().unwrap_or_else(|| self.0.last().map_or(0., |t| t + PITCH))
+    }
+
+    fn slots(&self) -> usize {
+        self.0.last().map_or(0, |t| ((t + PITCH) / PITCH).ceil() as usize)
+    }
+
+    /// The rows drawn in `slot`: the one that starts there; in the first
+    /// slot drawn, the one that ends there too.
+    fn in_slot(&self, slot: usize, first: bool) -> std::ops::Range<usize> {
+        let from = |s: usize| self.0.partition_point(|&t| t < s as f32 * PITCH);
+        let start = from(slot);
+        let ends_here = first && start > 0 && self.0[start - 1] + PITCH > slot as f32 * PITCH;
+        start - usize::from(ends_here)..from(slot + 1)
+    }
+
+    /// `y` down the list as if the rows had no gaps: one in a gap is at its
+    /// next row's top.
+    pub(crate) fn even(&self, y: f32) -> f32 {
+        let i = self.0.partition_point(|&t| t <= y);
+        if i == 0 {
+            return y;
+        }
+        let in_row = y - self.0[i - 1];
+        (i - 1) as f32 * PITCH + if i < self.0.len() { in_row.min(PITCH) } else { in_row }
+    }
+
+    /// The line of a drop before row `gap`, at `depth`: at the end of what
+    /// it goes in, or right above the next top-level note.
+    pub(crate) fn line(&self, gap: usize, depth: usize) -> f32 {
+        let y = if depth > 0 && gap > 0 { self.top(gap - 1) + PITCH } else { self.top(gap) };
+        y - ROW_GAP / 2.
+    }
+}
+
+impl Workspace {
+    /// Row `i` of the tree in view, the nearest way.
+    pub(crate) fn reveal_tree_row(&self, rows: &[(DocId, usize, bool)], i: usize) {
+        let y = Tops::of(rows).top(i);
+        let list = self.sidebar_list_scroll.0.borrow().base_handle.clone();
+        let h = f32::from(list.bounds().size.height);
+        if h <= 0. {
+            // Not laid out yet.
+            self.sidebar_list_scroll.scroll_to_item((y / PITCH) as usize, ScrollStrategy::Nearest);
+            return;
+        }
+        let at = list.offset();
+        let off = f32::from(at.y).min(h - y - PITCH).max(-y).min(0.);
+        if off != f32::from(at.y) {
+            list.set_offset(point(at.x, px(off)));
+        }
+    }
 }
 
 /// One list item: the row inset `SB_X` on both sides, in a box exactly
@@ -513,13 +566,13 @@ fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                 .flex_none()
                 .size(px(24.))
                 .rounded_full()
-                .bg(color::primary())
+                .bg(color::plum())
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(px(crate::design::shape::ui_caption()))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color::primary_foreground())
+                .text_color(color::on_plum())
                 .child(crate::account::initial(name)),
         )
         .child(
@@ -565,8 +618,6 @@ fn footer(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
         .on_click(cx.listener(|ws, _, window, cx| crate::settings_overlay::open_settings(ws, None, window, cx)));
     div()
         .flex_none()
-        .border_t_1()
-        .border_color(color::border())
         .px(px(SB_X))
         .py(px(6.))
         .flex()
@@ -602,17 +653,13 @@ fn account_menu(width: f32, cx: &mut Context<Workspace>) -> Popover {
         )))
         .child(MenuItem::new("account-menu-help", "Get Help").icon("circle-question-mark").on_click(cx.listener(|ws, _, window, cx| {
             close_row_menu(ws, window, cx);
-            if let Some(id) = welcome_note(ws.lib(cx)) {
-                ws.open(id, window, cx);
-            }
+            crate::settings_overlay::open_settings(ws, Some(crate::settings_overlay::Section::Help), window, cx);
         })))
         .child(MenuSeparator::new())
-        .child(MenuItem::new("account-menu-upgrade", "Upgrade").icon("sparkles").hint("Coming with accounts").disabled(true))
         .children(crate::packs_ui::account_items(close_row_menu, cx))
 }
 
-/// Get help's note until there's a help page: the Welcome note, at the
-/// top level.
+/// The Welcome note, at the top level: the Help page has a row to it.
 pub(crate) fn welcome_note(lib: &learning_skills_core::Library) -> Option<DocId> {
     lib.roots().iter().copied().find(|&id| lib.get(id).is_some_and(|d| d.title.text == "Welcome"))
 }
@@ -629,7 +676,7 @@ fn search_bar(cx: &mut Context<Workspace>) -> AnyElement {
         .items_center()
         .gap(px(8.))
         .rounded(px(crate::design::shape::radius()))
-        .bg(color::field())
+        .bg(color::sidebar_search())
         .border_1()
         .border_color(color::field_edge(color::border()))
         .text_size(px(crate::design::shape::ui_text()))
@@ -650,7 +697,7 @@ fn search_bar(cx: &mut Context<Workspace>) -> AnyElement {
                 .px(px(5.))
                 .py(px(1.))
                 .rounded(px(crate::design::shape::radius_small()))
-                .bg(color::sidebar_selected())
+                .bg(crate::theme::window_surface())
                 .text_size(px(10.))
                 .text_color(color::muted_foreground())
                 .child(key)
@@ -710,19 +757,24 @@ pub(crate) fn doc_row(
     // A doc's rename shows in the row it started from (a pinned doc has two).
     let is_renaming = ws.renaming == Some(id) && ws.rename_slot == Some(slot);
     let in_subtree = slot == Slot::Subtree;
+    // A top-level note: what's under it is a step quieter.
+    let skill = slot == Slot::Tree && depth == 0;
     let is_collapsed = if in_subtree { ws.sh(cx).subtree_collapsed.contains(&id) } else { ws.sh(cx).collapsed.contains(&id) };
-    let is_selected = is_current || is_highlighted;
+    // With rows picked, only they are filled, in the plain wash: the open
+    // note's own fill would read as one more of them.
+    let (picking, is_picked) = (ws.picking(slot, cx), ws.is_picked(id, slot, cx));
+    let is_selected = !picking && (is_current || is_highlighted);
     let key = RowKey::Doc(id, slot);
     let menu_open = ws.row_menu.is_some_and(|m| m.row == key);
     let hovered = ws.sidebar_hovered == Some(key);
     let dragging = ws.row_drag.as_ref().is_some_and(|d| d.started);
-    // The subtree panel keeps its own look: no icon, larger muted text,
+    // The subtree panel keeps its own look: larger muted text,
     // tighter corners (`subtree::ROW_*`); the same height and indent step,
     // so a drag measures both panels alike.
     let (pad, title_gap, radius, text) = if in_subtree {
-        (crate::subtree::ROW_PAD, crate::subtree::TITLE_GAP, crate::subtree::ROW_R, crate::subtree::TEXT)
+        (crate::subtree::ROW_PAD, crate::subtree::TITLE_GAP, crate::subtree::ROW_R, crate::design::shape::ui_text())
     } else {
-        (ROW_PAD, ICON_GAP, ROW_R, TEXT)
+        (ROW_PAD, TITLE_GAP, ROW_R, TEXT)
     };
     let indent = pad + depth as f32 * INDENT_UNIT;
 
@@ -752,7 +804,7 @@ pub(crate) fn doc_row(
             .into_any_element()
     };
 
-    // The chevron column, before the icon: right when folded, down when
+    // The chevron column, before the title: right when folded, down when
     // open, for a doc with children; empty for one without, so the titles
     // line up. A press folds that row (⌥: it and everything under it)
     // without opening the doc or starting a row drag.
@@ -784,14 +836,6 @@ pub(crate) fn doc_row(
                     }
                 }))
         });
-    let leading = div()
-        .size(px(ICON_BOX))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(icon("file-text", ROW_ICON, color::sidebar_text()));
-
     // + and ⋯ float over the row's right end, shown on hover (and while
     // this row's menu is open).
     let buttons = div()
@@ -815,7 +859,7 @@ pub(crate) fn doc_row(
         )
         .child(more_button(ws, key, menu_open, cx));
 
-    let being_dragged = ws.row_drag.as_ref().is_some_and(|d| d.started && d.id == id && d.from == slot);
+    let being_dragged = ws.row_drag.as_ref().is_some_and(|d| d.started && d.ids.contains(&id) && d.from == slot);
     div()
         .id(("doc-row", id.0 as usize))
         .debug_selector(move || format!("doc-row-{}", id.0))
@@ -830,14 +874,19 @@ pub(crate) fn doc_row(
         .rounded(px(radius))
         .text_size(px(text))
         .line_height(px(ROW_H))
-        .text_color(match (in_subtree, is_selected) {
+        .text_color(match (in_subtree, is_selected || is_picked || (picking && is_current)) {
             (true, true) => color::foreground(),
             (true, false) => color::muted_foreground(),
             (false, true) => color::sidebar_text_on(),
+            (false, false) if skill => color::sidebar_text_on(),
             (false, false) => color::sidebar_text(),
         })
-        .when(is_selected, |d| d.bg(color::sidebar_selected()))
-        .when(!is_selected && !dragging, |d| {
+        .when(skill, |d| d.font_weight(FontWeight::MEDIUM))
+        .when(is_selected, |d| d.bg(color::sidebar_row_selected()).shadow(crate::design::shadow::open()))
+        .when(is_picked, |d| {
+            d.bg(color::sidebar_selected()).child(div().absolute().size_0().debug_selector(move || format!("row-picked-{}", id.0)))
+        })
+        .when(!is_selected && !is_picked && !dragging, |d| {
             d.hover(move |d| d.bg(if in_subtree { color::accent_hover() } else { color::sidebar_hover() }))
         })
         .cursor_control()
@@ -856,7 +905,6 @@ pub(crate) fn doc_row(
             )
         })
         .child(chevron)
-        .when(!in_subtree, |d| d.child(leading))
         // Which row is under the pointer. GPUI also reports `false` when
         // the pointer leaves the window, and re-checks after the list
         // scrolls under a still pointer (on the next paint).
@@ -886,7 +934,12 @@ pub(crate) fn doc_row(
         // open: the press is theirs.
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |ws, ev: &MouseDownEvent, _, _| ws.arm_row_drag(id, slot, ev.position, depth)),
+            cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                // A press that picks rows drags none.
+                if !ev.modifiers.shift && !(ev.modifiers.platform && ws.picking(slot, cx)) {
+                    ws.arm_row_drag(id, slot, ev.position, depth, cx)
+                }
+            }),
         )
         .child(title_slot)
         // Off while a row drags: the rows passed over stay as they are.
@@ -900,12 +953,22 @@ pub(crate) fn doc_row(
                 return;
             }
             if ws.chat_renaming.is_some()
-                || ws.session_renaming.is_some()
                 || (ws.renaming.is_some() && ws.renaming != Some(id))
             {
                 ws.commit_rename(window, cx);
             }
             ws.row_menu = None;
+            // ⇧-click: the rows from the last one to this; ⌘-click with
+            // rows picked: this one too, or not (`row_select`).
+            if ev.modifiers().shift {
+                ws.pick_to(id, slot, cx);
+                return;
+            }
+            if ev.modifiers().platform && ws.picking(slot, cx) {
+                ws.pick_toggle(id, cx);
+                return;
+            }
+            ws.unpick(cx);
             // A double-click renames it in this row (the first click
             // opened it).
             if ev.click_count() == 2 {
@@ -914,7 +977,7 @@ pub(crate) fn doc_row(
             }
             // A row clicked in the right panel is where its keys come back to.
             if slot == Slot::Subtree {
-                ws.remember_subtree_row(id);
+                ws.remember_subtree_row(id, cx);
             }
             // ⌥-click: in the pane to the right (windows.md §9.5).
             if ev.modifiers().alt {
@@ -930,12 +993,6 @@ pub(crate) fn doc_row(
             ws.open(id, window, cx);
         }))
         .into_any_element()
-}
-
-/// The Study tab's tooltip while a session is on: "Study · running ·
-/// 12:03" (or "paused").
-pub(crate) fn study_tip(running: bool, secs: i64) -> String {
-    format!("Study \u{b7} {} \u{b7} {}", if running { "running" } else { "paused" }, crate::study::fmt_clock(secs))
 }
 
 /// Pinned docs that still exist, in the user's order: the rows the Pinned
@@ -983,9 +1040,10 @@ pub(crate) fn more_button(
                 let menu_h = match key {
                     RowKey::Doc(..) => menu::menu_height(ROW_MENU_ITEMS, ROW_MENU_SEPARATORS),
                     RowKey::Chat(_) | RowKey::PanelChat(_) => menu::menu_height(CHAT_MENU_ITEMS, 0),
-                    RowKey::Session(_) | RowKey::Account | RowKey::Tab(_) | RowKey::NotesSpace | RowKey::Crumb(_) | RowKey::Backlink(..) => menu::menu_height(SHORT_MENU_ITEMS, 0),
+                    RowKey::Account | RowKey::Tab(_) | RowKey::NotesSpace | RowKey::Crumb(_) | RowKey::Backlink(..) => menu::menu_height(SHORT_MENU_ITEMS, 0),
                 };
                 let (pos, corner) = menu::hang(bounds, menu_h, window.viewport_size());
+                ws.menu_of(key, cx);
                 ws.row_menu = Some(RowMenu { row: key, pos, corner });
                 // The menu takes the keys, for Escape.
                 window.focus(&ws.row_menu_focus, cx);
@@ -1016,7 +1074,10 @@ pub(crate) fn row_menu_overlay(ws: &Workspace, cx: &mut Context<Workspace>) -> O
             if !ws.lib(cx).contains(id) {
                 return None;
             }
-            row_menu(ws, id, slot, cx)
+            match ws.picked_with(id, slot, cx) {
+                Some(ids) => crate::row_select::many_menu(ws, ids, slot, cx),
+                None => row_menu(ws, id, slot, cx),
+            }
         }
         RowKey::Chat(id) | RowKey::PanelChat(id) => {
             if !ws.sh(cx).chats.iter().any(|c| c.id == id) {
@@ -1039,21 +1100,21 @@ pub(crate) fn row_menu_overlay(ws: &Workspace, cx: &mut Context<Workspace>) -> O
             }
             backlink_menu(id, block, cx)
         }
-        RowKey::Session(id) => {
-            // Another device's session is read-only here: no menu.
-            if !ws.sh(cx).study.sessions.iter().any(|s| s.id == id) || ws.sh(cx).study.owners.contains_key(&id) {
-                return None;
-            }
-            crate::study::session_menu(id, cx)
-        }
     };
     let menu = menu
         .track_focus(&ws.row_menu_focus)
-        .on_mouse_down_out(cx.listener(|ws, _, window, cx| close_row_menu(ws, window, cx)))
+        .on_mouse_down_out(cx.listener(|ws, ev: &MouseDownEvent, window, cx| {
+            close_row_menu(ws, window, cx);
+            // Away from the lists: the picked rows are let go too.
+            if ![&ws.drop_zones.notes, &ws.drop_zones.subtree].iter().any(|a| a.get().is_some_and(|b| b.contains(&ev.position))) {
+                ws.unpick(cx);
+            }
+        }))
         .on_key_down(cx.listener(|ws, ev: &KeyDownEvent, window, cx| {
             if ev.keystroke.key == "escape" {
                 cx.stop_propagation();
                 close_row_menu(ws, window, cx);
+                ws.keys_to_picks(window, cx);
             }
         }));
     Some(
@@ -1099,7 +1160,7 @@ fn crumb_menu(id: DocId, is_open: bool, cx: &mut Context<Workspace>) -> Popover 
                 ws.open(id, window, cx);
             })))
         })
-        .child(MenuItem::new("crumb-menu-new-tab", "Open in New Tab").icon("plus").on_click(cx.listener(move |ws, _, window, cx| {
+        .child(MenuItem::new("crumb-menu-new-tab", "Open in New Tab").icon("panel-top").on_click(cx.listener(move |ws, _, window, cx| {
             close_row_menu(ws, window, cx);
             ws.open_in_new_tab(id, false, window, cx);
         })))
@@ -1113,7 +1174,7 @@ fn crumb_menu(id: DocId, is_open: bool, cx: &mut Context<Workspace>) -> Popover 
 /// "Copy Link to Note": a link that, pasted into a note, reaches this one
 /// (`links::note_link`).
 fn copy_link_item(item: &'static str, id: DocId, cx: &mut Context<Workspace>) -> MenuItem {
-    MenuItem::new(item, "Copy Link to Note").on_click(cx.listener(move |ws, _, window, cx| {
+    MenuItem::new(item, "Copy Link to Note").icon("link").on_click(cx.listener(move |ws, _, window, cx| {
         close_row_menu(ws, window, cx);
         let Some(link) = learning_skills_core::links::note_link(ws.lib(cx), id) else { return };
         cx.write_to_clipboard(ClipboardItem::new_string(link));
@@ -1128,7 +1189,7 @@ fn backlink_menu(id: DocId, block: learning_skills_core::BlockId, cx: &mut Conte
             close_row_menu(ws, window, cx);
             ws.open_backlink(id, block, window, cx);
         })))
-        .child(MenuItem::new("backlink-menu-new-tab", "Open in New Tab").icon("plus").on_click(cx.listener(move |ws, _, window, cx| {
+        .child(MenuItem::new("backlink-menu-new-tab", "Open in New Tab").icon("panel-top").on_click(cx.listener(move |ws, _, window, cx| {
             close_row_menu(ws, window, cx);
             ws.open_in_new_tab(id, false, window, cx);
         })))
@@ -1145,7 +1206,7 @@ fn row_menu(ws: &Workspace, id: DocId, slot: Slot, cx: &mut Context<Workspace>) 
     Popover::new(("row-menu-pop", id.0 as usize))
         .child(
             MenuItem::new("row-menu-new-tab", "Open in New Tab")
-                .icon("plus")
+                .icon("panel-top")
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     close_row_menu(ws, window, cx);
                     ws.open_in_new_tab(id, false, window, cx);
@@ -1201,7 +1262,7 @@ fn row_menu(ws: &Workspace, id: DocId, slot: Slot, cx: &mut Context<Workspace>) 
         .child(copy_link_item("row-menu-copy-link", id, cx))
         .child(
             MenuItem::new("row-menu-move", "Move to\u{2026}")
-                .icon("folder-input")
+                .icon("corner-down-right")
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     close_row_menu(ws, window, cx);
                     ws.open_move(id, slot, window, cx);
@@ -1277,39 +1338,6 @@ fn row_button(id: (&'static str, usize), icon_name: &'static str) -> Stateful<Di
         .cursor_control()
         .hover(|d| d.bg(color::sidebar_hover()))
         .child(icon(icon_name, BTN_ICON, color::sidebar_chevron()))
-}
-
-/// A row-shaped action (Study's "Start session"): icon in the 20pt
-/// column, then its label; the caller adds the click.
-pub(crate) fn action_row(id: &'static str, icon_name: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .mx(px(SB_X))
-        .h(px(ROW_H))
-        .flex_none()
-        .flex()
-        .items_center()
-        .pl(px(ROW_PAD))
-        .pr(px(8.))
-        .rounded(px(ROW_R))
-        .text_size(px(TEXT))
-        .line_height(px(ROW_H))
-        .text_color(color::sidebar_text())
-        .cursor_control()
-        .hover(|d| {
-            d.bg(color::sidebar_hover())
-                .text_color(color::sidebar_text_on())
-        })
-        .child(
-            div()
-                .size(px(ICON_BOX))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(icon_name, ROW_ICON, color::sidebar_text())),
-        )
-        .child(div().pl(px(ICON_GAP)).child(label))
 }
 
 /// A row's buttons (+, ⋯), shown while the row is hovered or its menu is
@@ -1457,7 +1485,7 @@ fn chat_row(
         } else {
             color::sidebar_text()
         })
-        .when(selected, |d| d.bg(color::sidebar_selected()))
+        .when(selected, |d| d.bg(color::sidebar_row_selected()).shadow(crate::design::shadow::open()))
         .when(!selected, |d| d.hover(|d| d.bg(color::sidebar_hover())))
         .cursor_control()
         // A right press or a Control-click: its menu, at the pointer.
@@ -1481,7 +1509,7 @@ fn chat_row(
             if renaming {
                 return;
             }
-            if ws.renaming.is_some() || ws.chat_renaming.is_some() || ws.session_renaming.is_some() {
+            if ws.renaming.is_some() || ws.chat_renaming.is_some() {
                 ws.commit_rename(window, cx);
             }
             ws.row_menu = None;
@@ -1497,23 +1525,13 @@ fn chat_row(
 
 /// A chat's menu, the same wherever it's opened: Rename, Copy Chat,
 /// Delete…. In the AI panel (`panel`) it's renamed in the header, else in
-/// its row here; and New Chat is in it while the header has no room for
-/// its button.
+/// its row here.
 fn chat_menu(ws: &Workspace, id: i64, panel: bool, cx: &mut Context<Workspace>) -> Popover {
     let (open, busy) = {
         let c = ws.chat.read(cx);
         (c.current_chat == Some(id), c.busy())
     };
-    let new_chat = panel && open && !crate::ai_panel_header::parts(ws, cx).new_chat;
     Popover::new(("chat-menu-pop", id as usize))
-        .when(new_chat, |d| {
-            d.child(MenuItem::new("chat-menu-new", crate::ai_panel_header::NEW_CHAT_LABEL).icon(crate::ai_panel_header::NEW_CHAT_ICON).disabled(busy).on_click(
-                cx.listener(|ws, _, window, cx| {
-                    close_row_menu(ws, window, cx);
-                    ws.new_chat(window, cx);
-                }),
-            ))
-        })
         .child(
             MenuItem::new("chat-menu-rename", "Rename")
                 .icon("pencil")
@@ -1578,7 +1596,7 @@ fn chat_group(days_ago: i64) -> ChatGroup {
 
 /// The local calendar day (days since 1970-01-01, local time) of a Unix
 /// timestamp in seconds.
-fn local_day(t: i64) -> i64 {
+pub(crate) fn local_day(t: i64) -> i64 {
     (t + utc_offset(t)).div_euclid(86_400)
 }
 
@@ -1625,13 +1643,7 @@ pub(crate) fn utc_offset(_t: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatGroup, chat_group, local_day, no_chats, study_tip, utc_offset};
-
-    #[test]
-    fn the_study_tabs_tip_uses_the_one_separator() {
-        assert_eq!(study_tip(true, 723), "Study \u{b7} running \u{b7} 12:03");
-        assert_eq!(study_tip(false, 5), "Study \u{b7} paused \u{b7} 00:05");
-    }
+    use super::{ChatGroup, chat_group, local_day, no_chats, utc_offset};
 
     /// Its key is the one bound to Go to AI Panel, read from the keymap.
     #[gpui::test]
@@ -1673,3 +1685,7 @@ mod tests {
 #[cfg(test)]
 #[path = "copy_link_tests.rs"]
 mod copy_link_tests;
+
+#[cfg(test)]
+#[path = "sidebar_gap_tests.rs"]
+mod gap_tests;

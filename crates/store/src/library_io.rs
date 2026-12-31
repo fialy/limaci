@@ -34,7 +34,7 @@ pub fn load_at(path: &std::path::Path) -> Option<Library> {
 /// order key), whatever order the rows are stored in. A card whose parent
 /// is missing becomes a top-level note.
 pub fn read_library(conn: &Connection) -> rusqlite::Result<Library> {
-    read_with(conn, &mut |_| None)
+    read_with(conn, None)
 }
 
 /// The library as stored, reusing `old`'s blocks for every note not in
@@ -43,23 +43,21 @@ pub fn read_library(conn: &Connection) -> rusqlite::Result<Library> {
 /// read from `cards` as `read_library` does, so moves, deletes and order
 /// come out the same. Only for an `old` with nothing unsaved (`is_clean`):
 /// otherwise its blocks may differ from storage, and it reads everything.
-pub fn read_library_reusing(conn: &Connection, mut old: Library, changed: &std::collections::HashSet<DocId>) -> rusqlite::Result<Library> {
+/// On an error `old` is as it was; on success its blocks have moved to the
+/// library returned.
+pub fn read_library_reusing(conn: &Connection, old: &mut Library, changed: &std::collections::HashSet<DocId>) -> rusqlite::Result<Library> {
     if !old.is_clean() {
         eprintln!("learning-skills: unsaved changes in memory after a sync batch (a save failed?): reading the whole library");
         return read_library(conn);
     }
-    read_with(conn, &mut |id| {
-        if changed.contains(&id) {
-            return None;
-        }
-        old.get(id)?;
-        old.get_mut(id).map(|d| std::mem::take(&mut d.blocks))
-    })
+    read_with(conn, Some((old, changed)))
 }
 
-/// `read_library`, with each note's blocks from `reuse` when it has them
-/// (tidied the same way), else from storage.
-fn read_with(conn: &Connection, reuse: &mut dyn FnMut(DocId) -> Option<Vec<Block>>) -> rusqlite::Result<Library> {
+/// `read_library`, with the blocks of each note `reuse` has, and doesn't
+/// name as changed, taken from it (tidied the same way), else from
+/// storage. Every read comes before the first take, so one that fails
+/// leaves `reuse` whole.
+fn read_with(conn: &Connection, reuse: Option<(&mut Library, &std::collections::HashSet<DocId>)>) -> rusqlite::Result<Library> {
     struct Card {
         id: i64,
         parent: Option<i64>,
@@ -85,6 +83,20 @@ fn read_with(conn: &Connection, reuse: &mut dyn FnMut(DocId) -> Option<Vec<Block
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let mut read: HashMap<i64, Vec<Block>> = HashMap::new();
+    for c in &cards {
+        let id = DocId(c.id as u64);
+        if !reuse.as_ref().is_some_and(|(old, changed)| old.contains(id) && !changed.contains(&id)) {
+            read.insert(c.id, read_doc_blocks(conn, c.id)?);
+        }
+    }
+    let max_used: i64 = conn.query_row(
+        "SELECT max(coalesce((SELECT max(doc_id) FROM blocks), 0), coalesce((SELECT max(from_id) FROM links), 0))",
+        [],
+        |r| r.get(0),
+    )?;
+    // Nothing below fails.
+    let mut old = reuse.map(|(old, _)| old);
     let ids: std::collections::HashSet<i64> = cards.iter().map(|c| c.id).collect();
     let mut kids: HashMap<Option<i64>, Vec<usize>> = HashMap::new();
     for (i, c) in cards.iter().enumerate() {
@@ -134,9 +146,9 @@ fn read_with(conn: &Connection, reuse: &mut dyn FnMut(DocId) -> Option<Vec<Block
                 continue;
             }
         }
-        let mut blocks = match reuse(id) {
+        let mut blocks = match read.remove(&c.id) {
             Some(b) => b,
-            None => read_doc_blocks(conn, c.id)?,
+            None => old.as_mut().and_then(|o| o.get_mut(id)).map(|d| std::mem::take(&mut d.blocks)).unwrap_or_default(),
         };
         // As Markdown would have it, where nothing visible differs (trailing
         // spaces, marks on edge spaces): so Markdown copies, exports and the
@@ -158,11 +170,6 @@ fn read_with(conn: &Connection, reuse: &mut dyn FnMut(DocId) -> Option<Vec<Block
     lib.mark_all_clean();
     // New notes never take an id still used by blocks or links of a note
     // that's gone.
-    let max_used: i64 = conn.query_row(
-        "SELECT max(coalesce((SELECT max(doc_id) FROM blocks), 0), coalesce((SELECT max(from_id) FROM links), 0))",
-        [],
-        |r| r.get(0),
-    )?;
     if max_used > 0 {
         lib.reserve_ids_through(max_used as u64);
     }
@@ -382,7 +389,7 @@ fn write_tree(conn: &Connection, lib: &Library, now_ts: i64) -> rusqlite::Result
     }
     let removed: Vec<DocId> = lib.removed().iter().copied().filter(|&id| !lib.contains(id)).collect();
     let touched: Vec<DocId> = out.cards.iter().map(|c| c.0).collect();
-    crate::log::record(conn, &touched, &removed)?;
+    crate::log::record(conn, &touched, &removed, &|id| lib.automatic_title(id))?;
     Ok(out)
 }
 
@@ -607,7 +614,7 @@ pub fn save_note_in(conn: &Connection, lib: &mut Library, id: DocId, now_ts: i64
         return Ok(());
     }
     let Some(doc) = lib.get(id) else { return Ok(()) };
-    if save_doc_tx(conn, id, doc, now_ts)? {
+    if save_doc_tx(conn, id, doc, lib.automatic_title(id), now_ts)? {
         lib.mark_clean(id);
     }
     Ok(())
@@ -620,6 +627,7 @@ fn save_doc_tx(
     conn: &Connection,
     id: DocId,
     doc: &Document,
+    automatic: Option<&str>,
     now_ts: i64,
 ) -> rusqlite::Result<bool> {
     let raw = id.0 as i64;
@@ -642,7 +650,7 @@ fn save_doc_tx(
             write_doc_blocks(conn, id, doc)?;
             write_doc_links(conn, id, &slug, &doc.blocks)?;
         }
-        crate::log::record(conn, &[id], &[])
+        crate::log::record(conn, &[id], &[], &|_| automatic)
     })?;
     Ok(true)
 }
@@ -955,7 +963,7 @@ mod id_tests {
         let mut doc = lib.get(DocId(12)).unwrap().clone();
         doc.blocks = from_markdown("edited twelve");
         lib.set_doc(DocId(12), doc.clone());
-        save_doc_tx(&c, DocId(12), &doc, 5000).unwrap();
+        save_doc_tx(&c, DocId(12), &doc, None, 5000).unwrap();
         write_library_at(&c, &lib, 6000).unwrap();
         let again = read_library(&c).unwrap();
         assert_eq!(text_of(&again, 12), "edited twelve");
@@ -965,7 +973,7 @@ mod id_tests {
         // And once more, through a reload in between.
         let mut doc = again.get(DocId(3)).unwrap().clone();
         doc.blocks = from_markdown("edited three");
-        save_doc_tx(&c, DocId(3), &doc, 7000).unwrap();
+        save_doc_tx(&c, DocId(3), &doc, None, 7000).unwrap();
         let third = read_library(&c).unwrap();
         assert_eq!(text_of(&third, 3), "edited three");
         assert_eq!(text_of(&third, 12), "edited twelve");
@@ -985,9 +993,9 @@ mod id_tests {
         let mut doc = lib.get(DocId(9)).unwrap().clone();
         doc.blocks = from_markdown("nine, edited");
         lib.set_doc(DocId(9), doc.clone());
-        save_doc_tx(&c, DocId(9), &doc, 4000).unwrap();
+        save_doc_tx(&c, DocId(9), &doc, None, 4000).unwrap();
         // A save with nothing new changes nothing.
-        save_doc_tx(&c, DocId(9), &doc, 4500).unwrap();
+        save_doc_tx(&c, DocId(9), &doc, None, 4500).unwrap();
         write_library_at(&c, &lib, 4600).unwrap();
         // A rename through the full save.
         lib.set_title(DocId(25), "Renamed");

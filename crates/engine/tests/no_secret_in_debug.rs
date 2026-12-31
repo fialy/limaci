@@ -27,6 +27,8 @@ const FINE: &[(&str, &str, &str, &str)] = &[
     ("crates/core/src/text.rs", "Marks", "code", "whether a run is inline code"),
     ("crates/engine/src/lib.rs", "Run", "code", "whether a run is inline code"),
     ("crates/ffi/src/lib.rs", "Run", "code", "whether a run is inline code"),
+    ("crates/engine/src/block_edit.rs", "MarksOn", "code", "whether inline code is on"),
+    ("crates/ffi/src/lib.rs", "MarksOn", "code", "whether inline code is on"),
     ("crates/store/src/log.rs", "NoteSync", "body_hash", "a hash of the note's own text, to see a change; no secret behind it"),
 ];
 

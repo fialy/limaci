@@ -1,8 +1,9 @@
 //! The one list of assistants (local-ai.md §4): the same rows, in the
-//! same order, in the panel's "Choose an assistant", in Settings › AI and
-//! in the model menu. What's on this Mac first, then what goes over the
-//! internet, each in alphabetical order; no "recommended", no badge but
-//! "Installed" where it's found, and each says where the text goes.
+//! same order, in the panel before one is chosen (`ai_first`), in Settings
+//! › AI and in the model menu. What's on this Mac first, then what goes over the
+//! internet, each in alphabetical order; each says where the
+//! text goes. No "recommended"; the marks are `ai_first::Mark`, and in
+//! Settings only "Installed" where it's found.
 
 use crate::app::Provider;
 use std::path::Path;
@@ -11,15 +12,6 @@ use std::path::Path;
 pub enum Group {
     OnThisMac,
     OverTheInternet,
-}
-
-impl Group {
-    pub fn heading(self) -> &'static str {
-        match self {
-            Group::OnThisMac => "On this Mac",
-            Group::OverTheInternet => "Over the internet",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,7 +27,6 @@ pub struct Row {
 /// Anthropic's page for training on personal plans.
 pub const CLAUDE_PRIVACY_URL: &str = "https://claude.ai/settings/data-privacy-controls";
 pub const CLAUDE_TRAINING: &str = "On personal Claude plans, chats may be used for training unless you turn that off.";
-pub const CHOOSE: &str = "Choose an assistant";
 /// Claude Code not signed in: above the others that are set up.
 pub const OTHERS_READY: &str = "Or use an assistant that\u{2019}s set up:";
 /// Claude Code not signed in, and no other set up.
@@ -96,8 +87,7 @@ pub fn rows(found: Found) -> Vec<Row> {
             goes: "LM Studio, llama.cpp or another program you run: your text goes to it, on this Mac.",
             installed: found.local,
         },
-        // The owner's own build only; nothing to install.
-        #[cfg(feature = "openrouter")]
+        // Nothing to install: the person's own key.
         Row {
             provider: Provider::OpenRouter,
             name: "OpenRouter",
@@ -105,21 +95,23 @@ pub fn rows(found: Found) -> Vec<Row> {
             goes: "Your text goes to OpenRouter, and from there to the model\u{2019}s host.",
             installed: false,
         },
+        // A later assistant goes here, as one more `Row`; the order below
+        // is by name. Limaci's own (paid, nothing to set up) is hidden
+        // until its server says it's on: that answer belongs in `Found`,
+        // and without it there's no row, in any of the lists. `others_ready`
+        // and `key` don't compile until they name it too.
     ];
     rows.sort_by_key(|r| (r.group, r.name.to_lowercase()));
     rows
 }
 
 /// The assistants other than Claude Code that are set up, in the list's
-/// order: Ollama and the AI on this Mac when found, OpenRouter (his build)
-/// with a key typed.
+/// order: Ollama and the AI on this Mac when found, OpenRouter with a key.
 pub fn others_ready(found: Found, openrouter_key: bool) -> Vec<Row> {
-    let _ = openrouter_key;
     rows(found)
         .into_iter()
         .filter(|r| match r.provider {
             Provider::Ollama | Provider::Local => r.installed,
-            #[cfg(feature = "openrouter")]
             Provider::OpenRouter => openrouter_key,
             Provider::Claude | Provider::Nobody => false,
         })
@@ -133,86 +125,16 @@ pub fn key(p: Provider) -> &'static str {
         Provider::Ollama => "ollama",
         Provider::Local => "local",
         Provider::Nobody => "none",
-        #[cfg(feature = "openrouter")]
         Provider::OpenRouter => "openrouter",
     }
 }
 
-/// The list, drawn: each group's heading, then its rows, `chosen` with a
-/// check. A row is `{prefix}-{key}`; clicking it calls `pick`.
-pub fn list<T: 'static>(
-    prefix: &'static str,
-    chosen: Provider,
-    found: Found,
-    cx: &mut gpui::Context<T>,
-    pick: impl Fn(&mut T, Provider, &mut gpui::Window, &mut gpui::Context<T>) + Copy + 'static,
-) -> gpui::AnyElement {
-    use crate::design::{Pointer, color, shape};
-    use gpui::prelude::FluentBuilder;
-    use gpui::*;
-    let small = || div().text_size(px(shape::ui_small())).line_height(px(16.)).text_color(color::muted_foreground());
-    let mut out = div().flex().flex_col().gap(px(4.));
-    let mut last = None;
-    for row in rows(found) {
-        if last != Some(row.group) {
-            last = Some(row.group);
-            out = out.child(small().pt(px(4.)).child(row.group.heading()));
-        }
-        let p = row.provider;
-        let id = format!("{prefix}-{}", key(p));
-        let sel = id.clone();
-        let claude = (p == Provider::Claude).then(|| {
-            small().child(
-                div()
-                    .id(SharedString::from(format!("{id}-privacy")))
-                    .debug_selector(move || format!("{prefix}-claude-privacy"))
-                    .child(format!("{CLAUDE_TRAINING} "))
-                    .child(div().text_color(color::link()).cursor_control().hover(|d| d.underline()).child("Your Claude privacy settings"))
-                    .on_click(|_, _, cx| cx.open_url(CLAUDE_PRIVACY_URL)),
-            )
-        });
-        out = out.child(
-            div()
-                .id(SharedString::from(id))
-                .debug_selector(move || sel.clone())
-                .w_full()
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(shape::radius()))
-                .border_1()
-                .border_color(if p == chosen { color::link() } else { color::panel_hairline() })
-                .cursor_control()
-                .hover(|d| d.bg(color::sidebar_hover()))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .text_size(px(shape::ui_small()))
-                        .text_color(color::foreground())
-                        .child(row.name)
-                        .when(row.installed, |d| d.child(div().debug_selector(move || format!("{prefix}-{}-installed", key(p))).text_color(color::muted_foreground()).child("Installed")))
-                        .when(p == chosen, |d| d.child(div().text_color(color::muted_foreground()).child("\u{2713}"))),
-                )
-                .child(small().child(row.goes))
-                .children(claude)
-                .on_click(cx.listener(move |t, _, window, cx| pick(t, p, window, cx))),
-        );
-    }
-    // Files he hands the AI (ai-read-files.md): the copy stays here; what
-    // the AI reads of it goes as his text does. Its reply may name them.
-    out = out.child(small().debug_selector(move || format!("{prefix}-files")).child(FILES_GO));
-    out.into_any_element()
-}
-
-/// Where a file he hands the assistant goes, under the list.
+/// Where a file he hands the assistant goes (`ai_first`).
 pub const FILES_GO: &str = "Files you hand the assistant stay on this Mac; what it reads from them goes where your text goes.";
 
 #[cfg(test)]
 #[path = "assistants_tests.rs"]
-mod app_tests;
+pub(crate) mod app_tests;
 
 #[cfg(test)]
 mod tests {
@@ -226,8 +148,7 @@ mod tests {
         let names = |f: Found, key: bool| others_ready(f, key).iter().map(|r| r.provider).collect::<Vec<_>>();
         assert_eq!(names(Found { claude: true, ollama: false, local: false }, false), vec![]);
         assert_eq!(names(Found { claude: true, ollama: true, local: false }, false), vec![Provider::Ollama]);
-        assert_eq!(names(Found { claude: true, ollama: true, local: true }, false), vec![Provider::Local, Provider::Ollama]);
-        #[cfg(feature = "openrouter")]
+        assert_eq!(names(Found { claude: true, ollama: true, local: true }, false), vec![Provider::Ollama, Provider::Local]);
         assert_eq!(names(Found { claude: true, ollama: true, local: false }, true), vec![Provider::Ollama, Provider::OpenRouter]);
     }
 
@@ -243,11 +164,8 @@ mod tests {
     fn the_order_favours_nobody() {
         let r = rows(Found::default());
         let order: Vec<_> = r.iter().map(|r| (r.group, r.name)).collect();
-        #[allow(unused_mut)]
-        let mut want = vec![(Group::OnThisMac, "AI on this Mac"), (Group::OnThisMac, "Ollama"), (Group::OverTheInternet, "Claude Code")];
-        // The owner's own build: OpenRouter after Claude Code, never installed.
-        #[cfg(feature = "openrouter")]
-        want.push((Group::OverTheInternet, "OpenRouter"));
+        // OpenRouter is never "installed".
+        let want = [(Group::OnThisMac, "Ollama"), (Group::OnThisMac, "Other AI app"), (Group::OverTheInternet, "Claude Code"), (Group::OverTheInternet, "OpenRouter")];
         assert_eq!(order, want);
         assert!(r.iter().all(|r| !r.installed && !r.goes.is_empty()));
         // Installed changes nothing in the order.

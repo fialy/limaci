@@ -8,6 +8,8 @@
 
 pub mod cells;
 mod ai_ops;
+mod clip;
+mod history;
 mod nav;
 mod ops;
 mod sel;
@@ -19,13 +21,17 @@ mod ai_edit_tests;
 #[cfg(test)]
 mod adopt_tests;
 #[cfg(test)]
+mod history_tests;
+#[cfg(test)]
 mod recording_tests;
 #[cfg(test)]
 mod move_blocks_tests;
 #[cfg(test)]
 mod place_tests;
 
+pub use clip::Clip;
 pub use cells::{CellAt, CellSel, parse_grid};
+pub use history::History;
 pub use sel::{Pos, Sel, next_word, prev_word, step_back, step_forward, word_at};
 
 /// Where blocks that arrive later (pictures stored in the background) go,
@@ -41,6 +47,7 @@ pub enum PastePlace {
     End,
 }
 
+pub use ops::fence;
 use crate::{Block, BlockId, BlockKind, Document, Marks};
 use std::sync::Arc;
 use std::time::Instant;
@@ -82,6 +89,8 @@ pub struct Core {
     /// `touch`), so a caller can tell cheaply whether it changed since it
     /// last looked. Unique across cores: a new core never repeats one.
     revision: u64,
+    /// The revision the last undo or redo left (`at_history_step`).
+    stepped: u64,
     /// An undo group is open (`begin_group`): edits inside it add no undo
     /// steps of their own. Holds the revision right after its snapshot,
     /// so an empty group leaves no step behind.
@@ -89,6 +98,9 @@ pub struct Core {
     /// Table cells selected as a rectangle (`cells`); `sel` is then the
     /// caret in its moving corner. Cleared by any other selection.
     pub cells: Option<CellSel>,
+    /// The block a recording runs into here, told by the app: Record Again
+    /// keeps the old take in it meanwhile, so it looks finished.
+    pub recording: Option<BlockId>,
     /// The most undo and redo may keep, in bytes (`UNDO_BYTES`).
     undo_limit: usize,
 }
@@ -145,8 +157,10 @@ impl Core {
             last_edit: None,
             pending_marks: None,
             revision: next_revision(),
+            stepped: 0,
             group: None,
             cells: None,
+            recording: None,
             undo_limit: UNDO_BYTES,
         }
         .with_cell_ids()
@@ -325,6 +339,9 @@ impl Core {
     }
     pub fn can_redo(&self) -> bool { !self.redo.is_empty() }
 
+    /// The last change was an undo or a redo, whichever way it came.
+    pub fn at_history_step(&self) -> bool { self.stepped == self.revision }
+
     pub fn undo(&mut self) -> bool {
         self.end_group();
         let Some(prev) = self.undo.pop() else { return false };
@@ -332,6 +349,7 @@ impl Core {
         self.redo.push(Snap::new(std::mem::replace(&mut self.doc, prev.doc), self.sel));
         self.cells = None;
         self.touch();
+        self.stepped = self.revision;
         self.sel = prev.sel;
         self.last_edit = None;
         self.pending_marks = None;
@@ -345,6 +363,7 @@ impl Core {
         self.undo.push(Snap::new(std::mem::replace(&mut self.doc, next.doc), self.sel));
         self.cells = None;
         self.touch();
+        self.stepped = self.revision;
         self.sel = next.sel;
         self.last_edit = None;
         self.pending_marks = None;

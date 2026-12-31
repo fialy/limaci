@@ -252,6 +252,63 @@ fn a_note_too_big_for_the_hub_is_named_with_its_title_and_goes_once_shorter() {
     assert_eq!(mac.texts(&n), ["the summary"]);
 }
 
+/// A title that lost is said once only, so before the note that waits,
+/// which every round says again.
+#[test]
+fn a_lost_title_is_said_before_a_note_that_waits() {
+    let (phone, mac, pt, uid) = pair();
+    phone.rename(uid.clone(), "Trees".into()).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    mac.rename(&uid, "Plants");
+    mac.sync();
+    let n = phone.create_note(None, "Lecture dump".into()).unwrap();
+    phone.set_markdown(n, "word ".repeat(30_000)).unwrap();
+    let t = Small(pt);
+    assert_eq!(phone.sync_via(&t, true, 800).unwrap().titles_dropped.len(), 1);
+    assert!(matches!(phone.sync_via(&t, true, 800), Err(EngineError::TooBig { .. })));
+}
+
+/// Refuses what an account's server does (`apply::takeable`).
+struct Strict(FakeTransport);
+
+impl Transport for Strict {
+    fn push(&self, changes: &[Change]) -> Result<PushResult, TransportError> {
+        if !changes.iter().all(learning_skills_sync::apply::takeable) {
+            return Err(TransportError::Permanent("a change no Mac could read".into()));
+        }
+        self.0.push(changes)
+    }
+    fn pull(&self, after: Option<u64>, limit: usize) -> Result<PullResult, TransportError> {
+        self.0.pull(after, limit)
+    }
+    fn put_asset(&self, name: &str, bytes: &[u8], sha256: &str) -> Result<(), TransportError> {
+        self.0.put_asset(name, bytes, sha256)
+    }
+    fn get_asset(&self, name: &str, png_width: Option<u32>) -> Result<Option<Fetched>, TransportError> {
+        self.0.get_asset(name, png_width)
+    }
+}
+
+/// A damaged change waits and its note is named; deleted here and edited
+/// on the Mac meanwhile, what others write still comes.
+#[test]
+fn a_damaged_change_of_a_deleted_note_doesnt_stop_the_pull() {
+    let (phone, mac, pt, uid) = pair();
+    let t = Strict(pt);
+    phone.set_block_markdown(uid.clone(), ids(&phone, &uid)[1], "p2 from the phone".into(), None).unwrap();
+    let broken = phone.with(|s| Ok(s.conn.execute("UPDATE pending_changes SET payload = json_set(payload, '$.op.body', 'not blocks') WHERE pushed = 0 AND kind = 'body'", [])?)).unwrap();
+    assert_eq!(broken, 1);
+    match phone.sync_via(&t, true, 800) {
+        Err(EngineError::Other { message }) => assert!(message.contains("can\u{2019}t sync"), "{message}"),
+        r => panic!("{r:?}"),
+    }
+    phone.delete(uid.clone()).unwrap();
+    mac.edit(&uid, 4, "p5 from the Mac");
+    mac.sync();
+    let _ = phone.sync_via(&t, true, 800);
+    assert_eq!(texts(&phone, &uid)[4], "p5 from the Mac", "an edit never loses to a delete");
+}
+
 /// A Mac's hub that answers one pairing request, noting whether the
 /// engine's lock was free while the request was on the wire.
 fn pairing_hub(engine: Arc<Engine>, status: &'static str, body: &'static str) -> (u16, mpsc::Receiver<(bool, String)>) {
@@ -570,7 +627,7 @@ fn a_code_that_isnt_ours_or_is_old_is_said_plainly() {
     let phone = crate::blocks_tests::engine("phone-badcode");
     for s in ["https://example.com", "WIFI:S:home;;", "robora://pack/0123456789abcdef"] {
         let e = phone.pairing_link_info(s.into()).unwrap_err();
-        assert!(matches!(&e, EngineError::NotOurCode { message } if message == "This isn't a Robora pairing code."), "{s}: {e:?}");
+        assert!(matches!(&e, EngineError::NotOurCode { message } if message == "This isn't a Limaci pairing code."), "{s}: {e:?}");
         assert!(matches!(phone.pair_with_link(s.into()), Err(EngineError::NotOurCode { .. })));
     }
     let server = tls_hub("old");
@@ -582,7 +639,7 @@ fn a_code_that_isnt_ours_or_is_old_is_said_plainly() {
     // A code from a newer version says so, not the sync's "update this
     // app to keep syncing".
     for e in [phone.pairing_link_info(link.replacen("v=1", "v=2", 1)).unwrap_err(), phone.pair_with_link(link.replacen("v=1", "v=2", 1)).unwrap_err()] {
-        assert!(matches!(&e, EngineError::NotOurCode { message } if message == "This pairing code is from a newer version. Update Robora on this device."), "{e:?}");
+        assert!(matches!(&e, EngineError::NotOurCode { message } if message == "This pairing code is from a newer version. Update Limaci on this device."), "{e:?}");
     }
     assert!(!phone.is_paired().unwrap());
 }
@@ -1079,6 +1136,54 @@ fn a_picture_the_macs_full_disk_refused_isnt_listed_as_failed() {
     assert_eq!((r.pictures_up, r.pictures_failed), (1, 0));
 }
 
+/// The other side full, for this device's change and its picture: what
+/// other devices wrote and their pictures still come, and what waits here
+/// goes once there's space.
+#[test]
+fn a_full_hub_still_sends_what_it_has() {
+    let hub = learning_skills_hub::testing::fake_hub("lib-full");
+    let files = learning_skills_hub::testing::FakeFiles::default();
+    let name = "0123456789ab.png";
+    files.lock().unwrap().insert(name.into(), learning_skills_hub::testing::TINY_PNG.to_vec());
+    let phone = crate::blocks_tests::engine("phone-full");
+    phone.with(|s| Ok(log::enable_sync(&s.conn, Some("lib-full"))?)).unwrap();
+    let pt = FakeTransport::with_files(hub.clone(), files.clone());
+    let mine = crate::blocks_tests::note(&phone, "mine\n");
+    let mut picture = learning_skills_hub::testing::TINY_PNG.to_vec();
+    picture.extend_from_slice(&[9; 8]);
+    phone.add_picture(mine, None, picture, "png".into(), Some("IMG_mine".into())).unwrap();
+    let mac = Mac::new(&hub, "lib-full");
+    let theirs = mac_note(&mac, 0);
+    mac.with_picture(&theirs, name);
+    mac.sync();
+    // An SVG here and there whose drawing never came.
+    let dir = phone.with(|s| Ok(learning_skills_store::assets::assets_dir(&s.conn).unwrap())).unwrap();
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>";
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("drawn.svg"), svg).unwrap();
+    files.lock().unwrap().insert("drawn.svg".into(), svg.to_vec());
+    phone
+        .with(|s| {
+            learning_skills_store::assets::mark_have(&s.conn, "drawn.svg", &learning_skills_store::assets::sha256_hex(svg), svg.len() as i64)?;
+            Ok(learning_skills_store::assets::mark_pushed(&s.conn, "drawn.svg")?)
+        })
+        .unwrap();
+
+    let waiting = unsent(&phone);
+    assert!(waiting > 0);
+    let t = Full { inner: &pt, full: true.into(), pictures_only: false };
+    let err = phone.sync_via(&t, true, 800).unwrap_err();
+    assert!(matches!(&err, EngineError::Other { message } if message == MAC_DISK_FULL), "{err:?}");
+    assert!(phone.with(|s| Ok(s.id(&theirs).is_ok())).unwrap(), "the Mac's note came");
+    assert!(phone.with(|s| Ok(learning_skills_store::assets::file_in(&s.conn, name).is_some_and(|p| p.is_file()))).unwrap(), "and its picture");
+    assert!(dir.join(learning_skills_sync::files::svg_png_name("drawn.svg")).is_file(), "and the drawing");
+    assert_eq!(unsent(&phone), waiting, "nothing marked sent");
+    assert!(phone.picture_failures().unwrap().is_empty());
+    t.full.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(phone.sync_via(&t, true, 800).unwrap().pictures_up, 1);
+    assert_eq!(unsent(&phone), 0);
+}
+
 /// A recording's block as the phone shows it: waiting while its file
 /// isn't here ("Waiting for Wi-Fi" after a round off Wi-Fi, where no file
 /// comes down; else "On the way"), then playable from `audio/`. A block
@@ -1452,29 +1557,29 @@ fn a_file_waiting_for_a_hub_that_doesnt_take_files_is_reported() {
     assert_eq!(pushed, Some(false));
 }
 
-/// A Mac with its own library and hub, on this machine only.
-fn a_mac(name: &str) -> (Engine, learning_skills_net::HubServer, std::path::PathBuf) {
+/// A Mac with library `library` and its hub, on this machine only.
+fn a_mac(name: &str, library: &str) -> (Engine, learning_skills_net::HubServer, std::path::PathBuf) {
     use learning_skills_net::{HubServer, Options};
-    let library = format!("lib-{name}-{}", std::process::id());
     let dir = std::env::temp_dir().join(format!("lsa-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("library.db");
     let mac = Engine::open(db.to_string_lossy().into_owned(), "Mac".into()).unwrap();
-    mac.with(|s| Ok(log::enable_sync(&s.conn, Some(&library))?)).unwrap();
-    let mut o = Options::new(db, "Test Mac", &format!("hub-{name}-{}", std::process::id()), &library);
+    mac.with(|s| Ok(log::enable_sync(&s.conn, Some(library))?)).unwrap();
+    let mut o = Options::new(db, "Test Mac", &format!("hub-{name}-{}", std::process::id()), library);
     o.bind = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     o.advertise = false;
     (mac, HubServer::start(o).unwrap(), dir)
 }
 
-/// Paired with another Mac (hub-went-back.md, step C), the phone marks a
+/// Paired with another Mac of its library (hub-went-back.md, step C; one
+/// of another library is refused, `pair_library`), the phone marks a
 /// start over at once, before any sync; the new Mac then gets its notes,
 /// an edit still waiting among them. Paired again with the same Mac,
 /// nothing is marked.
 #[test]
 fn pairing_another_mac_starts_over_and_brings_it_the_phones_notes() {
-    let (first, first_hub, first_dir) = a_mac("pair-first");
+    let (first, first_hub, first_dir) = a_mac("pair-first", "lib-pair-two-macs");
     let phone = crate::blocks_tests::engine("phone-pair-two-macs");
     let uid = phone.create_note(None, "SYNC TEST moved".into()).unwrap();
     phone.set_markdown(uid.clone(), "First words.".into()).unwrap();
@@ -1485,7 +1590,7 @@ fn pairing_another_mac_starts_over_and_brings_it_the_phones_notes() {
     assert_eq!(restating(&phone), None, "the same Mac again");
     phone.set_markdown(uid, "Edited, not sent yet.".into()).unwrap();
 
-    let (second, second_hub, second_dir) = a_mac("pair-second");
+    let (second, second_hub, second_dir) = a_mac("pair-second", "lib-pair-two-macs");
     let p = phone.pair("127.0.0.1".into(), second_hub.port, second_hub.new_code()).unwrap();
     assert_eq!(restating(&phone).as_deref(), Some("1"), "another Mac: start over at once");
     phone.sync_once("127.0.0.1".into(), second_hub.port, p.token, true, 800).unwrap();
@@ -1610,4 +1715,104 @@ fn a_file_not_here_says_where_it_is_and_why_it_hasnt_come() {
     let s = phone.file_states(uid.clone()).unwrap();
     assert_eq!((s[0].state, s[0].kind, s[0].size_bytes), (FileStateKind::OnThisDevice, FileKind::Pdf, Some(LECTURE.len() as u64)));
     assert!(s[0].path.is_some());
+}
+
+/// A hub that answers its first pull with one change and says there's more,
+/// then can't be reached (the Wi-Fi goes, the phone is put away).
+struct CutOff {
+    inner: FakeTransport,
+    pulls: std::cell::Cell<usize>,
+}
+
+impl Transport for CutOff {
+    fn push(&self, changes: &[Change]) -> Result<PushResult, TransportError> {
+        self.inner.push(changes)
+    }
+    fn pull(&self, after: Option<u64>, _limit: usize) -> Result<PullResult, TransportError> {
+        self.pulls.set(self.pulls.get() + 1);
+        if self.pulls.get() > 1 {
+            return Err(TransportError::Offline);
+        }
+        self.inner.pull(after, 1)
+    }
+    fn put_asset(&self, name: &str, bytes: &[u8], sha256: &str) -> Result<(), TransportError> {
+        self.inner.put_asset(name, bytes, sha256)
+    }
+    fn get_asset(&self, name: &str, png_width: Option<u32>) -> Result<Option<Fetched>, TransportError> {
+        self.inner.get_asset(name, png_width)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Told(pub(crate) Mutex<Vec<String>>);
+
+impl EngineListener for Told {
+    fn on_notes_changed(&self, uids: Vec<String>) {
+        self.0.lock().unwrap().extend(uids);
+    }
+    fn on_conflict(&self, _uid: String, _block_id: u64) {}
+    fn on_asset_ready(&self, _name: String) {}
+}
+
+/// A round that breaks off after storing a note's change still says that
+/// note changed, so an open note is read again; and it says it once.
+#[test]
+fn a_round_cut_off_after_storing_a_change_still_tells_the_screen() {
+    let (phone, mac, pt, uid) = pair();
+    let other = mac.create("SYNC TEST other", "x\n");
+    mac.sync();
+    phone.sync_via(&pt, true, 800).unwrap();
+    let told = Arc::new(Told::default());
+    phone.set_listener(told.clone());
+    mac.edit(&uid, 1, "p2, from the Mac");
+    mac.sync();
+    mac.edit(&other, 0, "x, from the Mac");
+    mac.sync();
+
+    let cut = CutOff { inner: FakeTransport::with_files(pt.hub.clone(), pt.files.clone()), pulls: Default::default() };
+    assert!(matches!(phone.sync_via(&cut, true, 800), Err(EngineError::Offline)), "the round says it broke off");
+    assert_eq!(texts(&phone, &uid)[1], "p2, from the Mac", "its first change is stored");
+    assert_eq!(*told.0.lock().unwrap(), [uid.clone()], "and the screen is told");
+
+    phone.sync_via(&pt, true, 800).unwrap();
+    assert_eq!(*told.0.lock().unwrap(), [uid, other], "the next round tells only the rest");
+}
+
+/// The same with an account: its rounds are the same ones, so what one
+/// stored before it broke off is shown and told too.
+#[test]
+fn an_account_round_cut_off_tells_the_screen_too() {
+    use crate::account::{Saved, TokenStore};
+    use crate::account_sync::AccountSyncError;
+    struct Kept(String);
+    impl TokenStore for Kept {
+        fn get(&self) -> Option<String> {
+            Some(self.0.clone())
+        }
+        fn set(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn clear(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let (phone, mac, pt, uid) = pair();
+    let other = mac.create("SYNC TEST other", "x\n");
+    mac.sync();
+    phone.sync_via(&pt, true, 800).unwrap();
+    let told = Arc::new(Told::default());
+    phone.set_listener(told.clone());
+    mac.edit(&uid, 1, "p2, from the Mac");
+    mac.sync();
+    mac.edit(&other, 0, "x, from the Mac");
+    mac.sync();
+
+    let tokens = Kept(Saved { server: "https://sync.invalid".into(), user_id: "u".into(), library_id: "lib-b".into(), token: Some("t".into()), leaving: None }.to_json());
+    let with = || FakeTransport::with_files(pt.hub.clone(), pt.files.clone());
+    let cut = phone.sync_with_account_via(&|_, _| Box::new(CutOff { inner: with(), pulls: Default::default() }), &tokens, true, 800);
+    assert!(matches!(cut, Err(AccountSyncError::Offline)), "{cut:?}");
+    assert_eq!(texts(&phone, &uid)[1], "p2, from the Mac", "its first change is stored");
+    assert_eq!(*told.0.lock().unwrap(), std::slice::from_ref(&uid), "and the screen is told");
+    phone.sync_with_account_via(&|_, _| Box::new(with()), &tokens, true, 800).unwrap();
+    assert_eq!(*told.0.lock().unwrap(), [uid, other], "the next round tells only the rest");
 }

@@ -6,6 +6,7 @@ mod common;
 
 use common::*;
 use learning_skills_store::chat::{self, ChatLine, Sending};
+use learning_skills_store::chat_steps;
 use learning_skills_store::change::Change;
 use learning_skills_sync::{PullResult, PushResult, Transport, TransportError, sync_once};
 
@@ -77,6 +78,28 @@ fn a_chat_goes_once_and_a_later_save_sends_nothing() {
     assert_eq!(a.pending(), 0, "saved again: nothing new");
     settle(&[&a, &b]);
     assert_eq!(chats(&b)[0].1.len(), 2);
+}
+
+/// What a chat's steps open stays on the device that made them: nothing is
+/// queued for it, and the other device gets the chat's lines alone.
+#[test]
+fn what_a_step_opens_never_leaves_this_device() {
+    let hub = learning_skills_hub::testing::fake_hub(LIBRARY);
+    let (mut a, b) = (converted(&hub, "A"), converted(&hub, "B"));
+    let with = vec![(None, l("user", "q")), (None, ChatLine::new("system", "\u{2192} read_note")), (None, l("assistant", "a"))];
+    let (id, uids) = chat::save_and_send_chat_in(&mut a.conn, None, "SYNC TEST chat", &with, &[], 1, &DONE).unwrap();
+    let queued = a.pending();
+    let uids: Vec<Option<String>> = uids.into_iter().map(Some).collect();
+    let step = chat_steps::StepNotes { line: 1, found: false, notes: vec!["step-note-uid".into()] };
+    chat_steps::save_step_notes_in(&mut a.conn, id, &uids, std::slice::from_ref(&step)).unwrap();
+    assert_eq!(a.pending(), queued, "nothing more to send");
+    let sent: Vec<String> = a.conn.prepare("SELECT payload FROM pending_changes").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    assert!(!sent.iter().any(|p| p.contains("step-note-uid")));
+    settle(&[&a, &b]);
+    assert_eq!(chats(&b)[0].1, ["SYNC TEST q", "\u{2192} read_note", "SYNC TEST a"]);
+    let rows = |d: &Device| d.conn.query_row("SELECT count(*) FROM chat_step_notes", [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((rows(&a), rows(&b)), (1, 0));
+    assert_eq!(chat_steps::step_notes_in(&a.conn, id, &chat::load_chat_lines_in(&a.conn, id).unwrap()).unwrap(), [step], "still here after the sync");
 }
 
 /// An empty chat from before the conversion, continued after it, arrives

@@ -69,7 +69,7 @@ impl SearchIndex {
 
 /// How well one note matches; smaller sorts first.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Rank {
+pub struct Rank {
     /// Query words not in the title (every word is in title or body).
     words_not_in_title: usize,
     /// 0 title equals the query, 1 starts with it, 2 a word in it starts
@@ -108,27 +108,33 @@ pub enum Scope {
 }
 
 fn rank(e: &Entry, words: &[String], q: &str, scope: Scope) -> Option<Rank> {
+    let in_body = |w: &str| scope == Scope::All && e.body_l.contains(w);
+    rank_by(&e.title_l, e.title.chars().count(), e.modified_at, words, q, in_body, |w| count(&e.body_l, w))
+}
+
+/// How well a note matches `words` (`q`: them joined by spaces), or None
+/// when one is in neither its title nor its body. The one ranking of
+/// every search: for a caller that reads the body its own way (the AI's
+/// search, which may not see all of it), `in_body` says whether a word is
+/// in it and `count_in_body` how often.
+pub fn rank_by(title_l: &str, title_chars: usize, modified_at: i64, words: &[String], q: &str, in_body: impl Fn(&str) -> bool, count_in_body: impl Fn(&str) -> usize) -> Option<Rank> {
     let mut not_in_title = 0;
     for w in words {
-        if !e.title_l.contains(w.as_str()) {
-            if scope == Scope::Titles || !e.body_l.contains(w.as_str()) {
+        if !title_l.contains(w.as_str()) {
+            if !in_body(w) {
                 return None;
             }
             not_in_title += 1;
         }
     }
-    let tier = title_tier(&e.title_l, q);
-    let body_matches = if tier == 4 {
-        words.iter().map(|w| count(&e.body_l, w)).sum()
-    } else {
-        0
-    };
+    let tier = title_tier(title_l, q);
+    let body_matches = if tier == 4 { words.iter().map(|w| count_in_body(w)).sum() } else { 0 };
     Some(Rank {
         words_not_in_title: not_in_title,
         tier,
         body_matches: std::cmp::Reverse(body_matches),
-        title_chars: e.title.chars().count(),
-        newest: std::cmp::Reverse(e.modified_at),
+        title_chars,
+        newest: std::cmp::Reverse(modified_at),
     })
 }
 

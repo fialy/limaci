@@ -214,7 +214,7 @@ pub fn ids_in(conn: &Connection, list: List) -> Result<Vec<DocId>, String> {
         return Err(UNREADABLE.to_string());
     }
     let uids = uids_in(conn, list)?;
-    let mut ids = Vec::with_capacity(uids.len());
+    let mut ids = held_in(conn, Some(list));
     for uid in &uids {
         let id: Option<i64> = conn
             .query_row("SELECT id FROM cards WHERE uid = ?", params![uid], |r| r.get(0))
@@ -225,6 +225,86 @@ pub fn ids_in(conn: &Connection, list: List) -> Result<Vec<DocId>, String> {
         }
     }
     Ok(ids)
+}
+
+/// Notes not saved yet that hold a locked (or hands-off) note's words
+/// (`unsaved`): they read so until a save writes their marks.
+static HELD: Mutex<Vec<(std::path::PathBuf, DocId, List)>> = Mutex::new(Vec::new());
+
+fn held_key(conn: &Connection) -> std::path::PathBuf {
+    conn.path().unwrap_or_default().into()
+}
+
+/// The strictest level note `id` or a note above it (`above`, nearest
+/// first) had: as `before`, the library before a round, reads it, or by
+/// its own marks in `now`, which outlive a deleted note. Unreadable: Locked.
+pub fn level_it_had(before: &Connection, now: &Connection, id: DocId, above: &[DocId]) -> AiLevel {
+    let Ok(mut level) = reading_in(before, id).map(|r| r.level) else { return AiLevel::Locked };
+    for d in std::iter::once(&id).chain(above) {
+        let Ok(uid) = uid_of(before, *d) else { return AiLevel::Locked };
+        let Ok(own) = marks::own_level_in(now, &uid) else { return AiLevel::Locked };
+        level = level.max(own);
+    }
+    level
+}
+
+/// `ids` read as `list` from now, and are marked so by the save that
+/// stores them.
+pub fn hold_in(conn: &Connection, list: List, ids: &[DocId]) {
+    let key = held_key(conn);
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).extend(ids.iter().map(|&d| (key.clone(), d, list)));
+}
+
+fn held_in(conn: &Connection, list: Option<List>) -> Vec<DocId> {
+    let key = held_key(conn);
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(k, _, l)| *k == key && list.is_none_or(|x| x == *l)).map(|(_, d, _)| *d).collect()
+}
+
+/// In the save's transaction, once the held notes have their rows: their
+/// marks. One deleted since is let go.
+pub fn mark_held_in_tx(conn: &Connection) -> Result<(), String> {
+    for list in [List::Locked, List::HandsOff] {
+        for id in held_in(conn, Some(list)) {
+            let here: Option<i64> = conn.query_row("SELECT id FROM cards WHERE id = ?", params![id.0 as i64], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+            if here.is_some() {
+                mark_new_in_tx(conn, list, &[id])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// That save committed: the marks are stored.
+pub fn held_are_marked(conn: &Connection) {
+    let key = held_key(conn);
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, ..)| *k != key);
+}
+
+/// The slug and title of each deleted note that was locked, by itself or
+/// by a note above it: what its record and its marks still say. A note
+/// deleted before deletes were recorded isn't known here.
+pub fn locked_deleted_in(conn: &Connection) -> Result<Vec<(String, String)>, String> {
+    Ok(locked_deleted_notes_in(conn)?.into_iter().map(|ns| (ns.slug, ns.title)).collect())
+}
+
+/// `locked_deleted_in`, their whole records.
+pub fn locked_deleted_notes_in(conn: &Connection) -> Result<Vec<learning_skills_store::log::NoteSync>, String> {
+    #[cfg(test)]
+    if FAIL_READS.with(std::cell::Cell::get) {
+        return Err(UNREADABLE.to_string());
+    }
+    let err = |_| UNREADABLE.to_string();
+    let all = learning_skills_store::log::NoteSync::all(conn).map_err(err)?;
+    let deleted = all.iter().filter(|ns| ns.deleted);
+    let locked: Vec<_> = if marks::moved_in(conn).map_err(err)? {
+        let levels = marks::levels_in(conn).map_err(err)?;
+        let by_uid = all.iter().map(|ns| (ns.uid.as_str(), ns)).collect();
+        deleted.filter(|ns| levels.own(&ns.uid) == Some(AiLevel::Locked) || marks::locked_from_above(&levels, &by_uid, ns)).collect()
+    } else {
+        let uids = meta_uids_in(conn, List::Locked)?;
+        deleted.filter(|ns| uids.contains(&ns.uid)).collect()
+    };
+    Ok(locked.into_iter().cloned().collect())
 }
 
 fn meta(conn: &Connection, key: &str) -> Result<Option<String>, String> {
@@ -525,10 +605,14 @@ fn write_in(conn: &Connection, list: List, ids: &[DocId], on: bool) -> Result<bo
     }
     if marks::moved_in(conn).map_err(|e| e.to_string())? {
         let mut closed = false;
+        // Read once, before any is marked: it's the whole library's, and a
+        // pack's copy is up to 2,000 notes. A note that reads open here
+        // only because one above it isn't marked yet is no different: that
+        // one closes too.
+        let before = on.then(|| marks::levels_in(conn)).transpose().map_err(|e| e.to_string())?;
         for id in ids {
             let uid = uid_of(conn, *id)?;
             let own = marks::own_level_in(conn, &uid).map_err(|e| e.to_string())?;
-            let read = marks::ai_level_in(conn, &uid).map_err(|e| e.to_string())?;
             let to = match on {
                 true if own < list.level() => Some(list.level()),
                 false if own == list.level() && list == List::Locked => Some(marks::restored_level_in(conn, &uid).map_err(|e| e.to_string())?),
@@ -537,7 +621,7 @@ fn write_in(conn: &Connection, list: List, ids: &[DocId], on: bool) -> Result<bo
             };
             if let Some(to) = to {
                 marks::set_ai_level_in(conn, &uid, to).map_err(|e| e.to_string())?;
-                closed |= on && read < list.level();
+                closed |= before.as_ref().is_some_and(|b| b.of(&uid) < list.level());
             }
         }
         return Ok(closed);

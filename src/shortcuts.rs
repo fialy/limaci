@@ -91,7 +91,7 @@ pub const APP_KEYS: &[Shown] = &[
     Shown { group: Group::Notes, name: "Hide the app", keys: &["cmd-h"], action: "app_menu::Hide", context: None },
     Shown { group: Group::Notes, name: "Hide the other apps", keys: &["cmd-alt-h"], action: "app_menu::HideOthers", context: None },
     Shown { group: Group::Notes, name: "Minimize the window", keys: &["cmd-m"], action: "app_menu::Minimize", context: None },
-    Shown { group: Group::Ai, name: "Stop the AI (when nothing else takes Escape)", keys: &["escape"], action: "workspace::StopAiOnEscape", context: Some("Workspace") },
+    Shown { group: Group::Ai, name: "Stop the AI (the AI panel has the keys)", keys: &["escape"], action: "workspace::StopAiOnEscape", context: Some("Workspace") },
     Shown { group: Group::Search, name: "Search settings", keys: &["cmd-f"], action: "settings_overlay::SettingsSearch", context: Some("SettingsOverlay") },
 ];
 
@@ -221,13 +221,15 @@ pub fn rows(cx: &App) -> Vec<Row> {
         let name = match (id, args["n"].as_i64()) {
             ("tab.go", Some(9)) => "Go to the last tab".to_string(),
             ("tab.go", Some(n)) => format!("Go to tab {n}"),
+            // ⌘N is a new note everywhere else.
+            ("chat.new", _) => format!("{title} (the AI panel has the keys)"),
             _ => title.to_string(),
         };
         let also = ALSO.iter().find(|(i, _)| *i == id).map_or("", |(_, a)| a);
         let (typed, keys) = keys.into_iter().unzip();
         out.push(Row { group: Group::of(id), name, keys, typed, also });
     }
-    for table in [APP_KEYS, crate::editor::SHOWN_KEYS, crate::list_keys::SHOWN_KEYS, crate::app::focus_keys::SHOWN_KEYS] {
+    for table in [APP_KEYS, crate::editor::SHOWN_KEYS, crate::list_keys::SHOWN_KEYS, crate::app::focus_keys::SHOWN_KEYS, crate::app::new_tab::SHOWN_KEYS] {
         for s in table {
             let keys = s.keys.iter().map(|&k| mac_typed(k)).collect();
             out.push(Row { group: s.group, name: s.name.to_string(), keys, typed: s.keys.iter().map(|k| normal(k)).collect(), also: "" });
@@ -262,6 +264,7 @@ fn link_rows() -> Vec<Row> {
     };
     vec![
         row("Follow a link", &["Click"], &["click"]),
+        Row { also: "link open click youtube video shadowing window practice repeat", ..row("Open a YouTube link in the shadowing window", &["Right-click"], &["right-click"]) },
         row("Open a note link in a new tab", &["\u{2318}-click"], &["cmd-click"]),
         row("Open a note link to the right", &["\u{2325}-click"], &["alt-click"]),
         row("Follow the link under the caret (Vim Normal)", &["\u{21a9}", "gx", "gd"], &["enter", "g x", "g d"]),

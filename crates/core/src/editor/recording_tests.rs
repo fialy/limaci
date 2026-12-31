@@ -82,6 +82,31 @@ fn no_key_ends_one_that_runs() {
     assert!(clip(&c).is_none());
 }
 
+/// Record Again keeps the old take in the block while it runs: no key ends
+/// that one either.
+#[test]
+fn no_key_ends_one_recorded_again() {
+    let keys = [Core::backspace as fn(&mut Core), Core::delete_forward, Core::delete_word_back, Core::delete_word_forward];
+    for (at, keys) in [((3, 0), &keys[..1]), ((3, 0), &keys[2..3]), ((1, 5), &keys[1..2]), ((1, 5), &keys[3..]), ((2, 0), &keys[..])] {
+        for key in keys {
+            let mut c = note("/x/a.m4a", "", at);
+            c.recording = Some(CLIP);
+            let before = c.doc.clone();
+            key(&mut c);
+            assert_eq!(c.doc, before, "{at:?}");
+            assert!(!c.can_undo(), "nothing to undo");
+            // Over, it goes as any recording.
+            c.recording = None;
+            key(&mut c);
+            assert!(clip(&c).is_none(), "{at:?}");
+        }
+    }
+    let mut c = note("/x/a.m4a", "", (1, 0));
+    c.recording = Some(CLIP);
+    let sel = Sel { anchor: Pos { block: BlockId(1), offset: 0 }, caret: Pos { block: BlockId(3), offset: 5 } };
+    assert!(c.unfinished_recording_in(sel));
+}
+
 /// More than a name can be.
 const WORDS: &str = "my notes\nmore";
 

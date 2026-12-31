@@ -1,8 +1,46 @@
-# The app icon: heartwood (H3c v2)
+# The iPhone's icon, and the Mac's and the website's before: "The L"
+
+The snail Limaci facing left: its neck and foot are a capital L, with the shell in the corner. Chosen by the owner on 2026-12-29.
+
+| File | What it is |
+|---|---|
+| `svg/limaci.svg`, `-dark`, `-tinted` | The whole icon, 1024 x 1024, a full square without round corners. |
+| `svg/limaci-small.svg`, `-dark`, `-tinted` | The same for 32 pt and under: thicker lines, larger eyes, no mouth. |
+| `limaci.py` | Draws those six (Python 3, no dependencies). |
+| `limaci.swift` | Makes the iPhone app's pictures from them (light, dark and tinted); the iPhone app isn't in the public copy. |
+
+```sh
+python3 -I design/icon/limaci.py
+swift design/icon/limaci.swift
+```
+
+# The Mac's icon: "Snail on violet plum"
+
+The snail Limaci facing right, glowing on a violet plum ground; its shell is a limaçon, the curve that Limaci is named after. The owner's pick of 2026-12-31, for the Mac app and its test copy. The website and the account pages keep the first, darker one (`svg/site/`). The iPhone still has "The L".
+
+`snail.py` draws `svg/snail.svg`, `-dark`, `-tinted` and the three `svg/snail-small*.svg` (40 pixels and less: a bigger face, a dark shell, no mouth, no thin lines); `snail.swift` makes `snail.icns` from the light ones, and the same file as the app's `assets/AppIcon.icns`. The website's icons are made from `svg/site/`, and the ones on the Mac app's packs page (`assets/icon*.svg`) from these.
+
+```sh
+python3 -I design/icon/snail.py
+swift design/icon/snail.swift
+```
+
+# The Mac's icon on 2026-12-30: "Circles on plum"
+
+Five see-through circles on a plum ground, one of them full. Not used any more. Name a place for the .icns: without one, `circles.swift` overwrites the app's own icon.
+
+`circles.py` draws `svg/circles.svg`, `-dark`, `-tinted` and the three `svg/circles-small*.svg` (40 pixels and less); `circles.swift` makes `circles.icns` from the light ones, and the same file as the app's `assets/AppIcon.icns`.
+
+```sh
+python3 -I design/icon/circles.py
+swift design/icon/circles.swift <new .icns>
+```
+
+# The icon before it: heartwood (H3c v2)
 
 It shows a cut log: rings around a dark heart, with a knot where a branch grew. Years of practice, and a note growing from the one before it.
 
-The Mac app uses the `H3c-purpleheart` variant listed below (`assets/AppIcon.icns`); the wood-tone drawing is the one `gen.py` makes.
+The apps used the `H3c-purpleheart` variant listed below until 2026-12-29; the wood-tone drawing is the one `gen.py` makes.
 
 **The icon never takes the accent colour.** Its colours are its own, in light and dark. If the app's accent changes, the icon stays as it is.
 

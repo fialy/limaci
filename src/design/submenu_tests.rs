@@ -209,3 +209,99 @@ fn opened_again_it_starts_afresh(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("left right");
     assert!(b(cx, "t-bold-lit").is_some() && b(cx, "t-italic-lit").is_none(), "→ again: the first row");
 }
+
+/// The rows after it in the menu stay the menu's own while it's open: the
+/// arrows go round in the submenu alone, and the pointer on such a row
+/// closes it.
+#[gpui::test]
+fn the_rows_after_it_are_not_in_it(cx: &mut TestAppContext) {
+    let (host, cx) = open_at(cx, None);
+    cx.simulate_keystrokes("down down right down down");
+    assert!(b(cx, "t-bold-lit").is_some() && b(cx, "t-after-lit").is_none(), "round to its first row");
+    hover(cx, "t-after");
+    wait(cx, 200);
+    assert!(!sub_open(cx), "another row's");
+    assert!(b(cx, "t-after-lit").is_some());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(host.read_with(cx, |h, _| h.picked.clone()), ["t-after"]);
+}
+
+/// Forty rows in a menu beside its row.
+struct Long;
+
+impl Render for Long {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let rows = (0..40).map(|i| MenuItem::new(gpui::SharedString::from(format!("l-{i}")), format!("Row {i}")).on_click(|_, _, _| {}).into_any_element());
+        let menu = Popover::new("l-menu").child(MenuItem::new("l-many", "Many").beside(Some("a name that is far too long for the menu it stands in, and goes on and on".into())).long_submenu(rows));
+        div().size_full().child(deferred(anchored().position(point(px(40.), px(200.))).child(menu.debug_selector(|| "l-menu".into()))))
+    }
+}
+
+/// A long one stays in the window and scrolls: the arrows bring its last
+/// row into view, and opened again it's at its top.
+#[gpui::test]
+fn a_long_one_scrolls(cx: &mut TestAppContext) {
+    cx.update(super::init);
+    let (_, cx) = cx.add_window_view(|_, _| Long);
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(gpui::size(px(900.), px(480.)));
+    cx.run_until_parked();
+    let again = |cx: &mut VisualTestContext| {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    let (row, words) = (b(cx, "l-many").unwrap(), b(cx, "l-many-beside").unwrap());
+    assert!(words.right() <= row.right() && words.left() >= b(cx, "l-many-label").unwrap().right(), "{words:?} in {row:?}");
+    cx.simulate_keystrokes("down right");
+    again(cx);
+    let sub = b(cx, "l-many-submenu").unwrap();
+    assert!(sub.top() >= px(0.) && sub.bottom() <= px(480.), "{sub:?}");
+    assert!(b(cx, "l-39").unwrap().top() > sub.bottom(), "more than fits");
+    cx.simulate_keystrokes("up");
+    again(cx);
+    let last = b(cx, "l-39").unwrap();
+    assert!(b(cx, "l-39-lit").is_some() && last.top() >= sub.top() && last.bottom() <= sub.bottom(), "{last:?} in {sub:?}");
+    cx.simulate_keystrokes("left");
+    again(cx);
+    cx.simulate_keystrokes("right");
+    again(cx);
+    assert!(b(cx, "l-0").unwrap().top() >= b(cx, "l-many-submenu").unwrap().top(), "at its top again");
+}
+
+/// A row that comes in above while it's open (an AI found late) doesn't
+/// take its place: it stays its own row's, and closes when that's gone.
+#[gpui::test]
+fn it_stays_with_its_row(cx: &mut TestAppContext) {
+    struct Late(Vec<&'static str>);
+    impl Render for Late {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let rows = self.0.iter().map(|&name| {
+                let inner = MenuItem::new(gpui::SharedString::from(format!("{name}-in")), "In").on_click(|_, _, _| {}).into_any_element();
+                MenuItem::new(name, name).submenu([inner])
+            });
+            div().size_full().child(deferred(anchored().position(point(px(40.), px(40.))).child(Popover::new("late-menu").children(rows))))
+        }
+    }
+    cx.update(super::init);
+    let (host, cx) = cx.add_window_view(|_, _| Late(vec!["r-one", "r-two"]));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let show = |rows: Vec<&'static str>, cx: &mut VisualTestContext| {
+        host.update(cx, |h, cx| {
+            h.0 = rows;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    cx.simulate_keystrokes("down down right");
+    assert!(b(cx, "r-two-in-lit").is_some());
+    show(vec!["r-new", "r-one", "r-two"], cx);
+    assert!(b(cx, "r-two-in-lit").is_some() && b(cx, "r-one-in").is_none(), "still the second's");
+    cx.simulate_keystrokes("left");
+    assert!(b(cx, "r-two-in").is_none() && b(cx, "r-two-lit").is_some(), "back on its row");
+    cx.simulate_keystrokes("right");
+    show(vec!["r-new", "r-one"], cx);
+    assert!(["r-new-in", "r-one-in", "r-two-in"].iter().all(|id| b(cx, id).is_none()), "gone with its row");
+    cx.simulate_keystrokes("down");
+    assert!(b(cx, "r-one-lit").is_some(), "the arrows are the menu's again");
+}

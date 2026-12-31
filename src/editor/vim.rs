@@ -24,11 +24,10 @@ pub const META_KEY: &str = "vim.on";
 /// The key context outside Insert.
 pub const CONTEXT: &str = "EditorVim";
 
-/// How long the toast after ⌘⇧J stays.
+/// How long the toast after Vim is switched stays.
 const TOAST: std::time::Duration = std::time::Duration::from_millis(1500);
 
 pub fn init(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("cmd-shift-j", ToggleVim, None)]);
     let v = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("ctrl-r", CtrlR, v),
@@ -56,7 +55,7 @@ impl Editor {
         self.vim.on && !self.read_only && self.vim.mode != Mode::Insert
     }
 
-    /// Vim mode on or off (⌘⇧J, or the saved setting at start). On, it
+    /// Vim mode on or off (its switch in Settings, or the saved setting at start). On, it
     /// starts in Normal.
     pub fn set_vim(&mut self, on: bool, toast: bool, cx: &mut Context<Self>) {
         if self.read_only {
@@ -101,11 +100,21 @@ impl Editor {
         self.at_row_end = None;
         // `p` puts what another app copied, if that's newer.
         if self.vim.mode != Mode::Insert && matches!(key.ch, Some('p' | 'P')) && !key.ctrl {
-            self.vim.sync_clipboard(cx.read_from_clipboard().and_then(|c| c.text()));
+            let item = cx.read_from_clipboard();
+            match item.as_ref().and_then(super::kept::of) {
+                Some(clip) => self.vim.sync_clip(&clip),
+                None => self.vim.sync_clipboard(item.and_then(|c| c.text())),
+            }
+        }
+        // A selection made since the last frame is Visual before the leader
+        // starts: becoming it later would end the sequence.
+        if key.ch == Some(' ') {
+            self.vim_settle();
         }
         let before = self.vim.cursor(&self.core);
         let was_visual = self.vim.is_visual();
         let sel_before = self.core.sel;
+        let leading = self.vim.leader_typed().is_some();
         let out: Outcome = self.vim.handle_key(&mut self.core, key);
         // A selection a key changed, began or ended is no longer the
         // mouse's: no bar following it key by key (owner on 932).
@@ -117,25 +126,15 @@ impl Editor {
         // edit in place or a scroll (⌃D's cursor moves at the next layout)
         // leaves the view where it is.
         self.reveal_scrolloff &= self.vim.cursor(&self.core) != before;
-        // The leader waits for its next key; past that, it gives up.
-        if let Some(step) = self.vim.leader_waiting() {
-            cx.spawn(async move |ed, cx| {
-                cx.background_executor().timer(learning_skills_core::editor::vim::LEADER_TIMEOUT).await;
-                let _ = ed.update(cx, |ed, cx| {
-                    let out = ed.vim.expire_leader(&mut ed.core, step);
-                    if out.consumed {
-                        ed.vim_outcome(out, cx);
-                    }
-                });
-            })
-            .detach();
-        }
+        self.leader_follow(leading, cx);
     }
 
-    /// What a Vim key (or the leader's wait running out) asks of the view.
+    /// What a Vim key asks of the view.
     fn vim_outcome(&mut self, out: Outcome, cx: &mut Context<Self>) {
         if let Some(text) = out.clipboard.filter(|t| !t.is_empty()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(crate::reply_pictures::for_copy(text)));
+            let clip = self.vim.register_clip();
+            let clip = if clip.text == text { clip } else { learning_skills_core::Clip { text, ..Default::default() } };
+            super::kept::copy(clip, self.read_only.then_some(&self.core.doc.blocks[..]), cx);
         }
         let (mut reveal, scrolloff) = (true, self.vim.mode != Mode::Insert);
         match out.view {
@@ -165,6 +164,7 @@ impl Editor {
             // from the edge would undo `zt` / `zb`.
             Some(ViewCmd::ScrollCursor(place)) => reveal = !self.vim_scroll_cursor(place),
             Some(ViewCmd::ScreenRow(place)) => reveal = !self.vim_screen_row(place),
+            Some(ViewCmd::UnfinishedRecording) => self.show_notice(super::kept::UNFINISHED.into(), cx),
             None => {
                 self.target_x = self.vim.at_line_end.then_some(1e6);
             }
@@ -276,7 +276,13 @@ impl Editor {
             Place::Middle => view.center().y,
             Place::Bottom => view.bottom() - inset,
         };
-        let Some((pos, _)) = self.hit(point(view.left(), y)) else { return false };
+        let Some((mut pos, _)) = self.hit(point(view.left(), y)) else { return false };
+        // Only a code block's tools are in the window, its first line is
+        // below it: the last row above.
+        let below = self.text_cache.borrow().get(&pos.block).is_some_and(|l| l.caret_position(pos.offset, false).y >= view.bottom());
+        if below && let Some(seen) = self.vim_row_near(y, false, view.left().into()) {
+            pos = seen;
+        }
         self.vim.set_cursor(&mut self.core, pos);
         self.target_x = None;
         true

@@ -154,7 +154,13 @@ fn an_ordinary_pack_with_svgs_reads_and_imports_as_before() {
 fn a_drawing_with_a_script_refuses_the_pack_whatever_the_readers_check_says() {
     let scripted = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><script>alert(1)</script><rect width="5" height="5"/></svg>"#.to_vec();
     let outside = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><use href="https://example.org/x.svg#a"/></svg>"##.to_vec();
-    for (name, bad) in [("scripted", scripted), ("outside", outside)] {
+    let with = |s: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10">{s}</svg>"##).into_bytes();
+    let image = with(r#"<image xlink:href="https://example.org/x.png" width="5" height="5"/>"#);
+    let import = with("<style>@import url(https://example.org/x.css);</style>");
+    let foreign = with(r#"<foreignObject width="5" height="5"/>"#);
+    let handler = with(r#"<rect width="5" height="5" onclick="alert(1)"/>"#);
+    let entity = br#"<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///etc/hosts">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"/>"#.to_vec();
+    for (name, bad) in [("scripted", scripted), ("outside", outside), ("image", image), ("import", import), ("foreign", foreign), ("handler", handler), ("entity", entity)] {
         let pack = pack_of(name, &[drawing(0), bad.clone()]);
         let asked = Asked::new(Ok(()));
         match Pack::from_zip(&pack.to_zip().unwrap(), &asked) {

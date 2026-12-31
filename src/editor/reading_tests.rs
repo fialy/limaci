@@ -69,7 +69,7 @@ fn round(ws: &Entity<Workspace>, n: DocId, f: Option<&dyn Fn(&mut Vec<Block>)>, 
         None => disk.remove(n),
     }
     crate::persistence::save_changes(&mut disk);
-    let round = crate::phone::Round { changed: true, study: false, conflicts: vec![], from: vec![(n, "iPhone".into())], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false };
+    let round = crate::phone::Round { no_room: false, changed: true, conflicts: vec![], from: vec![(n, "iPhone".into())], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false, clock: None };
     ws.update(cx, |ws, cx| {
         // Typed while the round ran: not saved yet.
         if let Some(t) = typed {

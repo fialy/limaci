@@ -23,6 +23,10 @@ pub struct Busy;
 pub enum Activity {
     /// Sent; nothing back yet.
     Starting,
+    /// Ollama: the model goes into memory.
+    Loading,
+    /// Ollama reads what was sent; whether an open note is in it.
+    TakingIn(bool),
     /// The first event came, or a tool answered.
     Thinking,
     /// Its text streams.
@@ -41,15 +45,18 @@ pub enum Activity {
 impl Activity {
     pub fn line(&self) -> String {
         match self {
-            Activity::Starting => "Starting\u{2026}".into(),
+            Activity::Starting => "Getting ready\u{2026}".into(),
+            Activity::Loading => "Waking up the model\u{2026}".into(),
+            Activity::TakingIn(true) => "Reading your note\u{2026}".into(),
+            Activity::TakingIn(false) => "Reading your message\u{2026}".into(),
             Activity::Thinking => "Thinking\u{2026}".into(),
-            Activity::Answering => "Writing\u{2026}".into(),
+            Activity::Answering => "Writing the answer\u{2026}".into(),
             Activity::Reading(Some(t)) => format!("Reading \u{201C}{t}\u{201D}\u{2026}"),
             Activity::Reading(None) => "Reading a note\u{2026}".into(),
             Activity::Searching => "Searching\u{2026}".into(),
             Activity::Writing(Some(t)) => format!("Writing \u{201C}{t}\u{201D}\u{2026}"),
-            Activity::Writing(None) => "Writing a note\u{2026}".into(),
-            Activity::Making => "Making a note\u{2026}".into(),
+            Activity::Writing(None) => "Writing in a note\u{2026}".into(),
+            Activity::Making => "Starting a new note\u{2026}".into(),
             Activity::Working => "Working\u{2026}".into(),
         }
     }
@@ -60,8 +67,7 @@ impl Activity {
         let title = || {
             args["id_or_slug"]
                 .as_str()
-                .and_then(|s| crate::mcp::resolve(lib, s))
-                .filter(|&id| access.is_some_and(|a| !a.is_locked(id)))
+                .and_then(|s| crate::mcp::resolve_seen(lib, access?, s))
                 .and_then(|id| lib.get(id))
                 .map(|n| n.title.text.clone())
                 .filter(|t| !t.trim().is_empty())
@@ -93,6 +99,8 @@ pub(crate) enum RunEvent {
     /// What the stream's fields said about the turn (`claude_health`),
     /// sent before its result or error so their words follow from it.
     Health { state: crate::claude_health::PanelState, structured: bool },
+    /// The model that wrote the answer, by its full name.
+    AnsweredBy(String),
     Err(String),
     Done,
 }
@@ -113,14 +121,25 @@ pub struct Chat {
     /// Which provider wrote each reply this run (by line index): a reply
     /// from another provider than the current one is labelled.
     pub line_providers: HashMap<usize, Provider>,
-    /// OpenRouter replies' cost lines ("DeepSeek V4.1 Flash 1214 ·
-    /// $0.0012"), by line index; not saved with the chat.
-    #[cfg(feature = "openrouter")]
-    pub(crate) line_costs: HashMap<usize, String>,
+    /// The selections sent messages show as quotes (`ask_quote`), of every
+    /// chat since the app started. Never saved.
+    pub(crate) quoted: Vec<crate::ask_quote::Quoted>,
+    /// The small line under a reply, by line index; not saved with the
+    /// chat: that another Claude model answered than the one chosen.
+    pub(crate) line_notes: HashMap<usize, String>,
+    /// What this chat's questions used, and the other chats' (`chat_usage`).
+    pub(crate) usage: crate::chat_usage::Usage,
+    pub(crate) usages: HashMap<i64, crate::chat_usage::Usage>,
+    /// What the Live session under way may cost, with an AI that's paid
+    /// for each question (`live_paid`).
+    pub(crate) live_purse: Option<std::sync::Arc<crate::live_paid::Purse>>,
+    /// What Claude Code was told to answer with in the turn under way, and
+    /// the model that did, as its stream says.
+    pub(crate) claude_chosen: crate::claude_model::Choice,
+    pub(crate) answered_by: Option<String>,
     /// What an OpenRouter turn did to notes ("[In that answer you made
     /// note 1697 …]"), by its message's line index: sent with the next
     /// turns, so "continue" knows the note. Not saved with the chat.
-    #[cfg(feature = "openrouter")]
     pub(crate) turn_notes: HashMap<usize, String>,
     /// This turn read a file he handed over (`read_attachment`): at its
     /// end, the notes it changed are named.
@@ -130,12 +149,8 @@ pub struct Chat {
     turn_journal_from: u64,
     /// This turn's id (`ai_journal::new_turn`): its calls carry it.
     pub(crate) journal_turn: u64,
-    /// The changed-notes lines (by index), each with its turn: their
-    /// "Undo this turn".
-    pub(crate) changed_turns: HashMap<usize, u64>,
     /// The notes OpenRouter made in this chat (id, title), so it never
     /// makes one twice (`Ask::made`). Not saved with the chat.
-    #[cfg(feature = "openrouter")]
     pub(crate) made_notes: Vec<(u64, String)>,
     /// How many of `agent_log`'s first lines came before the last lock
     /// from AI: shown, but never sent again (`cut_here`).
@@ -156,6 +171,8 @@ pub struct Chat {
     /// `chat_fingerprint(agent_log)` when it was last saved or loaded, so
     /// an unchanged chat isn't saved again (that would move it to the top).
     chat_saved_hash: u64,
+    /// Which AI last got this chat (`chat_lines`).
+    pub(crate) got: crate::chat_lines::Got,
     // Moved from `Workspace`, where nothing read it either.
     #[allow(dead_code)]
     pub agent_session: learning_skills_agent::Session,
@@ -170,9 +187,13 @@ pub struct Chat {
     /// turn's history is kept only if they're still the ones chosen (a
     /// switch during an answer never hands one AI the other's history).
     pub(crate) history_for: Option<(Provider, String, String)>,
+    /// The note it starts with as the open one (`open_id`).
+    pub(crate) history_note: Option<Option<learning_skills_core::DocId>>,
     /// Bumped each time another chat (or a new one) is shown, so every
     /// window resets its views of the lines and goes to the end.
     pub(crate) shown: u64,
+    /// Bumped each time the files handed over are dropped (`drop_files`).
+    pub(crate) files_dropped: u64,
     /// The session's chat was put back (by the first window).
     pub(crate) restored: bool,
     /// The task reading the running (or last) turn's events.
@@ -186,25 +207,35 @@ pub struct Chat {
     /// utterance's to Ollama or the AI on this Mac. Until its own end or a
     /// stop, the chat is busy, whatever Live does meanwhile.
     pub(crate) running: Option<u64>,
+    /// An OpenRouter turn is under way: stopped, its price never comes.
+    pub(crate) paid_turn: bool,
     /// That run is a Live utterance's: it goes when Live does.
     run_is_live: bool,
     /// Names asked for, by chat (`chat_name`).
     pub(crate) naming: HashMap<i64, crate::chat_name::Naming>,
     turns: u64,
     pub(crate) subscribers: Vec<async_channel::Sender<TurnEvent>>,
-    /// Says the start of a reply to a spoken question (`spoken`).
+    /// Says a quiz's turns out loud (`spoken`).
     pub(crate) voice: crate::spoken::Voice,
     /// The spoken quiz under way, if one is (`quiz`).
     pub(crate) quiz: Option<crate::quiz::Quiz>,
     /// The running turn is the iPhone's (`ai_relay`): the panel says so.
     pub(crate) phone_turn: bool,
+    /// The iPhone's question is just being asked: what the panel says
+    /// before a first message wasn't seen (`where_goes`).
+    pub(crate) phone_asks: bool,
+    /// The first chat's three steps (`first_steps`).
+    pub(crate) first_steps: crate::first_steps::FirstSteps,
     /// Clicked into the phone's chat while it ran: it stays shown after.
     pub(crate) phone_chat_kept: bool,
     /// What the running reply is doing (`activity_line`).
     pub(crate) activity: Activity,
     /// The tool lines' words this run, by their index in `agent_log`
-    /// (`live_steps`; in memory only).
+    /// (`live_steps`; in memory only, but for the notes they open).
     pub(crate) steps: HashMap<usize, crate::live_steps::Step>,
+    /// What this saved chat's steps open couldn't be read: it's left as
+    /// it's kept, not saved over.
+    steps_unread: bool,
     /// The call being written, while nothing says yet what it's about: no
     /// line is drawn for it.
     writing: Option<(String, crate::live_steps::PartialArgs)>,
@@ -214,6 +245,8 @@ pub struct Chat {
     unlabeled: std::collections::VecDeque<usize>,
     /// Labels whose stream line hasn't come yet.
     early: std::collections::VecDeque<crate::live_steps::Step>,
+    /// The question one of this chat's steps waits for (`step_asked`).
+    asked: Option<u64>,
     /// The step the bridge labelled last (its journal entry goes there).
     last_labeled: Option<usize>,
     /// A tool line whose `TurnEvent::Tool` waits for its label.
@@ -239,12 +272,15 @@ pub struct Chat {
     #[cfg(test)]
     pub(crate) fake_ollama: std::collections::VecDeque<async_channel::Receiver<crate::ollama::OllamaEvent>>,
     /// OpenRouter turns for tests, and the messages each was sent.
-    #[cfg(all(test, feature = "openrouter"))]
+    #[cfg(test)]
     pub(crate) fake_openrouter: std::collections::VecDeque<async_channel::Receiver<crate::openrouter::Event>>,
-    #[cfg(all(test, feature = "openrouter"))]
+    #[cfg(test)]
     pub(crate) openrouter_sent: Vec<Vec<serde_json::Value>>,
+    /// Tests: the Live session each OpenRouter turn is paid from.
+    #[cfg(test)]
+    pub(crate) openrouter_purses: Vec<Option<std::sync::Arc<crate::live_paid::Purse>>>,
     /// Tests: the notes each OpenRouter turn was told the chat made.
-    #[cfg(all(test, feature = "openrouter"))]
+    #[cfg(test)]
     pub(crate) openrouter_made: Vec<Vec<(u64, String)>>,
     /// Tests: each name asked for, and where its answer goes.
     #[cfg(test)]
@@ -263,13 +299,10 @@ pub struct Chat {
     pub(crate) attachments: Option<crate::attachments::Attachments>,
     /// Why files weren't taken, for the chips to say until the next keystroke.
     pub(crate) file_refusals: Vec<String>,
-}
-
-/// The message as the model gets it: a spoken one with the line that
-/// asks for a short answer first (`spoken::SPOKEN_HINT`). The chat keeps
-/// the message as it was asked.
-pub(crate) fn to_model(message: &str, spoken: bool) -> String {
-    if spoken { format!("{message}\n\n{}", crate::spoken::SPOKEN_HINT) } else { message.to_string() }
+    /// The turn's error was the plan's limit (`waiting`).
+    pub(crate) hit_limit: bool,
+    /// The turn's own run ended in an error (the microphone's don't count).
+    run_failed: bool,
 }
 
 /// The note the prompt is about, by its uid (its slug), as the AI may see
@@ -298,6 +331,7 @@ impl Chat {
     /// first: the text after the tool starts a reply of its own, so the
     /// placeholder would stay above the tool line for good.
     fn push_tool_line(&mut self, line: Line) {
+        self.it_got_there();
         if let Some(Line::Assistant(t)) = self.agent_log.last() {
             self.voice.tool(t);
         }
@@ -312,21 +346,26 @@ impl Chat {
         Chat {
             attachments: None,
             file_refusals: Vec::new(),
+            hit_limit: false,
+            run_failed: false,
             agent_log: Vec::new(),
             error_details: Default::default(),
             turn_health: None,
             current_chat: None,
             agent_streaming: false,
             line_providers: Default::default(),
-            #[cfg(feature = "openrouter")]
-            line_costs: Default::default(),
-            #[cfg(feature = "openrouter")]
+            quoted: Vec::new(),
+            line_notes: Default::default(),
+            usage: Default::default(),
+            usages: Default::default(),
+            live_purse: None,
+            got: Default::default(),
+            claude_chosen: Default::default(),
+            answered_by: None,
             turn_notes: Default::default(),
             turn_read_file: false,
             turn_journal_from: 0,
             journal_turn: 0,
-            changed_turns: Default::default(),
-            #[cfg(feature = "openrouter")]
             made_notes: Vec::new(),
             cut: 0,
             store_cut_seen: 0,
@@ -338,25 +377,32 @@ impl Chat {
             provider,
             ollama_history: Vec::new(),
             history_for: None,
+            history_note: None,
             shown: 0,
+            files_dropped: 0,
             restored: false,
             turn: None,
             child: ChildHandle::default(),
             children: Vec::new(),
             running: None,
+            paid_turn: false,
             run_is_live: false,
             turns: 0,
             subscribers: Vec::new(),
             voice: crate::spoken::Voice::new(),
             quiz: None,
             phone_turn: false,
+            phone_asks: false,
+            first_steps: crate::first_steps::FirstSteps::load(),
             phone_chat_kept: false,
             activity: Activity::Starting,
             steps: HashMap::new(),
+            steps_unread: false,
             writing: None,
             writing_web: None,
             unlabeled: Default::default(),
             early: Default::default(),
+            asked: None,
             last_labeled: None,
             tool_event_due: None,
             opened_steps: Default::default(),
@@ -371,11 +417,13 @@ impl Chat {
             fake_runs: Default::default(),
             #[cfg(test)]
             fake_ollama: Default::default(),
-            #[cfg(all(test, feature = "openrouter"))]
+            #[cfg(test)]
             fake_openrouter: Default::default(),
-            #[cfg(all(test, feature = "openrouter"))]
+            #[cfg(test)]
             openrouter_sent: Vec::new(),
-            #[cfg(all(test, feature = "openrouter"))]
+            #[cfg(test)]
+            openrouter_purses: Vec::new(),
+            #[cfg(test)]
             openrouter_made: Vec::new(),
             #[cfg(test)]
             prompts: Vec::new(),
@@ -404,6 +452,9 @@ impl Chat {
         if !self.busy() {
             return self.end_quiz("Quiz stopped", cx);
         }
+        if std::mem::take(&mut self.paid_turn) {
+            self.cost_never_came();
+        }
         self.turn = None;
         self.child.kill();
         // Whatever it still sends is refused (`mcp_bridge::route_call`),
@@ -416,6 +467,7 @@ impl Chat {
             self.agent_log.pop();
             self.line_providers.remove(&self.agent_log.len());
         }
+        self.hold_waiting(if matches!(why, Line::Error(_)) { crate::waiting::Held::Failed } else { crate::waiting::Held::Stopped });
         self.agent_log.push(why);
         self.finish_reply(cx);
         self.emit(TurnEvent::Done);
@@ -433,7 +485,12 @@ impl Chat {
         let model = crate::quiz::start_prompt(&quiz.title, quiz.length);
         let note = Some(quiz.note.clone());
         self.quiz = Some(quiz);
-        self.start_turn(None, shown, model, note, screen, true, cx)
+        let started = self.start_turn(None, shown, model, note, screen, true, cx);
+        if started.is_err() {
+            // It never began: what's sent next is no answer.
+            self.quiz = None;
+        }
+        started
     }
 
     /// An answer in the quiz: sent, counted, with which one it is.
@@ -501,11 +558,15 @@ impl Chat {
 
     /// A Claude turn's error, with Copy Details (Claude Code's version
     /// too), in the words its stream's fields call for (`claude_health`).
-    fn push_claude_error(&mut self, error: String) {
+    /// Those words are given back.
+    fn push_claude_error(&mut self, error: String) -> String {
         let (state, structured) = self.turn_health.take().unwrap_or((crate::claude_health::PanelState::Error, false));
+        self.hit_limit = state == crate::claude_health::PanelState::Limit;
+        self.run_failed = true;
         let shown = crate::claude_health::shown_error(&state, structured, &error, crate::helper_check::last_signed_in());
         self.error_details.insert(self.agent_log.len(), crate::helper_check::claude_details("A Claude turn", &error));
-        self.agent_log.push(Line::Error(shown));
+        self.agent_log.push(Line::Error(shown.clone()));
+        shown
     }
 
     /// An error in the AI panel in plain words; `what` and `error` are what
@@ -523,22 +584,20 @@ impl Chat {
     // with no window, as the iPhone relay will be, with none.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn start(&mut self, chat: Option<i64>, message: String, note: Option<String>, cx: &mut Context<Chat>) -> Result<TurnId, Busy> {
-        self.start_on_screen(chat, message, note, None, false, cx)
+        self.start_on_screen(chat, message, note, None, cx)
     }
 
     /// `start`, with what's on screen where it was sent
-    /// (`Workspace::on_screen`) in Claude's prompt. A `spoken` message's
-    /// reply starts out loud (`spoken`).
+    /// (`Workspace::on_screen`) in Claude's prompt.
     pub fn start_on_screen(
         &mut self,
         chat: Option<i64>,
         message: String,
         note: Option<String>,
         screen: Option<String>,
-        spoken: bool,
         cx: &mut Context<Chat>,
     ) -> Result<TurnId, Busy> {
-        self.start_turn(chat, message.clone(), to_model(&message, spoken), note, screen, spoken, cx)
+        self.start_turn(chat, message.clone(), message, note, screen, false, cx)
     }
 
     /// Whether what's sent next has the body of note `slug` already: it's
@@ -556,29 +615,41 @@ impl Chat {
         message: String,
         note: Option<String>,
         screen: Option<String>,
-        spoken: bool,
         cx: &mut Context<Chat>,
     ) -> Result<TurnId, Busy> {
+        let (shown, model, given) = self.outgoing(&about, note.as_deref(), &message, message.clone());
+        let quote = self.quote_of(&about, &message);
+        let started = self.start_turn(None, shown, model, note, screen, false, cx);
+        if started.is_ok() {
+            given.iter().for_each(|(id, md)| crate::mcp::known::given(self.journal_turn, *id, md));
+            self.files_sent();
+            self.keep_quote(quote);
+        }
+        started
+    }
+
+    /// What goes with `message` (`model`, as the AI gets it): the notes
+    /// `about` and the files he handed over (`chat_files`). His line, the
+    /// AI's text, and the notes whose bodies are in it. `open`: the note
+    /// it has the body of already. Typed, dictated or said in Live, every
+    /// message is made here; nothing is marked sent yet.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn outgoing(&self, about: &[(PromptNote, Option<String>)], open: Option<&str>, message: &str, model: String) -> (String, String, Vec<(learning_skills_core::DocId, String)>) {
         let asked: Vec<crate::ask_about::Asked> = about
             .iter()
             .filter_map(|(n, part)| match n {
                 PromptNote::Shown { id, slug, title, markdown } => {
-                    let body = (part.is_none() && !self.has_body(note.as_deref(), slug)).then_some(markdown.as_str());
+                    let body = (part.is_none() && !self.has_body(open, slug)).then_some(markdown.as_str());
                     Some(crate::ask_about::Asked { id: *id, slug, title, body, part: part.as_deref() })
                 }
                 _ => None,
             })
             .collect();
         if asked.is_empty() {
-            // The files he handed over go with it (`chat_files`).
-            let (shown, model) = self.with_files(message.clone(), to_model(&message, spoken));
-            let started = self.start_turn(None, shown, model, note, screen, spoken, cx);
-            if started.is_ok() {
-                self.files_sent();
-            }
-            return started;
+            let (shown, model) = self.with_files(message.to_string(), model);
+            return (shown, model, Vec::new());
         }
-        let model = crate::ask_about::for_model(&asked) + &to_model(&message, spoken);
+        let model = crate::ask_about::for_model(&asked) + &model;
         let titles: Vec<_> = asked
             .iter()
             .map(|a| {
@@ -586,16 +657,18 @@ impl Chat {
                 if a.part.is_some() { format!("{t} (selection)") } else { t }
             })
             .collect();
-        let shown = learning_skills_store::chat::about_line(&titles.join(" \u{00B7} "), &message);
+        let shown = learning_skills_store::chat::about_line(&titles.join(" \u{00B7} "), message);
         let (shown, model) = self.with_files(shown, model);
-        let started = self.start_turn(None, shown, model, note, screen, spoken, cx);
-        if started.is_ok() {
-            self.files_sent();
-        }
-        started
+        (shown, model, asked.iter().filter_map(|a| Some((a.id, a.body?.to_string()))).collect())
+    }
+
+    /// `message` alone: the files he handed over stay for his own next one.
+    pub(crate) fn start_alone(&mut self, message: String, note: Option<String>, screen: Option<String>, cx: &mut Context<Chat>) -> Result<TurnId, Busy> {
+        self.start_turn(None, message.clone(), message, note, screen, false, cx)
     }
 
     /// A turn: `shown` in the chat, `model` sent to the provider.
+    /// `aloud`: a quiz's, said out loud (`spoken`).
     #[allow(clippy::too_many_arguments)]
     fn start_turn(
         &mut self,
@@ -604,7 +677,7 @@ impl Chat {
         model: String,
         note: Option<String>,
         screen: Option<String>,
-        spoken: bool,
+        aloud: bool,
         cx: &mut Context<Chat>,
     ) -> Result<TurnId, Busy> {
         // No assistant chosen yet: nothing is sent, his text stays; the
@@ -614,9 +687,7 @@ impl Chat {
         }
         // A new message: the last answer isn't said any further.
         self.voice.stop();
-        if spoken {
-            self.voice.begin(self.quiz.as_ref().map(|_| learning_skills_core::format::spoken::QUIZ_CHARS));
-        }
+        let about = note.as_ref().and_then(|uid| crate::shared::get(cx)?.read(cx).library.id_for_slug(uid));
         let note = note.and_then(|uid| note_for_prompt(&uid, cx));
         if let Some(id) = chat.filter(|id| self.current_chat != Some(*id)) {
             self.save_current_chat(cx);
@@ -629,28 +700,30 @@ impl Chat {
             cx.notify();
             return Err(Busy);
         }
+        if aloud {
+            self.voice.begin();
+        }
         // A cut the store has and this chat hasn't caught (a save that
         // didn't reach the watch on Shared, a lock that came by sync): this
         // chat is cut now, before anything is built for any provider. An
         // unreadable cut reads as all cut.
-        if let Some(id) = self.current_chat
-            && persistence::chat_cut(id) > self.store_cut_seen
-        {
-            self.cut_here();
-        }
+        self.catch_cut();
         self.opened_steps.clear();
         self.opened_edits.clear();
         self.agent_log.push(Line::User(shown));
         self.agent_log.push(Line::Assistant(String::new()));
         self.line_providers.insert(self.agent_log.len() - 1, self.provider);
+        self.asks(self.provider);
         self.turns += 1;
         self.turn_read_file = false;
+        self.hit_limit = false;
+        self.run_failed = false;
         self.new_journal_turn();
         self.run_is_live = false;
+        crate::mcp_bridge::question_about(self.journal_turn, about);
         match self.provider {
             Provider::Claude => self.send_via_claude(model, note.as_ref(), screen.as_deref(), cx),
             Provider::Ollama => self.send_via_ollama(model, note.as_ref(), cx),
-            #[cfg(feature = "openrouter")]
             Provider::OpenRouter => self.send_via_openrouter(model, note.as_ref(), cx),
             Provider::Local => self.send_via_local(model, note.as_ref(), cx),
             Provider::Nobody => unreachable!("refused above"),
@@ -672,7 +745,29 @@ impl Chat {
     /// stopped one's (`mcp_bridge::stop_turn`).
     pub(crate) fn new_journal_turn(&mut self) {
         self.turn_journal_from = crate::ai_journal::journal().entries.last().map_or(0, |e| e.id);
-        self.journal_turn = crate::ai_journal::new_turn();
+        let before = std::mem::replace(&mut self.journal_turn, crate::ai_journal::new_turn());
+        crate::mcp::known::carry(before, self.journal_turn);
+        crate::emptying::forget(before);
+    }
+
+    /// `note` goes to the AI whole in this turn's message (or the history
+    /// sent with it): it has read it as it is now.
+    fn gives(&self, note: Option<&PromptNote>) {
+        if let Some(PromptNote::Shown { id, markdown, .. }) = note {
+            crate::mcp::known::given(self.journal_turn, *id, markdown);
+        }
+    }
+
+    /// Where a lock has cut the chat; 0: nowhere.
+    pub(crate) fn cut_at(&self) -> usize {
+        self.cut
+    }
+
+    /// `cut_here` when the store has a cut this chat hasn't caught.
+    pub(crate) fn catch_cut(&mut self) {
+        if self.current_chat.is_some_and(|id| persistence::chat_cut(id) > self.store_cut_seen) {
+            self.cut_here();
+        }
     }
 
     /// A Live utterance to Ollama or the AI on this Mac is sent next. The
@@ -687,6 +782,16 @@ impl Chat {
         }
         self.new_journal_turn();
         self.run_is_live = true;
+    }
+
+    /// The reply he waited for in Live never comes: its "\u{2026}" goes.
+    pub(crate) fn drop_unwritten_reply(&mut self) {
+        // (Saved already, it's a line of the chat, and stays.)
+        let saved = self.agent_log.len().checked_sub(1).is_some_and(|i| matches!(self.line_uids.get(i), Some(Some(_))));
+        if self.running.is_none() && !saved && matches!(self.agent_log.last(), Some(Line::Assistant(t)) if t.is_empty()) {
+            self.agent_log.pop();
+            self.line_providers.remove(&self.agent_log.len());
+        }
     }
 
     /// A Live utterance's run is under way (`begin_live_run`).
@@ -714,15 +819,24 @@ impl Chat {
     /// The run under way has ended (its own end, never Live's): its reply
     /// is finished.
     fn end_run(&mut self, cx: &mut Context<Self>) {
+        self.hold_unless_well();
+        self.searches_missed();
+        // A quiz whose first question didn't come: it ends, and the mic
+        // doesn't open for an answer to nothing.
+        let no_question = self.quiz.as_ref().is_some_and(|q| q.answers == 0) && (self.run_failed || !self.replied());
         self.running = None;
         self.finish_reply(cx);
+        if no_question {
+            self.end_quiz("Quiz stopped", cx);
+        }
     }
 
     /// What the message just added may be sent with: the lines before it
-    /// (it and its empty reply are the last two), from the last lock on.
-    fn earlier(&self) -> &[Line] {
+    /// (it and its empty reply are the last two), from the last lock on,
+    /// with the words he had selected (`ask_quote`).
+    pub(crate) fn earlier(&self) -> Vec<Line> {
         let end = self.agent_log.len().saturating_sub(2);
-        &self.agent_log[self.cut.min(end)..end]
+        self.with_words(self.cut.min(end), end, 0)
     }
 
     /// Whether a lock cut the chat (`cut_here`).
@@ -772,8 +886,15 @@ impl Chat {
         self.cut = self.agent_log.len();
         self.cut_by = persistence::cut_by();
         self.web_found.clear();
+        // Nor does a step name a note that's locked now. (Locks that can't
+        // be read: all count as locked.)
+        let access = crate::ai_lock::access().ok();
+        let mut notes = HashMap::new();
+        persistence::with_conn(|c| notes = persistence::notes_by_uid_in(c).unwrap_or_default());
+        for s in self.steps.values_mut().chain(self.early.iter_mut()) {
+            s.after_a_lock(|uid| access.as_ref().zip(notes.get(uid)).is_none_or(|(a, &id)| a.is_locked(id)));
+        }
         // Nothing from before the cut goes: not the notes it made either.
-        #[cfg(feature = "openrouter")]
         self.made_notes.clear();
         if let Some(id) = self.current_chat {
             persistence::set_chat_cut(id, self.cut);
@@ -795,10 +916,11 @@ impl Chat {
             let (tx, rx) = async_channel::unbounded::<crate::ollama::OllamaEvent>();
             let mut history = std::mem::take(&mut self.ollama_history);
             let (host, model) = (host.clone(), model.clone());
+            let wish = crate::settings::ollama_wish();
             let turn = self.journal_turn;
             std::thread::spawn(move || {
                 crate::ai_journal::set_caller_turn(Some(turn));
-                crate::ollama::run_turn(&msg, &host, &model, &mut history, &tx);
+                crate::ollama::run_turn(&msg, &host, &model, wish, &mut history, &tx);
             });
             rx
         };
@@ -834,16 +956,19 @@ impl Chat {
     /// a lock is never sent. So earlier turns' tool results aren't sent
     /// again, only what was said. The open note and what's asked about are
     /// as for Ollama (`compose_ollama_prompt`, the locked note withheld).
-    #[cfg(feature = "openrouter")]
     pub(crate) fn send_via_openrouter(&mut self, msg: String, note: Option<&PromptNote>, cx: &mut Context<Self>) {
         use crate::openrouter::Event;
         self.web_run = crate::web_pages::Web::Off;
         self.agent_streaming = true;
         self.running = Some(self.journal_turn);
+        self.paid_turn = true;
         self.activity = Activity::Starting;
+        self.gives(note);
         let mut messages = agent_panel::ollama_history(&crate::app::compose_ollama_prompt(note), &self.earlier_with_notes(), agent_panel::HISTORY_BUDGET);
         messages.push(serde_json::json!({ "role": "user", "content": msg }));
         let made = self.made_notes.clone();
+        // Only Live's own questions: a typed one has its own limit.
+        let purse = self.live_purse.clone().filter(|_| self.run_is_live);
         #[cfg(not(test))]
         let rx = {
             let (tx, rx) = async_channel::unbounded::<Event>();
@@ -851,7 +976,7 @@ impl Chat {
             let turn = self.journal_turn;
             std::thread::spawn(move || {
                 crate::ai_journal::set_caller_turn(Some(turn));
-                let ask = crate::openrouter::Ask { effort, cheapest, made, ..crate::openrouter::ask_for(&model, limit) };
+                let ask = crate::openrouter::Ask { effort, cheapest, made, purse, ..crate::openrouter::ask_for(&model, limit) };
                 crate::openrouter::run_turn(messages, &ask, &tx);
             });
             rx
@@ -861,6 +986,7 @@ impl Chat {
         let rx = {
             self.openrouter_sent.push(messages);
             self.openrouter_made.push(made);
+            self.openrouter_purses.push(purse);
             self.fake_openrouter.pop_front().unwrap_or_else(|| {
                 let (tx, rx) = async_channel::unbounded();
                 let _ = tx.send_blocking(Event::Error("no fake OpenRouter turn queued".into()));
@@ -875,6 +1001,7 @@ impl Chat {
                     match &ev {
                         Event::Text(_) => chat.activity = Activity::Answering,
                         Event::Done(_) => {}
+                        Event::Thinking => chat.activity = Activity::Thinking,
                         _ if chat.activity == Activity::Starting => chat.activity = Activity::Thinking,
                         _ => {}
                     }
@@ -893,17 +1020,20 @@ impl Chat {
                             }
                         }
                         Event::ToolFailed => chat.mark_last_step_failed(),
+                        Event::Thinking => {}
                         Event::Error(e) => {
                             // From asking the model, never from a step (a
                             // step's error goes back to it in words): the
                             // steps made are done.
                             chat.calls_made();
                             chat.flush_tool_event();
+                            chat.run_failed = true;
                             chat.emit(TurnEvent::Error(e.clone()));
                             chat.agent_log.push(Line::Error(e));
                         }
                         Event::Done(spent) => {
                             chat.flush_tool_event();
+                            chat.paid_turn = false;
                             chat.add_cost(&spent);
                             chat.end_run(cx);
                             chat.emit(TurnEvent::Done);
@@ -922,9 +1052,11 @@ impl Chat {
 
     /// The chat since its cut, as `earlier`, with what each OpenRouter
     /// turn did to notes after it, as the AI's.
-    #[cfg(feature = "openrouter")]
     fn earlier_with_notes(&self) -> Vec<Line> {
-        let start = self.cut.min(self.agent_log.len().saturating_sub(2));
+        let end = self.agent_log.len().saturating_sub(2);
+        let start = self.cut.min(end);
+        // Those go in too: a long selection leaves them their room.
+        let notes = self.turn_notes.iter().filter(|(at, _)| (start..end).contains(at)).map(|(_, said)| said.chars().count()).sum();
         let mut out = Vec::new();
         let mut turn: Option<usize> = None;
         let close = |turn: Option<usize>, out: &mut Vec<Line>| {
@@ -932,29 +1064,42 @@ impl Chat {
                 out.push(Line::Assistant(said.clone()));
             }
         };
-        for (i, l) in self.earlier().iter().enumerate() {
+        for (i, l) in self.with_words(start, end, notes).into_iter().enumerate() {
             if matches!(l, Line::User(_)) {
                 close(turn, &mut out);
                 turn = Some(start + i);
             }
-            out.push(l.clone());
+            out.push(l);
         }
         close(turn, &mut out);
         out
     }
 
-    /// A finished OpenRouter turn's cost, under its last reply.
-    #[cfg(feature = "openrouter")]
-    pub(crate) fn add_cost(&mut self, spent: &crate::openrouter::Spent) {
-        if spent.tokens_in == 0 && spent.tokens_out == 0 && spent.cost.is_none() {
-            return;
+    /// Another model answered than the one chosen for Claude Code: said
+    /// under the turn's last reply. Otherwise nothing.
+    fn say_model(&mut self) {
+        let Some(by) = self.answered_by.take().filter(|_| !self.claude_chosen.is_own()) else { return };
+        if let Some(words) = crate::claude_model::under(&by, &self.claude_chosen) {
+            self.under_last_reply(words);
         }
-        // This turn's reply only (after its message): a turn without one
-        // said its cost in its error, never under an earlier reply.
+    }
+
+    /// `say_model` for an answer of Live's Claude, started with `chosen`.
+    /// (Not while a typed turn runs: the chat's last reply is that one's.)
+    pub(crate) fn live_answered(&mut self, by: String, chosen: &crate::claude_model::Choice) {
+        if self.running.is_none() {
+            self.claude_chosen = chosen.clone();
+            self.answered_by = Some(by);
+            self.say_model();
+        }
+    }
+
+    /// Small words under this turn's reply only (after its message), never
+    /// under an earlier one's.
+    fn under_last_reply(&mut self, words: String) {
         let from = self.agent_log.iter().rposition(|l| matches!(l, Line::User(_))).map_or(0, |u| u + 1);
-        if let Some(i) = self.agent_log[from..].iter().rposition(|l| matches!(l, Line::Assistant(t) if !t.is_empty())) {
-            self.line_costs.insert(from + i, format!("{} \u{b7} {}", spent.model, spent.line()));
-        }
+        let Some(i) = self.agent_log[from..].iter().rposition(|l| matches!(l, Line::Assistant(t) if !t.is_empty())).map(|i| from + i) else { return };
+        self.line_notes.insert(i, words);
     }
 
     /// The history for a turn asked of `asked`: kept if it was built for
@@ -963,14 +1108,18 @@ impl Chat {
     /// handed Claude's long compose_prompt, but obey a terse one), then the
     /// chat's earlier turns since the last lock.
     fn history_from(&mut self, asked: (Provider, String, String), note: Option<&PromptNote>) {
-        if self.history_for.as_ref() != Some(&asked) {
+        // Another note is open than the one it starts with: “this note”
+        // is that one now, so it's built again.
+        if self.history_for.as_ref() != Some(&asked) || self.history_note != open_id(note) {
             self.ollama_history.clear();
         }
         if self.ollama_history.is_empty() {
+            self.gives(note);
             self.ollama_history =
-                agent_panel::ollama_history(&crate::app::compose_ollama_prompt(note), self.earlier(), agent_panel::HISTORY_BUDGET);
+                agent_panel::ollama_history(&crate::app::compose_local_prompt(note), &self.earlier(), agent_panel::HISTORY_BUDGET);
         }
         self.history_for = Some(asked);
+        self.history_note = open_id(note);
     }
 
     /// Whom a message would be asked of now, for `provider`.
@@ -986,7 +1135,6 @@ impl Chat {
             }
             Provider::Claude | Provider::Nobody => None,
             // Its messages are made afresh each turn: no history kept.
-            #[cfg(feature = "openrouter")]
             Provider::OpenRouter => None,
         }
     }
@@ -995,14 +1143,24 @@ impl Chat {
     /// history it hands back is kept only if what's chosen is still
     /// `asked`.
     fn on_http_event(&mut self, ev: crate::ollama::OllamaEvent, who: crate::chat_name::Who, asked: (Provider, String, String), cx: &mut Context<Self>) {
-        use crate::ollama::OllamaEvent;
+        use crate::ollama::{OllamaEvent, Phase};
         match &ev {
+            OllamaEvent::Phase(p) => {
+                self.activity = match p {
+                    Phase::Loading => Activity::Loading,
+                    Phase::Reading { note } => Activity::TakingIn(*note),
+                    Phase::Thinking => Activity::Thinking,
+                }
+            }
             OllamaEvent::AssistantText(_) => self.activity = Activity::Answering,
             OllamaEvent::Done(_) => {}
             _ if self.activity == Activity::Starting => self.activity = Activity::Thinking,
             _ => {}
         }
         match ev {
+            // It goes on once the calls are answered. Not for the phone,
+            // which hears what's said and done.
+            OllamaEvent::Phase(_) => self.calls_made(),
             OllamaEvent::AssistantText(t) => {
                 self.calls_made();
                 self.flush_tool_event();
@@ -1011,17 +1169,30 @@ impl Chat {
             }
             OllamaEvent::ToolCall(name, args) => self.tool_called(&name, &args, cx),
             OllamaEvent::Error(e) => {
+                self.run_failed = true;
                 self.mark_running_step_failed();
                 self.flush_tool_event();
                 self.emit(TurnEvent::Error(e.clone()));
                 self.agent_log.push(Line::Error(e));
             }
             OllamaEvent::ErrorWithDetails(e, raw) => {
+                self.run_failed = true;
                 self.mark_running_step_failed();
                 self.flush_tool_event();
                 self.emit(TurnEvent::Error(e.clone()));
                 self.error_details.insert(self.agent_log.len(), crate::feedback::details("An Ollama turn", &raw));
                 self.agent_log.push(Line::Error(e));
+            }
+            OllamaEvent::Note(t) => {
+                self.flush_tool_event();
+                // The phone has no line of the app's own: under the answer,
+                // or with the error it ended in, which it keeps shown only
+                // while that's the last thing.
+                self.emit(match self.agent_log.last() {
+                    Some(Line::Error(_)) => TurnEvent::Error(t.clone()),
+                    _ => TurnEvent::Text(format!("\n\n{t}")),
+                });
+                self.agent_log.push(Line::System(t));
             }
             OllamaEvent::Done(history) => {
                 if self.asked_now().as_ref() == Some(&asked) {
@@ -1116,11 +1287,14 @@ impl Chat {
         use crate::app::compose_prompt;
         let web = crate::web_pages::Web::now();
         self.web_run = web;
+        self.claude_chosen = crate::claude_model::now();
+        self.answered_by = None;
+        self.gives(note);
         let fresh = compose_prompt(
             note,
             screen,
             &msg,
-            PromptMode::Fresh { history: agent_panel::conversation_section(self.earlier(), agent_panel::HISTORY_BUDGET), web: web.is_on() },
+            PromptMode::Fresh { history: agent_panel::conversation_section(&self.earlier(), agent_panel::HISTORY_BUDGET), web: web.is_on() },
         );
         self.agent_streaming = true;
         self.running = Some(self.journal_turn);
@@ -1141,9 +1315,9 @@ impl Chat {
         // A scripted turn for recordings (test runs only: `demo_turn`).
         #[cfg(not(test))]
         let rx = if crate::demo_turn::on() {
-            crate::demo_turn::play(crate::demo_turn::Target::of(note))
+            crate::demo_turn::play(crate::demo_turn::Target::of(note), crate::demo_turn::Extra::of(&msg))
         } else {
-            run_claude(crate::claude_bin::find, turn_dir(), Prompts { fresh, turn: Some(self.journal_turn) }, self.child.clone(), web)
+            run_claude(crate::claude_bin::find, turn_dir(), Prompts { fresh, turn: Some(self.journal_turn) }, self.child.clone(), web, self.claude_chosen.clone())
         };
 
         self.turn = Some(cx.spawn(async move |this, cx| {
@@ -1206,12 +1380,16 @@ impl Chat {
                                 chat.flush_tool_event();
                                 if is_error {
                                     chat.mark_running_step_failed();
-                                    chat.emit(TurnEvent::Error(text.clone()));
-                                    chat.push_claude_error(text);
+                                    let shown = chat.push_claude_error(text.clone());
+                                    // The phone too gets our words for a model it can't choose.
+                                    chat.emit(TurnEvent::Error(if shown == crate::claude_health::NO_SUCH_MODEL { shown } else { text }));
                                 } else if !chat.replied() {
                                     // No deltas came: the result is the reply.
                                     chat.emit(TurnEvent::Text(text.clone()));
                                     chat.append_reply(&text, false, Provider::Claude);
+                                }
+                                if !is_error {
+                                    chat.say_model();
                                 }
                                 // Done now: the process exits a little later.
                                 if !std::mem::replace(&mut finished, true) {
@@ -1220,6 +1398,7 @@ impl Chat {
                                     chat.name_chat(crate::chat_name::Who::Claude, cx);
                                 }
                             }
+                            RunEvent::AnsweredBy(model) => chat.answered_by = Some(model),
                             RunEvent::Health { state, structured } => chat.turn_health = Some((state, structured)),
                             // After the result too: still shown, and saved.
                             RunEvent::Err(e) => {
@@ -1265,6 +1444,7 @@ impl Chat {
         if t.is_empty() {
             return;
         }
+        self.it_got_there();
         if !matches!(self.agent_log.last(), Some(Line::Assistant(_))) {
             self.agent_log.push(Line::Assistant(String::new()));
             self.line_providers.insert(self.agent_log.len() - 1, from);
@@ -1334,7 +1514,6 @@ impl Chat {
             }
         }
         if !titles.is_empty() {
-            self.changed_turns.insert(self.agent_log.len(), self.journal_turn);
             self.agent_log.push(Line::System(format!("{CHANGED_IN_TURN}{}.", titles.join(", "))));
         }
     }
@@ -1346,6 +1525,7 @@ impl Chat {
         if self.running.is_some() {
             return;
         }
+        self.asked_no_more();
         self.name_changed_notes(cx);
         let last = match self.agent_log.last() {
             Some(Line::Assistant(t)) => t.as_str(),
@@ -1357,7 +1537,10 @@ impl Chat {
         self.calls_made();
         // The finished turn's steps close; an earlier turn's stay.
         let asked = self.agent_log.iter().rposition(|l| matches!(l, Line::User(_))).unwrap_or(0);
-        self.opened_steps.retain(|&at| at < asked);
+        // (Under the pill they stay as he left them: nothing moves.)
+        if crate::live_steps::look() == crate::live_steps::Look::LastThree {
+            self.opened_steps.retain(|&at| at < asked);
+        }
         self.opened_edits.retain(|&at| at < asked);
         self.agent_streaming = false;
         self.save_current_chat(cx);
@@ -1374,7 +1557,6 @@ impl Chat {
             .then(|| self.agent_log.iter().rposition(|l| matches!(l, Line::User(_))).map_or(0, |i| i + 1));
         let name = |p: &Provider| match p {
             Provider::Ollama => "ollama",
-            #[cfg(feature = "openrouter")]
             Provider::OpenRouter => "key",
             Provider::Local => "local",
             Provider::Claude | Provider::Nobody => "claude",
@@ -1422,7 +1604,14 @@ impl Chat {
         match persistence::save_chat_lines(self.current_chat, &title, &self.agent_log, &self.line_uids, open_from, &providers) {
             Ok((id, uids)) => {
                 self.line_uids = uids;
-                self.current_chat = Some(id);
+                if !self.steps_unread {
+                    persistence::save_step_notes(id, &self.line_uids, &self.steps);
+                }
+                self.got_is_saved(id);
+                if self.current_chat.replace(id).is_none() {
+                    self.quotes_saved_as(id);
+                    self.waiting_saved_as(id);
+                }
                 self.chat_saved_hash = hash;
                 // A turn still open is marked, for the next launch to say
                 // it was cut off if it never ends (`close_cut_turns`).
@@ -1448,6 +1637,8 @@ impl Chat {
         // same saved chat shown again keeps them.
         if id.is_none() || id != self.current_chat {
             self.drop_files();
+            // Its questions stay with it, and don't go when it's opened.
+            self.hold_waiting(crate::waiting::Held::Kept);
         }
         // Another chat: the quiz was this one's.
         self.quiz = None;
@@ -1456,32 +1647,37 @@ impl Chat {
         self.store_cut_seen = self.cut;
         self.cut_by = persistence::cut_by();
         self.web_found.clear();
-        // Ollama's history is rebuilt from the chat's lines (none for a
-        // new chat: it's primed on the first message).
-        self.ollama_history = if lines.is_empty() {
-            Vec::new()
-        } else {
-            agent_panel::ollama_history(&crate::app::compose_ollama_prompt(note), &lines[self.cut.min(lines.len())..], agent_panel::HISTORY_BUDGET)
-        };
         self.agent_log = lines;
         self.line_uids.clear();
         self.error_details.clear();
-        self.changed_turns.clear();
         self.steps.clear();
+        self.steps_unread = false;
         self.writing = None;
         self.unlabeled.clear();
         self.early.clear();
         self.last_labeled = None;
+        self.asked = None;
         self.tool_event_due = None;
         self.opened_steps.clear();
         self.opened_edits.clear();
+        self.forget_quotes(None);
+        self.usage_for(id);
         self.current_chat = id;
+        // Ollama's history is rebuilt from the chat's lines (none for a
+        // new chat: it's primed on the first message).
+        crate::mcp::known::forget(self.journal_turn);
+        self.history_note = open_id(note);
+        self.ollama_history = if self.agent_log.is_empty() {
+            Vec::new()
+        } else {
+            self.gives(note);
+            let end = self.agent_log.len();
+            agent_panel::ollama_history(&crate::app::compose_local_prompt(note), &self.with_words(self.cut.min(end), end, 0), agent_panel::HISTORY_BUDGET)
+        };
+        self.got = crate::chat_lines::Got::of(id);
         self.line_providers.clear();
-        #[cfg(feature = "openrouter")]
-        self.line_costs.clear();
-        #[cfg(feature = "openrouter")]
+        self.line_notes.clear();
         self.turn_notes.clear();
-        #[cfg(feature = "openrouter")]
         self.made_notes.clear();
         // Every window: new views, and the chat's end.
         self.shown += 1;
@@ -1498,7 +1694,7 @@ impl Chat {
     }
 
     /// The running state in words: the running step's own label
-    /// ("Searching for “wgpu shaders”…") once the bridge saw its call,
+    /// ("Looking for “wgpu shaders”…") once the bridge saw its call,
     /// else the state's.
     pub fn state_words(&self) -> String {
         self.running_step().and_then(|at| self.steps.get(&at)).map(|s| s.live.clone()).unwrap_or_else(|| self.activity.line())
@@ -1518,7 +1714,7 @@ impl Chat {
     }
 
     /// The tool line the turn is on, if nothing came after it.
-    fn running_step(&self) -> Option<usize> {
+    pub(crate) fn running_step(&self) -> Option<usize> {
         if !self.agent_streaming {
             return None;
         }
@@ -1586,12 +1782,14 @@ impl Chat {
         step.call = self.writing_web.take().filter(|_| crate::live_steps::is_web(tool));
         if let Some(early) = early {
             step.journal = early.journal;
+            step.opens = early.opens;
+            step.asked = early.asked;
             if early.missed {
                 step.didnt_work(early.why);
             }
         }
         self.push_tool_line(crate::live_steps::stored_line(tool, Some(&step)));
-        self.emit(TurnEvent::Tool { name: tool.into(), label: Some(step.live.clone()) });
+        self.emit(TurnEvent::Tool { name: tool.into(), label: Some(step.for_phone()) });
         self.steps.insert(self.agent_log.len() - 1, step);
         self.activity = activity;
         // A piece of a call's arguments draws nothing by itself.
@@ -1629,7 +1827,7 @@ impl Chat {
         let at = self.agent_log.len() - 1;
         match early {
             Some(step) => {
-                self.emit(TurnEvent::Tool { name: tool.into(), label: Some(step.live.clone()) });
+                self.emit(TurnEvent::Tool { name: tool.into(), label: Some(step.for_phone()) });
                 self.steps.insert(at, step);
             }
             None => {
@@ -1667,7 +1865,7 @@ impl Chat {
         let at = self.unlabeled.remove(i).unwrap_or_default();
         if self.tool_event_due == Some(at) {
             self.tool_event_due = None;
-            self.emit(TurnEvent::Tool { name: step.tool.clone(), label: Some(step.live.clone()) });
+            self.emit(TurnEvent::Tool { name: step.tool.clone(), label: Some(step.for_phone()) });
         }
         self.steps.insert(at, step);
         self.last_labeled = Some(at);
@@ -1690,6 +1888,83 @@ impl Chat {
         }
     }
 
+    /// The changes this chat's steps made, saved or not.
+    pub(crate) fn step_entries(&self) -> std::collections::HashSet<u64> {
+        self.steps.values().chain(&self.early).filter_map(|s| s.journal).collect()
+    }
+
+    /// `turn` is the one being answered: its steps may still come.
+    pub(crate) fn under_way(&self, turn: u64) -> bool {
+        self.agent_streaming && self.journal_turn == turn
+    }
+
+    /// The notes the last labelled call was about, or found.
+    pub(crate) fn step_opens(&mut self, opens: crate::live_steps::Opens) {
+        let step = match self.last_labeled {
+            Some(at) => self.steps.get_mut(&at),
+            None => self.early.back_mut(),
+        };
+        if let Some(s) = step {
+            s.opens = opens;
+        }
+    }
+
+    /// The last labelled call waits for the user's yes, as question `id`.
+    /// Its step knows (none, if it isn't this panel's); if the call isn't
+    /// made after all, it says so, and why.
+    pub(crate) fn step_asked(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.asked = None;
+        if !self.agent_streaming {
+            return;
+        }
+        let step = match self.last_labeled {
+            Some(at) => self.steps.get_mut(&at),
+            None => self.early.back_mut(),
+        };
+        let Some(s) = step else { return };
+        s.asked = Some(id);
+        self.asked = Some(id);
+        let Some(end) = crate::ai_ask::outcome(id) else { return };
+        cx.spawn(async move |chat, cx| {
+            let Ok(not_made) = end.recv().await else { return };
+            let _ = chat.update(cx, |c, cx| {
+                let Some(s) = c.asked_step(id) else { return };
+                s.asked = None;
+                // (Stopped meanwhile: it says that.)
+                if let Some(why) = not_made.filter(|_| !s.failed) {
+                    s.didnt_work(Some(why));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The step whose call question `id` was about.
+    fn asked_step(&mut self, id: u64) -> Option<&mut crate::live_steps::Step> {
+        self.steps.values_mut().chain(self.early.iter_mut()).find(|s| s.asked == Some(id))
+    }
+
+    /// The call asked about made journal entry `entry`, in chat turn
+    /// `turn`: its step's Undo, if it's this chat's.
+    pub(crate) fn asked_step_journal(&mut self, tool: &str, entry: u64, turn: Option<u64>) {
+        if turn != Some(self.journal_turn) {
+            return;
+        }
+        let Some(id) = self.asked else { return };
+        if let Some(s) = self.asked_step(id).filter(|s| s.tool == tool) {
+            s.journal = Some(entry);
+        }
+    }
+
+    /// The call asked about went through: what its step opens.
+    pub(crate) fn asked_step_opens(&mut self, tool: &str, opens: crate::live_steps::Opens) {
+        let Some(id) = self.asked.take() else { return };
+        if let Some(s) = self.asked_step(id).filter(|s| s.tool == tool && !s.missed) {
+            s.opens = opens;
+        }
+    }
+
     /// The last labelled call didn't work (the bridge has its result): its
     /// step says so, with why.
     pub(crate) fn step_didnt_work(&mut self, why: crate::live_steps::Why) {
@@ -1702,8 +1977,27 @@ impl Chat {
         }
     }
 
+    /// Searches for pictures that failed after the app let them through:
+    /// their steps say so.
+    fn searches_missed(&mut self) {
+        let missed = crate::web_finds::take_missed(self.journal_turn);
+        if missed.is_empty() {
+            return;
+        }
+        // This turn's only, the newest first: the same words may have been
+        // looked for before, and found something.
+        let turn = self.agent_log.iter().rposition(|l| matches!(l, Line::User(_))).unwrap_or(0);
+        for live in missed {
+            let at = self.steps.iter().filter(|(at, s)| **at > turn && s.tool == crate::web_finds::FIND && s.live == live).map(|(at, _)| *at).max();
+            if let Some(s) = at.and_then(|at| self.steps.get_mut(&at)) {
+                s.didnt_work(Some(crate::live_steps::Why::Other));
+            }
+        }
+    }
+
     /// A tool event still waiting for its label goes now, without one.
     fn flush_tool_event(&mut self) {
+        self.searches_missed();
         if let Some(at) = self.tool_event_due.take() {
             let name = crate::live_steps::tool_of(&self.agent_log[at]).unwrap_or_default().to_string();
             self.emit(TurnEvent::Tool { name, label: None });
@@ -1715,7 +2009,8 @@ impl Chat {
     pub(crate) fn mark_running_step_failed(&mut self) {
         // One still being written was never made: no line.
         self.writing = None;
-        for s in self.steps.values_mut().filter(|s| s.waiting) {
+        // So is one still asked about.
+        for s in self.steps.values_mut().filter(|s| s.waiting || s.asked.is_some()) {
             s.waiting = false;
             s.failed = true;
         }
@@ -1729,7 +2024,6 @@ impl Chat {
     }
 
     /// The last step's tool failed (OpenRouter says so after it ran): its ✕.
-    #[cfg(feature = "openrouter")]
     pub(crate) fn mark_last_step_failed(&mut self) {
         let Some(at) = self.agent_log.iter().rposition(|l| crate::live_steps::tool_of(l).is_some()) else { return };
         let tool = crate::live_steps::tool_of(&self.agent_log[at]).unwrap_or_default().to_string();
@@ -1780,6 +2074,7 @@ impl Chat {
         self.save_current_chat(cx);
         let before = self.current_chat;
         let (mut lines, mut uids) = persistence::load_chat_with_uids(id);
+        let steps = persistence::load_step_notes(id, &lines, &uids);
         if uids.last().and_then(|u| u.as_deref()) == Some(line_uid) {
             lines.pop();
             uids.pop();
@@ -1787,6 +2082,7 @@ impl Chat {
         let prompt_note = note.clone().and_then(|uid| note_for_prompt(&uid, cx));
         self.show_chat(Some(id), lines, prompt_note.as_ref());
         self.line_uids = uids;
+        self.take_step_notes(steps);
         // Its uid before the turn starts: the question is saved as it's
         // sent (`start`), under the uid it came with.
         let at = self.agent_log.len();
@@ -1810,8 +2106,16 @@ impl Chat {
     /// Show saved chat `id` with its lines' uids (8a's save by uid).
     fn show_saved(&mut self, id: i64, note: Option<&PromptNote>) {
         let (lines, uids) = persistence::load_chat_with_uids(id);
+        let steps = persistence::load_step_notes(id, &lines, &uids);
         self.show_chat(Some(id), lines, note);
         self.line_uids = uids;
+        self.take_step_notes(steps);
+    }
+
+    /// What a saved chat's steps open (`persistence::load_step_notes`).
+    fn take_step_notes(&mut self, steps: Option<HashMap<usize, crate::live_steps::Step>>) {
+        self.steps_unread = steps.is_none();
+        self.steps = steps.unwrap_or_default();
     }
 
     /// Put back the session's chat (`id`), about `note`.
@@ -1832,6 +2136,9 @@ impl Chat {
         }
         if let Err(e) = persistence::delete_chat(id) {
             eprintln!("delete chat {id}: {e}");
+        } else {
+            crate::waiting::chat_deleted(id);
+            self.forget_quotes(Some(id));
         }
         if let Some(shared) = crate::shared::get(cx) {
             shared.update(cx, |sh, cx| { cx.notify(); sh.chats = persistence::list_chats() });
@@ -1842,6 +2149,9 @@ impl Chat {
     /// Switch to `to`, named `name`: the HTTP history is cleared so one AI
     /// never gets the other's.
     pub fn switch_to(&mut self, to: Provider, name: &str, cx: &mut Context<Self>) {
+        if self.provider != to {
+            self.hold_waiting(crate::waiting::Held::Switched(name.to_string()));
+        }
         crate::app::switch_provider(&mut self.provider, to, name, &mut self.ollama_history, &mut self.agent_log, self.cut);
         self.history_for = None;
         cx.notify();
@@ -1860,7 +2170,7 @@ fn local_turn(
     tx: &async_channel::Sender<crate::local_ai::stream::LocalEvent>,
 ) {
     use crate::local_ai::stream::{Asking, LocalEvent, Limits, run_turn, tools_from};
-    let model = match crate::local_ai::model_to_use(model, &crate::local_ai::models(host).unwrap_or_default()) {
+    let model = match crate::local_ai::model_for(model, host) {
         Some(m) => m,
         None => {
             history.push(serde_json::json!({ "role": "user", "content": msg }));
@@ -1869,9 +2179,19 @@ fn local_turn(
             return;
         }
     };
-    let tools = tools_from(crate::mcp::tool_specs_pub());
+    let tools = tools_from(crate::tool_words::specs());
     let asking = Asking { base: host, model: &model, tools: &tools, limits: Limits::default() };
     run_turn(msg, asking, history, dispatch, tx);
+}
+
+/// The open note a prompt shows: none, a locked one (`Some(None)`: it
+/// doesn't say which), or its id.
+fn open_id(note: Option<&PromptNote>) -> Option<Option<learning_skills_core::DocId>> {
+    match note? {
+        PromptNote::Shown { id, .. } => Some(Some(*id)),
+        PromptNote::Locked => Some(None),
+        PromptNote::None => None,
+    }
 }
 
 /// `first` and every event already waiting after it, in order.
@@ -1890,17 +2210,16 @@ pub(crate) fn turn_dir() -> std::path::PathBuf {
 }
 
 /// How a typed turn starts Claude Code: one prompt, streamed back, with
-/// only the app's own tools (`claude_bin::only_our_tools`).
-pub(crate) fn claude_command(claude: &std::path::Path, prompt: &str, mcp_config: &std::path::Path, dir: &std::path::Path, web: crate::web_pages::Web) -> std::process::Command {
+/// only the app's own tools (`claude_bin::only_our_tools`). The prompt is
+/// given to it once it runs (`claude_bin::hand_over`), never here.
+pub(crate) fn claude_command(claude: &std::path::Path, mcp_config: &std::path::Path, dir: &std::path::Path, web: crate::web_pages::Web) -> std::process::Command {
     let mut cmd = std::process::Command::new(claude);
     cmd.arg("-p")
-        .arg(prompt)
         .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
         // Claude Code keeps no copy of the turn (claude-no-copy.md).
         .arg("--no-session-persistence")
         .current_dir(dir)
-        // `claude -p` reads a stdin that isn't a terminal before it starts.
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     crate::claude_bin::only_our_tools(&mut cmd, mcp_config, web);
@@ -1923,6 +2242,7 @@ pub(crate) fn run_claude(
     Prompts { fresh, turn }: Prompts,
     child_handle: ChildHandle,
     web: crate::web_pages::Web,
+    chosen: crate::claude_model::Choice,
 ) -> async_channel::Receiver<RunEvent> {
     let (tx, rx) = async_channel::unbounded::<RunEvent>();
     let mcp_config = persistence::mcp_config_path();
@@ -1936,7 +2256,8 @@ pub(crate) fn run_claude(
         };
         // The one run.
         let run = |prompt: &str| {
-            let mut cmd = claude_command(&claude, prompt, &mcp_config, &dir, web);
+            let mut cmd = claude_command(&claude, &mcp_config, &dir, web);
+            crate::claude_model::add(&mut cmd, &chosen);
             // Its calls come back through its MCP server with the turn.
             if let Some(t) = turn {
                 crate::mcp_bridge::for_turn(&mut cmd, t);
@@ -1952,6 +2273,7 @@ pub(crate) fn run_claude(
                     return;
                 }
             };
+            crate::claude_bin::hand_over(&mut child, prompt);
             // Drained alongside stdout, so a full pipe can't stall it.
             let stderr = child.stderr.take().map(|mut e| {
                 std::thread::spawn(move || {
@@ -1964,6 +2286,7 @@ pub(crate) fn run_claude(
             // What the stream's fields say (claude-bare-ready.md).
             let mut health = crate::claude_health::Health::default();
             let mut stopped = false;
+            let mut by = String::new();
             let health_event = |h: &crate::claude_health::Health| RunEvent::Health { state: h.state(), structured: h.structured() };
             if let Some(out) = child.stdout.take() {
                 let mut first = true;
@@ -1980,6 +2303,10 @@ pub(crate) fn run_claude(
                             let _ = tx.send_blocking(RunEvent::Err(crate::claude_health::TOOLS_DIDNT_LOAD.into()));
                             stopped = true;
                             break;
+                        }
+                        if let Some(m) = crate::claude_model::of_line(&v).filter(|m| *m != by) {
+                            by = m.to_string();
+                            let _ = tx.send_blocking(RunEvent::AnsweredBy(by.clone()));
                         }
                     }
                     let Some(ev) = agent_panel::parse_stream_line(&line) else { continue };
@@ -2022,7 +2349,7 @@ pub(crate) fn run_claude(
 pub const STOPPED: &str = "Stopped by you.";
 /// Under a turn that never ended: the app quit (crashed, killed) while it
 /// was answering (`persistence::close_cut_turns`).
-pub const CUT_OFF: &str = "Cut off when Robora quit unexpectedly.";
+pub const CUT_OFF: &str = "Cut off when Limaci quit unexpectedly.";
 /// A reply streaming without a paragraph's end is saved this often.
 const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// After a turn that read a file he handed over and changed notes:
@@ -2273,6 +2600,6 @@ mod no_copy_tests;
 #[path = "reply_label_tests.rs"]
 mod reply_label_tests;
 
-#[cfg(all(test, feature = "openrouter"))]
+#[cfg(test)]
 #[path = "openrouter_chat_tests.rs"]
 mod openrouter_chat_tests;

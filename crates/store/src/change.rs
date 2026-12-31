@@ -306,6 +306,22 @@ impl Change {
         serde_json::to_string(self).expect("a change serializes")
     }
 
+    /// A change as a device sent it to a hub (the Mac's or the server's),
+    /// or why it's refused: one this build can't read, or a chat (8a) or
+    /// AI-access (0a) op out of its limits (`Op::check`) or with more than
+    /// its own fields. An unknown one (say `claude_session`) is refused,
+    /// not dropped on the way in.
+    pub fn from_device(raw: &str) -> Result<Change, &'static str> {
+        let c = Change::from_json(raw).ok_or("a change this hub can't read")?;
+        if c.op.is_chat() || c.op.is_ai_access() {
+            let sent = serde_json::from_str::<serde_json::Value>(raw).ok().and_then(|v| v.get("op").cloned());
+            if c.op.check().is_err() || sent.is_none() || sent != serde_json::to_value(&c.op).ok() {
+                return Err(if c.op.is_chat() { "a chat change out of bounds" } else { "an AI-access change out of bounds" });
+            }
+        }
+        Ok(c)
+    }
+
     /// `None` for a payload this build can't read (a newer version, or
     /// not a change at all).
     pub fn from_json(s: &str) -> Option<Change> {

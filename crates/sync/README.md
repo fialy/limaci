@@ -10,6 +10,7 @@ What happens in a sync round: push the changes made here, pull the new ones, app
 - `Transport`: the trait a hub connection implements (`push`, `pull`, and the pictures' calls).
 - `apply_remote`, `apply_batch` (`src/apply.rs`): the rules for applying pulled changes.
 - `merge::merge` (`src/merge.rs`): the three-way merge of a note's blocks.
+- `src/table_merge.rs`: the same for one table's rows, columns and cells.
 - `sync_files` (`src/files.rs`): the pictures' part of a round.
 
 The rules nobody may break:
@@ -18,7 +19,7 @@ The rules nobody may break:
 - The cursor moves only after its batch is applied.
 - Applying the same change twice has no further effect.
 - An edit never loses to a delete.
-- Words are never lost: the same block's text edited on two devices keeps both versions. A table is the exception today: when two devices change its cells, the later table is kept whole.
+- Words are never lost: the same block's text edited on two devices keeps both versions. A table is merged cell by cell, and a cell edited on both has both versions in it.
 
 Every device has to speak the same protocol, so it is not changed lightly.
 

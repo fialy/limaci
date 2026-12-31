@@ -11,6 +11,10 @@ impl Editor {
     /// it would run into a word. False with no caret (nothing is put in).
     pub(crate) fn insert_dictated(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let Some(sel) = self.core.sel.filter(|_| !self.read_only) else { return false };
+        // The words are never lost: at the caret, the recording kept.
+        if self.holds_unfinished() {
+            self.core.set_sel(super::Sel::caret(sel.caret));
+        }
         let before = self.block_text(sel.caret.block).and_then(|(_, t)| t.get(..sel.caret.offset)?.chars().last());
         let joins = text.starts_with(|c: char| c.is_whitespace() || ".,;:!?)".contains(c));
         let text = if before.is_some_and(|c| !c.is_whitespace()) && !joins { format!(" {text}") } else { text.to_string() };

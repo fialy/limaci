@@ -5,7 +5,9 @@
 //!
 //! While one plays or records, one clock (`run`) wakes when what's shown
 //! changes: the second, or the next bars of the waveform (`next_drawing`).
-//! Otherwise there's none.
+//! Otherwise there's none. While one records, the clock takes the level
+//! too, ten times a second; only a window with that recording on screen
+//! is drawn as often, for the live waveform.
 
 use crate::app::Workspace;
 use crate::editor::render::AudioAction;
@@ -175,7 +177,7 @@ fn next_wake(sh: &Shared) -> Option<Duration> {
         let step = next_drawing(t, c.len, crate::design::motion::system_reduced());
         step.min(c.len - t + END).max(0.05)
     });
-    let records = sh.recording.as_ref().map(|r| to_next_second(r.time()));
+    let records = sh.recording.as_ref().map(|r| if r.level().is_some() { crate::tries_strip::PER_BAR.as_secs_f32() } else { to_next_second(r.time()) });
     plays.into_iter().chain(records).reduce(f32::min).map(Duration::from_secs_f32)
 }
 
@@ -222,8 +224,17 @@ pub(crate) fn drop_clips_of(shared: &Entity<Shared>, owner: EntityId, keep: Opti
 /// A second has passed: the windows that show what plays or records are
 /// drawn again. What has ended is back at its start.
 fn tick(shared: &Entity<Shared>, cx: &mut App) {
-    let notes = shared.update(cx, |sh, _| {
-        let mut notes: Vec<DocId> = sh.recording.iter().map(|r| r.note()).collect();
+    let (notes, live) = shared.update(cx, |sh, cx| {
+        let (mut notes, mut live) = (Vec::new(), None);
+        if let Some(r) = &mut sh.recording {
+            let now = cx.background_executor().now();
+            r.hear(now);
+            if r.is_due(now, Duration::from_secs_f32(to_next_second(r.time()))) {
+                notes.push(r.note());
+            } else if r.level().is_some() && !crate::design::motion::system_reduced() {
+                live = Some(r.note());
+            }
+        }
         let mut next = None;
         for c in sh.clips.iter_mut().filter(|c| c.sound.is_some()) {
             notes.push(c.note);
@@ -244,11 +255,12 @@ fn tick(shared: &Entity<Shared>, cx: &mut App) {
                 }
             }
         }
-        notes
+        (notes, live)
     });
     crate::shared::for_other_windows(cx, shared.entity_id(), |ws, _, cx| {
         ws.drop_gone_clips(cx);
         ws.redraw_for(&notes, cx);
+        ws.redraw_live(live, cx);
     });
 }
 
@@ -256,6 +268,15 @@ impl Workspace {
     fn redraw_for(&self, notes: &[DocId], cx: &mut Context<Self>) {
         let shown = std::iter::once(self.current).chain(self.panes.parked.values().map(|p| p.current));
         if shown.flatten().any(|n| notes.contains(&n)) {
+            cx.notify();
+        }
+    }
+
+    /// The recording in `note` has another bar: drawn only where it's on
+    /// screen.
+    fn redraw_live(&self, note: Option<DocId>, cx: &mut Context<Self>) {
+        let mut panes = std::iter::once((self.current, &self.editor)).chain(self.panes.parked.values().map(|p| (p.current, &p.editor)));
+        if note.is_some() && panes.any(|(n, ed)| n == note && ed.read(cx).sees_recording()) {
             cx.notify();
         }
     }
@@ -280,6 +301,7 @@ impl Workspace {
             }
             AudioAction::RecordAgain(block) => return self.record_again(block, cx),
             AudioAction::AnotherTry(block) => return self.another_try(block, cx),
+            AudioAction::Feedback(block) => return self.get_feedback(block, cx),
             AudioAction::Toggle(b) | AudioAction::Skip(b, _) | AudioAction::Seek { block: b, .. } | AudioAction::Play(b) | AudioAction::Both(b, _) => b,
         };
         // Record Again runs into it: it doesn't play meanwhile.
@@ -305,6 +327,7 @@ impl Workspace {
     /// Recording `f` of `note` does `action`, for `owner` (a pane and its
     /// window). What else plays is paused when it starts.
     fn act_on(&mut self, note: DocId, f: Found, then: Option<Found>, owner: (EntityId, EntityId), action: &AudioAction, cx: &mut Context<Self>) -> Result<(), String> {
+        let block = f.block;
         let (notes, done) = self.shared.update(cx, |sh, _| {
             let was = sh.clips.iter().position(|c| c.note == note && c.block == f.block).map(|i| sh.clips.remove(i));
             let mut c = match was.filter(|c| c.src == f.src) {
@@ -332,7 +355,7 @@ impl Workspace {
                         (start, c.at) = (false, 0.);
                     }
                 }
-                AudioAction::StopRecording(_) | AudioAction::RecordAgain(_) | AudioAction::AnotherTry(_) => {}
+                AudioAction::StopRecording(_) | AudioAction::RecordAgain(_) | AudioAction::AnotherTry(_) | AudioAction::Feedback(_) => {}
             }
             let mut notes = vec![note];
             let mut done = Ok(());
@@ -350,6 +373,9 @@ impl Workspace {
             (notes, done)
         });
         self.clips_changed(notes, cx);
+        if sounds(self.sh(cx), note, block) {
+            self.hush_said(None, cx);
+        }
         done
     }
 
@@ -366,6 +392,12 @@ impl Workspace {
 
     /// The microphone is about to be used: what plays is paused.
     pub(crate) fn pause_clips(&mut self, cx: &mut Context<Self>) {
+        self.pause_note_clips(cx);
+        self.hush_said(None, cx);
+    }
+
+    /// `pause_clips`, but for a transcript's pane (`said_pane`).
+    pub(crate) fn pause_note_clips(&mut self, cx: &mut Context<Self>) {
         let notes: Vec<DocId> = self.shared.update(cx, |sh, _| {
             let plays = sh.clips.iter_mut().filter(|c| c.sound.is_some() || c.held);
             plays.map(|c| {
@@ -408,6 +440,7 @@ impl Workspace {
     pub(crate) fn drop_window_clips(&mut self, cx: &mut App) {
         let me = self.me;
         self.shared.update(cx, |sh, _| sh.clips.retain(|c| Some(c.window) != me));
+        self.drop_window_said(cx);
     }
 
     /// `note`'s recordings, as their blocks are drawn.

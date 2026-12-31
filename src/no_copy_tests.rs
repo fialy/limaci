@@ -20,10 +20,10 @@ fn every_command() -> Vec<(String, std::process::Command)> {
     let (claude, mcp, dir) = (Path::new("/bin/claude"), Path::new("/tmp/mcp.json"), Path::new("/tmp"));
     let mut out = Vec::new();
     for web in [Web::Off, Web::Ask, Web::On] {
-        out.push((format!("typed {web:?}"), super::claude_command(claude, "hi", mcp, dir, web)));
+        out.push((format!("typed {web:?}"), super::claude_command(claude, mcp, dir, web)));
         out.push((format!("live {web:?}"), crate::live::live_command(claude, mcp, web)));
     }
-    out.push(("name".into(), crate::chat_name::command(claude, "hi", dir)));
+    out.push(("name".into(), crate::chat_name::command(claude, dir)));
     out
 }
 
@@ -147,7 +147,7 @@ fn a_typed_turn_and_live_leave_no_transcript() {
     // Typed.
     let f = fake.clone();
     let prompts = super::Prompts { fresh: "SYNC TEST fresh".into(), turn: None };
-    let rx = super::run_claude(move || Some(f), dir.clone(), prompts, Default::default(), Web::Off);
+    let rx = super::run_claude(move || Some(f), dir.clone(), prompts, Default::default(), Web::Off, Default::default());
     let mut replied = false;
     while let Ok(ev) = rx.recv_blocking() {
         replied |= matches!(ev, RunEvent::Claude(ClaudeEvent::Result { .. }));

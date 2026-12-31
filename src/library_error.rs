@@ -2,10 +2,12 @@
 //! opened or read at launch. It writes, syncs and pairs nothing (the
 //! library is shut: `persistence::library_error`). It offers Show in
 //! Finder, Copy details, Quit (Esc, ⌘.) and Try again (Return: a fresh
-//! start of the app). The strip along the top drags the window.
+//! start of the app). A library a newer Robora saved says to update instead
+//! (`store::format`). The strip along the top drags the window.
 
 use crate::design::{color, dialog, shape};
 use crate::ui::TitleBarExt;
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use std::path::PathBuf;
 
@@ -29,6 +31,27 @@ impl LibraryErrorView {
         Self { error, path, focus: cx.focus_handle(), focused_once: false, copied: false, on_retry, on_quit }
     }
 
+    /// Saved by a newer Robora: the file is fine, this app is too old.
+    fn newer(&self) -> bool {
+        self.error == learning_skills_store::format::NEWER
+    }
+
+    /// The title, and what to do.
+    fn words(&self) -> (&'static str, &'static str) {
+        if self.newer() {
+            return (
+                "Update Limaci to open your notes",
+                "These notes were saved by a newer version of Limaci. Nothing has been changed, and this version won't write to them. \
+                 Quit, install the newest version, then open it again.",
+            );
+        }
+        (
+            "Your library couldn't be opened",
+            "Nothing has been changed, and the app won't write to it until it opens normally. \
+             Show the file in Finder and copy it somewhere safe before you try again.",
+        )
+    }
+
     /// What a tester sends us: the app's and macOS's versions, the file,
     /// the error. No note content, and no user name: the home folder is
     /// written "~".
@@ -36,7 +59,7 @@ impl LibraryErrorView {
         let home = dirs::home_dir();
         let home = home.as_deref();
         format!(
-            "Robora {}\nmacOS {}\nLibrary: {}\nError: {}\n",
+            "Limaci {}\nmacOS {}\nLibrary: {}\nError: {}\n",
             env!("CARGO_PKG_VERSION"),
             macos_version(),
             tilde(&self.path, home),
@@ -121,6 +144,7 @@ impl Render for LibraryErrorView {
         }
         let small = |s: String| div().text_size(px(shape::ui_small())).text_color(color::muted_foreground()).child(s);
         let path = self.path.clone();
+        let (title, body) = self.words();
         div()
             .id("library-error")
             .debug_selector(|| "library-error".into())
@@ -143,13 +167,10 @@ impl Render for LibraryErrorView {
                             .text_size(px(shape::dialog_title()))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(color::foreground())
-                            .child("Your library couldn't be opened"),
+                            .child(title),
                     )
-                    .child(div().text_size(px(shape::ui_text())).text_color(color::foreground()).child(
-                        "Nothing has been changed, and the app won't write to it until it opens normally. \
-                         Show the file in Finder and copy it somewhere safe before you try again.",
-                    ))
-                    .child(small(format!("What macOS said: {}", self.error)))
+                    .child(div().text_size(px(shape::ui_text())).text_color(color::foreground()).child(body))
+                    .when(!self.newer(), |d| d.child(small(format!("What macOS said: {}", self.error)).debug_selector(|| "library-error-said".into())))
                     .child(small(self.path.display().to_string()))
                     .child(
                         div()
@@ -215,6 +236,29 @@ mod tests {
         (v, cx)
     }
 
+    /// A newer build's library, opened for real: the words say to update,
+    /// and macOS isn't blamed. Any other error keeps the usual ones.
+    #[gpui::test]
+    fn a_newer_builds_library_says_to_update(cx: &mut TestAppContext) {
+        let d = crate::persistence::TestDir::new("newer-library");
+        let db = d.0.join("library.db");
+        rusqlite::Connection::open(&db).unwrap().pragma_update(None, "user_version", learning_skills_store::format::FORMAT + 1).unwrap();
+        let e = crate::persistence::open_at(&db).unwrap_err().to_string();
+        let (v, cx) = cx.add_window_view(|_, cx| LibraryErrorView::with_hooks(e, db, |_| {}, |_| {}, cx));
+        cx.simulate_resize(size(px(900.), px(600.)));
+        cx.run_until_parked();
+        assert_eq!(v.read_with(cx, |v, _| v.words().0), "Update Limaci to open your notes");
+        assert!(cx.debug_bounds("library-error-card").is_some());
+        assert!(cx.debug_bounds("library-error-said").is_none(), "macOS said nothing");
+        v.update(cx, |v, cx| {
+            v.error = "file is not a database".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(v.read_with(cx, |v, _| v.words().0), "Your library couldn't be opened");
+        assert!(cx.debug_bounds("library-error-said").is_some());
+    }
+
     // One test, so the counters aren't shared between tests run at once.
     #[gpui::test]
     fn the_screen_takes_return_esc_and_cmd_dot_copies_details_and_leaves_cmd_q_to_the_menu(cx: &mut TestAppContext) {
@@ -251,7 +295,7 @@ mod tests {
         cx.simulate_click(b.center(), Modifiers::none());
         cx.run_until_parked();
         let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
-        assert!(copied.contains(&format!("Robora {}", env!("CARGO_PKG_VERSION"))), "{copied}");
+        assert!(copied.contains(&format!("Limaci {}", env!("CARGO_PKG_VERSION"))), "{copied}");
         assert!(copied.contains("\nmacOS "), "{copied}");
         assert!(copied.contains("Library: ~/lsk-test/library.db"), "{copied}");
         if let Some(h) = dirs::home_dir().filter(|h| h.as_os_str().len() > 1) {

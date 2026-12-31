@@ -122,10 +122,10 @@ fn stop_keeps_the_question_and_answers_the_calls_waiting(cx: &mut TestAppContext
     assert!(!ws.update(cx, |ws, cx| ws.stop_ai(cx)));
 }
 
-/// Esc stops the AI from the AI panel's field and from the note when it
-/// has nothing of its own to close; not while a rename has it.
+/// Esc stops the AI from the AI panel's field and its messages; from the
+/// note it doesn't (⌘. does), nor while a rename has it.
 #[gpui::test]
-fn esc_stops_the_ai_where_nothing_else_wants_it(cx: &mut TestAppContext) {
+fn esc_stops_the_ai_only_in_the_ai_panel(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("ai-stop-esc");
     let _turn = crate::ai_ask::tests::turn();
@@ -144,11 +144,21 @@ fn esc_stops_the_ai_where_nothing_else_wants_it(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("escape");
     assert!(!busy(&ws, cx), "Esc in the AI field stops it");
+    // In a message of the panel's, clicked into.
+    let _tx = turn_running(&ws, cx);
+    let message = ws.read_with(cx, |ws, cx| ws.reply_views.values().next().map(|v| v.editor.read(cx).focus.clone())).expect("a message is shown");
+    cx.update(|window, cx| window.focus(&message, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    assert!(!busy(&ws, cx), "Esc in a message stops it");
     // In the note, with nothing of its own to close.
     let _tx = turn_running(&ws, cx);
     ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    cx.run_until_parked();
     cx.simulate_keystrokes("escape");
-    assert!(!busy(&ws, cx), "Esc in the note stops it");
+    assert!(busy(&ws, cx), "Esc in the note leaves it running");
+    crate::test_keys::press_command(cx, "ai.stop");
+    assert!(!busy(&ws, cx), "\u{2318}. in the note stops it");
     // A rename has Esc first: it's cancelled, the AI goes on.
     let _tx = turn_running(&ws, cx);
     let id = ws.read_with(cx, |ws, _| ws.current.unwrap());
@@ -180,7 +190,7 @@ fn starts(dir: &std::path::Path) -> usize {
 
 fn run(find: impl FnOnce() -> Option<std::path::PathBuf> + Send + 'static, dir: &std::path::Path, handle: &ChildHandle) -> async_channel::Receiver<RunEvent> {
     let prompts = crate::chat::Prompts { fresh: "SYNC TEST fresh".into(), turn: None };
-    crate::chat::run_claude(find, dir.to_path_buf(), prompts, handle.clone(), crate::web_pages::Web::Off)
+    crate::chat::run_claude(find, dir.to_path_buf(), prompts, handle.clone(), crate::web_pages::Web::Off, Default::default())
 }
 
 /// Waits (really) for the run's thread to end.
@@ -420,7 +430,7 @@ fn a_panel_turns_claude_gets_its_turn() {
     for (name, turn, want) in [("with", Some(42), "42"), ("without", None, "")] {
         let (dir, fake) = fake_claude(&format!("turn-{name}"), &format!("printf '%s' \"${}\" > \"$(dirname \"$0\")/turn\"", crate::mcp_bridge::TURN_ENV));
         let prompts = crate::chat::Prompts { fresh: "SYNC TEST fresh".into(), turn };
-        let rx = crate::chat::run_claude(move || Some(fake), dir.clone(), prompts, ChildHandle::default(), crate::web_pages::Web::Off);
+        let rx = crate::chat::run_claude(move || Some(fake), dir.clone(), prompts, ChildHandle::default(), crate::web_pages::Web::Off, Default::default());
         ended(&rx);
         assert_eq!(std::fs::read_to_string(dir.join("turn")).unwrap(), want, "{name}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -913,7 +923,7 @@ fn stop_ends_a_claude_that_ignores_sigterm_and_its_tool_server_goes_too() {
     let _folder = Folder(dir.clone());
     let handle = ChildHandle::default();
     let prompts = crate::chat::Prompts { fresh: "SYNC TEST fresh".into(), turn: Some(41) };
-    let rx = crate::chat::run_claude(move || Some(fake), dir.clone(), prompts, handle.clone(), crate::web_pages::Web::Off);
+    let rx = crate::chat::run_claude(move || Some(fake), dir.clone(), prompts, handle.clone(), crate::web_pages::Web::Off, Default::default());
     let within = |what: &dyn Fn() -> bool, wait: std::time::Duration| {
         let until = std::time::Instant::now() + wait;
         while !what() && std::time::Instant::now() < until {

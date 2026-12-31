@@ -45,8 +45,10 @@ fn shape(lib: &Library, id: DocId) -> Vec<(u64, String)> {
 }
 
 fn run(lib: &mut Library, tool: &str, args: Value) -> Result<Vec<Value>, String> {
-    let assets = std::env::temp_dir().join(format!("lsa-blocks-{}", std::process::id())).join("assets");
-    apply(lib, &Ctx { assets: &assets, web_ok: false }, &Default::default(), tool, &args)
+    let dir = std::env::temp_dir().join(format!("lsa-blocks-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let r = apply(lib, &Ctx { assets: &dir.join("assets"), web_ok: false }, &Default::default(), tool, &args);
+    let _ = std::fs::remove_dir_all(&dir);
+    r
 }
 
 fn is_new(id: u64) -> bool {
@@ -136,10 +138,75 @@ fn read_note_gives_block_ids_when_asked() {
     let r = run(&mut lib, "read_note", json!({ "id_or_slug": id.0.to_string(), "blocks": true })).unwrap();
     let v: Value = serde_json::from_str(r[0]["text"].as_str().unwrap()).unwrap();
     let blocks = v["blocks"].as_array().expect("blocks");
-    let ids: Vec<u64> = blocks.iter().map(|b| b["id"].as_u64().unwrap()).collect();
-    assert_eq!(ids, [101, 102, 103, 104, 105]);
+    let ids: Vec<&str> = blocks.iter().map(|b| b["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["101", "102", "103", "104", "105"]);
     assert_eq!(blocks[1]["markdown"], "two");
     assert!(blocks[4]["markdown"].as_str().unwrap().contains("inner"));
+}
+
+/// Block ids go to the AI and come back as text. They're 63-bit, and
+/// Claude Code (JavaScript) rounds a JSON number past 2^53, so a block
+/// named by a number was never found.
+#[test]
+fn block_ids_go_out_and_come_back_as_text() {
+    const LONG: u64 = 6_917_529_027_641_081_857;
+    for (tool, arg) in [("insert_after_block", "block"), ("replace_block", "block"), ("add_svg", "after_block"), ("add_page", "after_block")] {
+        let specs = crate::mcp::tool_specs_pub();
+        let spec = specs.iter().find(|t| t["name"] == tool).unwrap();
+        assert_eq!(spec["inputSchema"]["properties"][arg]["type"], "string", "{tool}");
+    }
+    let (mut lib, id) = note();
+    lib.get_mut(id).unwrap().blocks[1].id = BlockId(LONG);
+    let s = id.0.to_string();
+    let reply = |r: Vec<Value>| serde_json::from_str::<Value>(r[0]["text"].as_str().unwrap()).unwrap();
+    let read = reply(run(&mut lib, "read_note", json!({ "id_or_slug": s, "blocks": true })).unwrap());
+    let block = read["blocks"][1]["id"].clone();
+    assert_eq!(block, json!(LONG.to_string()), "read_note");
+    let found = reply(run(&mut lib, "search", json!({ "query": "two" })).unwrap());
+    assert_eq!(found[0]["blocks"][0]["id"], block, "search");
+    run(&mut lib, "insert_after_block", json!({ "id_or_slug": s, "block": block, "markdown": "after two" })).unwrap();
+    run(&mut lib, "replace_block", json!({ "id_or_slug": s, "block": block, "markdown": "TWO" })).unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><circle cx="20" cy="20" r="9"/></svg>"#;
+    run(&mut lib, "add_svg", json!({ "note": s, "svg": svg, "after_block": block })).unwrap();
+    let now = &lib.get(id).unwrap().blocks;
+    assert_eq!((now[1].id.0, now[1].text.text.as_str()), (LONG, "TWO"));
+    assert!(matches!(now[2].kind, learning_skills_core::BlockKind::Image { .. }), "the drawing is right after its block");
+    assert_eq!(now[3].text.text, "after two");
+}
+
+/// Text or a whole number comes in, as older callers send it. The number
+/// JavaScript makes of a long id is another number: refused, and never
+/// taken for the block it's nearest to.
+#[test]
+fn a_rounded_block_id_is_refused_and_an_exact_number_still_works() {
+    const LONG: u64 = 7_318_349_394_477_056_213;
+    let rounded = LONG as f64 as u64;
+    assert_ne!(rounded, LONG);
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><circle cx="20" cy="20" r="9"/></svg>"#;
+    let html = "<!DOCTYPE html><html><head><title>Try it</title></head><body>hello</body></html>";
+    let call = |lib: &mut Library, id: DocId, tool: &str, block: Value| {
+        let s = id.0.to_string();
+        let args = match tool {
+            "add_svg" => json!({ "note": s, "svg": svg, "after_block": block }),
+            "add_page" => json!({ "note": s, "title": "Try it", "html": html, "after_block": block }),
+            _ => json!({ "id_or_slug": s, "block": block, "markdown": "new" }),
+        };
+        run(lib, tool, args)
+    };
+    for tool in ["insert_after_block", "replace_block", "add_svg", "add_page"] {
+        let (mut lib, id) = note();
+        lib.get_mut(id).unwrap().blocks[1].id = BlockId(LONG);
+        let before = lib.get(id).unwrap().clone();
+        for bad in [json!(rounded), json!(rounded.to_string()), json!(LONG as f64), json!(-1), json!(1.5), json!("")] {
+            let e = call(&mut lib, id, tool, bad.clone()).expect_err(tool);
+            assert!(e.contains("block"), "{tool} {bad}: {e}");
+            assert_eq!(lib.get(id).unwrap(), &before, "{tool} {bad}");
+        }
+        for good in [json!(LONG), json!(LONG.to_string())] {
+            call(&mut lib, id, tool, good.clone()).unwrap_or_else(|e| panic!("{tool} {good}: {e}"));
+        }
+        assert_eq!(lib.get(id).unwrap().blocks[1].id, BlockId(LONG), "{tool}");
+    }
 }
 
 /// The descriptions steer a small edit to the block tools.

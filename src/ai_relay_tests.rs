@@ -80,7 +80,7 @@ fn a_phone_turn_is_the_panels_own_turn_in_a_new_chat(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("phone-turn").is_some(), "\u{201C}Answering your iPhone\u{2026}\u{201D} above the composer");
-    assert!(cx.debug_bounds("agent-working").is_some() && cx.debug_bounds("mark-moving").is_some(), "the rings, as in a turn from here");
+    assert!(cx.debug_bounds("agent-working").is_some() && cx.debug_bounds("mark-moving").is_some(), "the mark, as in a turn from here");
     tx.send_blocking(RunEvent::Claude(ClaudeEvent::Delta("A tree.".into()))).unwrap();
     cx.run_until_parked();
     assert!(cx.debug_bounds("agent-working").is_some() && cx.debug_bounds("mark-moving").is_some(), "while its text comes too");

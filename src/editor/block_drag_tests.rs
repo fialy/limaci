@@ -205,3 +205,70 @@ fn every_kind_of_block_has_the_grip(cx: &mut TestAppContext) {
     let moved = ed.read_with(cx, |ed, _| ed.core.doc.blocks[3].kind.clone());
     assert!(matches!(&moved, BlockKind::Table(m) if *m == t), "its cells intact: {moved:?}");
 }
+
+/// A code block's grip is level with its tools, the row it begins with, at
+/// every text size. Other blocks' grips stay where they were, 2pt from the
+/// row's top.
+#[gpui::test]
+fn a_code_blocks_grip_is_level_with_its_tools(cx: &mut TestAppContext) {
+    use crate::editor::text;
+    let _look = crate::design::theme_tests::hold_look();
+    let was = text::look();
+    let kinds = [BlockKind::Text, BlockKind::Heading { level: 1 }, BlockKind::Quote, BlockKind::Bullet];
+    for size in [text::TextSize::Small, text::TextSize::Default, text::TextSize::Large, text::TextSize::Larger] {
+        text::set_look(text::Look { size, ..was });
+        cx.update(|cx| {
+            crate::editor::init(cx);
+            crate::design::text_field::init(cx);
+        });
+        let mut all = blocks(kinds.len() as u64 + 2);
+        for (b, kind) in all.iter_mut().zip(kinds.clone()) {
+            b.kind = kind;
+        }
+        for (b, words) in all[kinds.len()..].iter_mut().zip(["a = 1", "a = 1\nb = 2\nc = 3"]) {
+            b.kind = BlockKind::Code { lang: None };
+            b.text = RichText::plain(words);
+        }
+        let doc = Document { blocks: all, ..Document::default() };
+        let (ed, cx) = cx.add_window_view(|_, cx| Editor::with_doc(cx, doc));
+        cx.run_until_parked();
+        for ix in 0..kinds.len() + 2 {
+            let r = row(cx, ix + 1);
+            to(cx, r.center(), false);
+            let g = grip(cx, ix).expect("the grip shows on hover");
+            if ix < kinds.len() {
+                assert_eq!(g.top() - r.top(), px(2.), "block {ix}: where it was");
+                continue;
+            }
+            let id = ed.read_with(cx, |ed, _| ed.core.doc.blocks[ix].id.0);
+            let copy = cx.debug_bounds(Box::leak(format!("code-copy-{id}").into_boxed_str())).expect("Copy is drawn");
+            assert!((g.center().y - copy.center().y).abs() <= px(0.5), "block {ix}: the grip's middle {:?}, Copy's {:?}", g.center().y, copy.center().y);
+        }
+    }
+    text::set_look(was);
+}
+
+/// The line that shows where a block lands is between the blocks, never
+/// through a code block's tools or its last line's room.
+#[gpui::test]
+fn the_drop_line_stays_off_a_code_block(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let (ed, cx) = open(cx, 5);
+    ed.update(cx, |ed, cx| {
+        ed.core.doc.blocks[2].kind = BlockKind::Code { lang: Some("rust".into()) };
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let copy = cx.debug_bounds("code-copy-3").expect("Copy is drawn");
+    let code = cx.debug_bounds("code-scroll-3").expect("the code is drawn");
+    let p = gap_before(cx, 3);
+    lift(cx, 0, p);
+    let line = cx.debug_bounds("drop-line").expect("the line over it");
+    assert!(line.bottom() <= copy.top(), "over the block: {line:?}, Copy at {copy:?}");
+    let p = gap_before(cx, 4);
+    to(cx, p, true);
+    let line = cx.debug_bounds("drop-line").expect("the line under it");
+    assert!(line.top() >= code.bottom(), "under the block: {line:?}, the code {code:?}");
+    release(cx, p);
+    assert_eq!(ids(&ed, cx), [2, 3, 1, 4, 5]);
+}

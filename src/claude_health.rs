@@ -28,6 +28,8 @@ pub enum ApiError {
     AccountOnHold,
     Billing,
     RateLimit,
+    /// The model asked for doesn't exist, or isn't this account's.
+    Model,
     /// Passing trouble a retry may get past (overloaded, server_error…).
     Passing,
     /// Any other value, known or not.
@@ -42,6 +44,7 @@ impl ApiError {
             "account_on_hold" => ApiError::AccountOnHold,
             "billing_error" => ApiError::Billing,
             "rate_limit" => ApiError::RateLimit,
+            "model_not_found" => ApiError::Model,
             "overloaded" | "server_error" => ApiError::Passing,
             other => ApiError::Other(other.to_string()),
         }
@@ -56,6 +59,8 @@ pub enum PanelState {
     /// Signed in, but the account can't be used here.
     Account(ApiError),
     Limit,
+    /// The model can't be used: another one has to be chosen.
+    Model,
     /// The app's own MCP server didn't load: never a turn without tools.
     OurToolsMissing,
     /// It failed, and no field says why.
@@ -143,6 +148,7 @@ impl Health {
             Some(ApiError::SignIn) if !recovered => return PanelState::NotSignedIn,
             Some(e @ (ApiError::OrgNotAllowed | ApiError::AccountOnHold | ApiError::Billing)) if !recovered => return PanelState::Account(e.clone()),
             Some(ApiError::RateLimit) if !recovered => return PanelState::Limit,
+            Some(ApiError::Model) if !recovered => return PanelState::Model,
             _ => {}
         }
         // Pending at init and then a failed turn with no other cause: the
@@ -185,11 +191,14 @@ impl Health {
 /// What the turn stopped with when init said our tools won't load.
 pub const TOOLS_DIDNT_LOAD: &str = "The app\u{2019}s own tools didn\u{2019}t load in Claude Code, so it stopped before answering. Quit and reopen the app; if it happens again, use Copy Details.";
 
+/// Claude Code can't use the model it was told to.
+pub const NO_SUCH_MODEL: &str = "Claude Code can\u{2019}t use this model: your account doesn\u{2019}t have it, or its name isn\u{2019}t right. Choose another in the model menu of the AI panel on your Mac.";
+
 /// The words for a failed Claude turn. With fields, they decide; with
 /// none (`structured` false, an older Claude Code than 2.1.355, the version
 /// these fields were read from), the old match on the error's words is the
 /// only way to tell a sign-in failure (`helper_check::sign_in_failure`).
-pub fn shown_error(state: &PanelState, structured: bool, error: &str, signed_in: Option<bool>) -> String {
+pub fn shown_error(state: &PanelState, structured: bool, error: &str, signed_in: Option<crate::helper_check::SignIn>) -> String {
     use crate::helper_check::sign_in_words;
     if !structured {
         return if crate::helper_check::sign_in_failure(error) { sign_in_words(signed_in) } else { error.to_string() };
@@ -200,6 +209,7 @@ pub fn shown_error(state: &PanelState, structured: bool, error: &str, signed_in:
         PanelState::Account(ApiError::AccountOnHold) => "Your Claude account is on hold, so Claude Code can\u{2019}t answer.".into(),
         PanelState::Account(_) => "Claude Code stopped on a billing problem with your Claude account.".into(),
         PanelState::Limit => "You\u{2019}ve reached Claude\u{2019}s usage limit. Try again later.".into(),
+        PanelState::Model => NO_SUCH_MODEL.into(),
         PanelState::OurToolsMissing => TOOLS_DIDNT_LOAD.into(),
         PanelState::Error | PanelState::Fine => error.to_string(),
     }

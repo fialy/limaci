@@ -3,7 +3,9 @@
 ## Lucide icons
 
 The SVG icons in `assets/icons/` are from [Lucide](https://lucide.dev)
-(<https://github.com/lucide-icons/lucide>), unmodified, taken from commit
+(<https://github.com/lucide-icons/lucide>), unmodified but for `play.svg`,
+`pause.svg` and `square.svg`, which are filled here. When drawn, every icon's
+line width is adjusted to its size (`src/design/icons.rs`). Taken from commit
 `800d7ece06c5849706e449a2de95437cdc769bf8` (2026-12-17):
 
 | File | Lucide icon | Licence |
@@ -11,24 +13,17 @@ The SVG icons in `assets/icons/` are from [Lucide](https://lucide.dev)
 | `chevron-down.svg` | chevron-down | ISC; derived from Feather (MIT) |
 | `chevron-right.svg` | chevron-right | ISC; derived from Feather (MIT) |
 | `copy.svg` | copy | ISC |
-| `download.svg` | download | ISC; derived from Feather (MIT) |
 | `ellipsis.svg` | ellipsis | ISC |
 | `file.svg` | file | ISC |
 | `file-plus.svg` | file-plus | ISC |
 | `file-text.svg` | file-text | ISC |
-| `folder.svg` | folder | ISC |
-| `folder-input.svg` | folder-input | ISC |
 | `graduation-cap.svg` | graduation-cap | ISC |
 | `message-circle.svg` | message-circle | ISC |
-| `message-circle-plus.svg` | message-circle-plus | ISC |
 | `chevron-left.svg` | chevron-left | ISC; derived from Feather (MIT) |
-| `headphones.svg` | headphones | ISC; derived from Feather (MIT) |
 | `panel-left.svg` | panel-left | ISC |
-| `panel-right.svg` | panel-right | ISC |
-| `sparkles.svg` | sparkles | ISC |
-| `play.svg` | play | ISC |
-| `pause.svg` | pause | ISC |
-| `square.svg` | square | ISC; derived from Feather (MIT) |
+| `play.svg` | play, modified: filled | ISC |
+| `pause.svg` | pause, modified: filled | ISC |
+| `square.svg` | square, modified: filled | ISC; derived from Feather (MIT) |
 | `pencil.svg` | pencil | ISC |
 | `pin.svg` | pin | ISC |
 | `pin-off.svg` | pin-off | ISC |
@@ -50,6 +45,9 @@ These are unmodified Lucide **1.43.0** files (the release tarball, as shipped in
 |---|---|---|
 | `settings.svg` | settings | ISC |
 | `app-window.svg` | app-window | ISC |
+| `globe.svg` | globe | ISC |
+| `loader-circle.svg` | loader-circle | ISC |
+| `terminal.svg` | terminal | ISC |
 | `columns-2.svg` | columns-2 | ISC |
 | `bold.svg` | bold | ISC |
 | `italic.svg` | italic | ISC |
@@ -68,24 +66,47 @@ These are unmodified Lucide **1.43.0** files (the release tarball, as shipped in
 | `log-in.svg` | log-in | ISC |
 | `circle-question-mark.svg` | circle-question-mark (formerly `help-circle`, then `circle-help`) | ISC |
 | `square-pen.svg` | square-pen (formerly `edit`, then `pen-box`) | ISC |
-| `circle.svg` | circle | ISC; derived from Feather (MIT) |
 | `lock.svg` | lock | ISC; derived from Feather (MIT) |
 | `lock-open.svg` | lock-open | ISC |
 | `package.svg` | package | ISC |
-| `pencil-off.svg` | pencil-off | ISC |
 | `x.svg` | x | ISC; derived from Feather (MIT) |
 | `grip-vertical.svg` | grip-vertical (a block's drag handle, 2026-12-22) | ISC |
 | `rotate-ccw.svg` | rotate-ccw (the video window's Hear Line Again, 2026-12-26) | ISC; derived from Feather (MIT) |
+| `palette.svg` | palette (Settings' sections, 2026-12-29) | ISC |
+| `keyboard.svg` | keyboard (Settings' sections, 2026-12-29) | ISC |
+| `info.svg` | info (Settings' sections, 2026-12-29) | ISC; derived from Feather (MIT) |
 
 Three more Lucide icons, not byte for byte the 1.43.0 files:
 
 | File | Lucide icon | Licence |
 |---|---|---|
 | `smartphone.svg` | smartphone: the same shapes as 1.43.0's, written on one line | ISC; derived from Feather (MIT) |
+| `laptop.svg` | laptop: 1.43.0's, without its licence comment and class (2026-12-30) | ISC |
 | `log-out.svg` | log-out, from an earlier Lucide release (its `polyline` and `line` form, as in Feather) | ISC; derived from Feather (MIT) |
-| `upload.svg` | upload, from an earlier Lucide release (its `polyline` and `line` form, as in Feather) | ISC; derived from Feather (MIT) |
 
-Drawn for this app, not third-party: `log-face.svg`, `log-open-heart.svg`, `log-open-inner.svg`, `log-open-outer.svg` and `log-open-rim.svg` (the app icon's log, for the working mark).
+These are unmodified Lucide **1.96.0** files (the npm package `lucide-static`, its `icons/` folder; added 2026-12-27):
+
+| File | Lucide icon | Licence |
+|---|---|---|
+| `printer.svg` | printer | ISC |
+| `audio-lines.svg` | audio-lines | ISC |
+| `camera.svg` | camera | ISC |
+| `circle-arrow-up.svg` | circle-arrow-up | ISC |
+| `cloud-upload.svg` | cloud-upload | ISC |
+| `corner-down-right.svg` | corner-down-right | ISC; derived from Feather (MIT) |
+| `file-down.svg` | file-down | ISC |
+| `house.svg` | house | ISC |
+| `list-tree.svg` | list-tree | ISC |
+| `message-circle-question-mark.svg` | message-circle-question-mark | ISC |
+| `panel-top.svg` | panel-top | ISC |
+| `paperclip.svg` | paperclip | ISC |
+| `quote.svg` | quote | ISC |
+| `share.svg` | share | ISC; derived from Feather (MIT) |
+| `table.svg` | table | ISC |
+
+The iPhone app uses Lucide icons too. Its own licence page names them.
+
+Drawn for this app, not third-party: `snail.svg` (the AI, and the app's own mark), `snail-off.svg` (AI Hands Off); `log-face.svg`, `log-open-heart.svg`, `log-open-inner.svg`, `log-open-outer.svg` and `log-open-rim.svg` (the old app icon's log, for the working mark).
 
 Lucide's licence, in full as published in its repository (it includes the
 Feather MIT notice for the icons derived from Feather):
@@ -176,6 +197,128 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Fonts of the interactive pages
+
+The fonts in `crates/lesson/fonts/`, which only a page's own window uses, are
+from [Google Fonts' repository](https://github.com/google/fonts), unmodified
+but for their files' names, taken from commit
+`d50d12f162efc7bde4ce60f64b03949c56c9f317` (2026-12-26). They stay unmodified:
+"Lora" and "Playfair Display" are Reserved Font Names.
+
+| File | There | SHA-256 |
+|---|---|---|
+| `Caveat.ttf` | `ofl/caveat/Caveat[wght].ttf` | `0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988` |
+| `Inter.ttf` | `ofl/inter/Inter[opsz,wght].ttf` | `29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031` |
+| `JetBrainsMono.ttf` | `ofl/jetbrainsmono/JetBrainsMono[wght].ttf` | `48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda` |
+| `Lora-Italic.ttf` | `ofl/lora/Lora-Italic[wght].ttf` | `22d8d8854b53807aa664ca34f2031a9ed57a1d0dea296b8b96cdd3aad937a2b3` |
+| `Lora.ttf` | `ofl/lora/Lora[wght].ttf` | `822a6621ccbe8d97d20ac88c1c41f5615c9c2c202eaa75f272cd452aac6475a7` |
+| `Nunito.ttf` | `ofl/nunito/Nunito[wght].ttf` | `bb55a5ca5c2042335b3991af27c4d0705d0ef41cac6164ac737fd8f2a1e85207` |
+| `PlayfairDisplay-Italic.ttf` | `ofl/playfairdisplay/PlayfairDisplay-Italic[wght].ttf` | `a5e26dc5e2e77fb2803a0bf02fd4f81ee136ec8dea863ccdb0c59a263b21378b` |
+| `PlayfairDisplay.ttf` | `ofl/playfairdisplay/PlayfairDisplay[wght].ttf` | `c40f2293766a503bc70cce9e512ef844a4ccb7cbcde792fe2ea31d191917d8d6` |
+
+They're under the SIL Open Font License, Version 1.1:
+
+```
+Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)
+Copyright 2011 The Lora Project Authors (https://github.com/cyrealtype/Lora-Cyrillic), with Reserved Font Name "Lora".
+Copyright 2017 The Playfair Display Project Authors (https://github.com/clauseggers/Playfair-Display), with Reserved Font Name "Playfair Display"
+Copyright 2014 The Nunito Project Authors (https://github.com/googlefonts/nunito)
+Copyright 2014 The Caveat Project Authors (https://github.com/googlefonts/caveat)
+Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+https://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded, 
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+```
+
 ## Google "G" (Sign in with Google)
 
 `assets/brands/google-g-light.png` and `assets/brands/google-g-dark.png` are
@@ -195,3 +338,37 @@ Used only in the "Continue with Google" button, as Google's branding
 guidelines describe. Google's brand features are Google's; they're used under
 those guidelines and Google's "Guidelines for Third Party Use of Google Brand
 Features" (linked from the branding page), not under this project's licence.
+
+## whisper.cpp
+
+Speech recognition with Whisper (`crates/speech/src/whisper.rs`) is
+[whisper.cpp](https://github.com/ggml-org/whisper.cpp) 1.8.3 with its ggml
+library, unmodified, as the crate `whisper-rs-sys` carries it. The models
+aren't part of Limaci: whoever wants Whisper downloads them from Hugging Face,
+[ggml-large-v3-turbo](https://huggingface.co/ggerganov/whisper.cpp) (OpenAI's
+Whisper) and [ggml-silero](https://huggingface.co/ggml-org/whisper-vad)
+(Silero VAD), both under the MIT licence. whisper.cpp's licence:
+
+```
+MIT License
+
+Copyright (c) 2023-2024 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

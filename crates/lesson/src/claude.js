@@ -9,7 +9,7 @@
     if (typeof input !== 'string') throw fail('invalid_request', 'Only a plain question works here.');
     let reply;
     try { reply = await post(input); } catch { throw fail('upstream_error', 'The question did not come through.'); }
-    if (reply.code) throw fail(reply.code, 'Robora did not get an answer.');
+    if (reply.code) throw fail(reply.code, 'Limaci did not get an answer.');
     return parse(reply.json);
   };
   const sample = async () => { throw fail('capability_removed', 'Only sample.json works here.'); };

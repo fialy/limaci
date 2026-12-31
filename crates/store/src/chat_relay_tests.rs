@@ -9,9 +9,10 @@ const LINE: &str = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a60";
 const TEXT: &str = "SYNC TEST how do waves carry energy?";
 /// This Mac's clock, for the tests (ms).
 const NOW: u64 = 1_800_000_000_000;
-const HOUR: u64 = 3_600_000;
+const MINUTE: u64 = 60_000;
 
 fn migrated() -> Connection {
+    crate::set_test_clock(Some(NOW));
     let conn = crate::open_in_memory().unwrap();
     chat_schema(&conn).unwrap();
     migrate_chat_sync(&conn).unwrap();
@@ -43,7 +44,7 @@ fn pulled<'a>(uid: &'a str, kind: &'a str, text: &'a str, hlc: &'a str) -> Pulle
 #[test]
 fn a_phone_line_for_a_new_chat_is_taken_under_the_phones_uids() {
     let mut conn = migrated();
-    let far = NOW + HOUR; // the phone's clock an hour ahead of this Mac's
+    let far = NOW + 5 * MINUTE; // the phone's clock five minutes ahead of this Mac's
     let id = take(&mut conn, CHAT, LINE, TEXT, &at(far)).unwrap();
     assert_eq!(rows(&conn), (1, 1));
     let (uid, title): (String, String) = conn.query_row("SELECT uid, title FROM chats WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -72,7 +73,7 @@ fn the_same_line_again_is_taken_once() {
     apply_chat_line(&conn, &pulled("0190a1b2-0000-7000-8000-000000000001", "user", "SYNC TEST first", &at(10))).unwrap();
     apply_chat_line(&conn, &pulled("0190a1b2-0000-7000-8000-000000000002", "assistant", "An answer.", &at(20))).unwrap();
     // The phone's line synced first, its clock ahead of this one.
-    let ahead = at(NOW + HOUR);
+    let ahead = at(NOW + 5 * MINUTE);
     apply_chat_line(&conn, &pulled(LINE, "user", TEXT, &ahead)).unwrap();
     let id = take(&mut conn, CHAT, LINE, TEXT, &ahead).unwrap();
     assert_eq!(rows(&conn), (1, 3));
@@ -84,7 +85,7 @@ fn the_same_line_again_is_taken_once() {
     assert_eq!(conn.total_changes(), before, "again: nothing written");
     // A new line in a chat the Mac has: added at its end.
     let next_line = "0190a1b2-0000-7000-8000-000000000003";
-    assert_eq!(take(&mut conn, CHAT, next_line, "SYNC TEST and sound?", &at(NOW + 2 * HOUR)), Ok(id));
+    assert_eq!(take(&mut conn, CHAT, next_line, "SYNC TEST and sound?", &at(NOW + 9 * MINUTE)), Ok(id));
     assert_eq!(rows(&conn), (1, 4));
     assert_eq!(load_chat_lines_in(&conn, id).unwrap().last().unwrap().0.as_deref(), Some(next_line));
 }
@@ -125,15 +126,17 @@ fn what_the_mac_refuses_writes_nothing() {
     assert!(conn.query_row("SELECT 1 FROM chat_lines WHERE uid = ?", [new_line], |_| Ok(())).optional().unwrap().is_none());
 }
 
-/// A clock time more than a day ahead of this Mac's is refused: it would
-/// drag the Mac's clock forward for good. A day exactly is taken.
+/// A clock time more than ten minutes ahead of this Mac's is refused: this
+/// clock wouldn't follow it (`log::observe`), so the reply would sort
+/// before the question. Ten exactly is taken, and the reply is after it.
 #[test]
-fn a_clock_more_than_a_day_ahead_is_refused() {
+fn a_clock_more_than_ten_minutes_ahead_is_refused() {
     let mut conn = migrated();
     let before = (rows(&conn), crate::read_meta_in(&conn, crate::log::META_HLC));
-    assert_eq!(take(&mut conn, CHAT, LINE, TEXT, &at(NOW + 24 * HOUR + 1)), Err(RelayRefusal::FarAhead));
+    assert_eq!(take(&mut conn, CHAT, LINE, TEXT, &at(NOW + 10 * MINUTE + 1)), Err(RelayRefusal::FarAhead));
     assert_eq!((rows(&conn), crate::read_meta_in(&conn, crate::log::META_HLC)), before, "nothing written");
-    assert!(take(&mut conn, CHAT, LINE, TEXT, &at(NOW + 24 * HOUR)).is_ok());
+    assert!(take(&mut conn, CHAT, LINE, TEXT, &at(NOW + 10 * MINUTE)).is_ok());
+    assert!(crate::log::tick(&conn).unwrap() > at(NOW + 10 * MINUTE));
 }
 
 /// Before the Mac's chats are converted for sync, nothing is taken.

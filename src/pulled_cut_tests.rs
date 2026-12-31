@@ -58,7 +58,7 @@ fn pulled_cut(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
 
 fn pulled_cut_by(ws: &Entity<Workspace>, by_move: bool, cx: &mut VisualTestContext) {
     crate::persistence::with_conn(|c| learning_skills_store::chat::cut_chats_in(c).unwrap());
-    let round = Round { changed: false, study: false, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: Some(by_move), opened: vec![], disk_full: false };
+    let round = Round { no_room: false, changed: false, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: Some(by_move), opened: vec![], disk_full: false, clock: None };
     ws.update(cx, |ws, cx| _ = ws.after_phone_sync(round, cx));
     cx.run_until_parked();
 }

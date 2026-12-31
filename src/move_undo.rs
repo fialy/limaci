@@ -28,6 +28,13 @@ pub struct LastMove {
     cut: bool,
 }
 
+impl LastMove {
+    /// It's of a note that has another id now (`made`: old to new).
+    pub(crate) fn is_of(&self, made: &std::collections::HashMap<DocId, DocId>) -> bool {
+        made.contains_key(&self.id)
+    }
+}
+
 /// `id`'s parent and its index among its siblings.
 pub fn place_of(lib: &Library, id: DocId) -> (Option<DocId>, usize) {
     let parent = lib.parent(id);
@@ -88,6 +95,7 @@ impl Workspace {
             (Some(p), false, None) => format!("Moved \u{201C}{name}\u{201D} to \u{201C}{}\u{201D}.", title(lib, p)),
             (None, _, _) => format!("Moved \u{201C}{name}\u{201D} to the top level."),
         };
+        self.last_moves = None;
         self.last_move = Some(LastMove { id, title: name, from, from_title, to: now.0, cut });
         self.editor.update(cx, |ed, cx| ed.show_move_notice(msg, cx));
     }
@@ -95,6 +103,9 @@ impl Workspace {
     /// The notice's Undo: the last move put back, if nothing since makes
     /// that wrong; else nothing moves, and it says why.
     pub(crate) fn undo_move(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.last_moves.take() {
+            return self.undo_moves(m, cx);
+        }
         let Some(m) = self.last_move.take() else { return };
         let lib = self.lib(cx);
         let refused = if !lib.contains(m.id) {

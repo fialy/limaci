@@ -122,7 +122,7 @@ fn is_program(p: &Path) -> bool {
 /// argument, since the option takes a list; it stays last here.
 ///
 /// With `web` (Settings, AI) it also gets two built-in tools, WebSearch and
-/// WebFetch. Searches are allowed, or asked about too (`Web::Ask`); each
+/// WebFetch (less one switched off, `ai_tools`). Searches are allowed, or asked about too (`Web::Ask`); each
 /// page is asked about, and our `approve` answers (`web_pages`).
 /// No subagent reads pages for it: those would go around the question.
 ///
@@ -131,7 +131,9 @@ fn is_program(p: &Path) -> bool {
 /// shut to the Mac's other Claude sessions (`shut_to_other_sessions`).
 pub(crate) fn only_our_tools(cmd: &mut std::process::Command, mcp_config: &Path, web: crate::web_pages::Web) {
     without_parent_session(cmd);
-    cmd.arg("--mcp-config").arg(mcp_config).arg("--strict-mcp-config").arg("--tools").arg(if web.is_on() { "WebSearch,WebFetch" } else { "" });
+    adds_no_file(cmd);
+    let web_tools = if web.is_on() { crate::ai_tools::web_offered() } else { String::new() };
+    cmd.arg("--mcp-config").arg(mcp_config).arg("--strict-mcp-config").arg("--tools").arg(web_tools);
     cmd.arg("--settings").arg(run_settings(web));
     cmd.args(["--permission-mode", "default"]);
     // Our `approve` is listed only while web search is on (`mcp::listed`).
@@ -151,6 +153,23 @@ pub(crate) fn only_our_tools(cmd: &mut std::process::Command, mcp_config: &Path,
     // and neither touches the sign-in (only `--bare` would).
     cmd.env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1").env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
     cmd.arg("--allowedTools=mcp__learning-skills-app");
+}
+
+/// Gives a `claude -p` just started its prompt, through its stdin. Never as
+/// an argument: a prompt holds notes and what was asked, and every account
+/// on the Mac can read a running program's arguments (`ps`). Nothing is
+/// written to disk. On its own thread, so a long one can't stall the app;
+/// it ends when `child` has read it all or has gone. The end of the prompt
+/// closes the stdin, which `claude` waits for.
+pub(crate) fn hand_over(child: &mut std::process::Child, prompt: &str) -> std::thread::JoinHandle<()> {
+    use std::io::Write as _;
+    let (stdin, prompt) = (child.stdin.take(), prompt.to_string());
+    std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            // One that quits before it has read it all says why itself.
+            let _ = stdin.write_all(prompt.as_bytes());
+        }
+    })
 }
 
 /// The app's model turns' working folder, in its data folder.
@@ -222,7 +241,7 @@ pub(crate) fn without_parent_session(cmd: &mut std::process::Command) {
 }
 
 /// What the app's runs are called, if another session ever lists one.
-pub(crate) const RUN_NAME: &str = "Robora AI (in-app)";
+pub(crate) const RUN_NAME: &str = "Limaci AI (in-app)";
 
 /// A run's one `--settings`: shut to other sessions, with the web's rules
 /// when it's on. Claude Code gives a `claude -p` run an inbox like any
@@ -240,7 +259,30 @@ pub(crate) fn run_settings(web: crate::web_pages::Web) -> String {
         Web::On => serde_json::from_str(WEB_SETTINGS).expect("WEB_SETTINGS is JSON"),
     };
     shut_to_other_sessions(&mut v);
+    reads_no_file(&mut v);
     v.to_string()
+}
+
+/// Claude Code puts a file the prompt names (`@/path`) in beside it, with
+/// its tools off too. A prompt holds notes, web text and pasted words, so
+/// someone else's words could hand over any file on the Mac. This
+/// documented switch leaves the words as words; `reads_no_file` says the
+/// same to a Claude Code from before it (2.1.299).
+/// Not `CLAUDE_CODE_DISABLE_ATTACHMENTS`, which may take more than files
+/// from a run that has tools.
+pub(crate) fn adds_no_file(cmd: &mut std::process::Command) {
+    cmd.env("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1");
+}
+
+/// Denies Claude Code's own Read in `settings`, which also stops a file
+/// named in the prompt from being added (tried with 2.1.358). Our tools
+/// aren't Read: the notes stay readable.
+pub(crate) fn reads_no_file(settings: &mut serde_json::Value) {
+    let perms = &mut settings["permissions"];
+    if !perms["deny"].is_array() {
+        perms["deny"] = serde_json::json!([]);
+    }
+    perms["deny"].as_array_mut().expect("an array").push("Read".into());
 }
 
 /// Adds the inbound refusal and the two denies to `settings`.
@@ -262,6 +304,10 @@ pub(crate) const WEB_SETTINGS: &str = r#"{"permissions":{"allow":["WebSearch"],"
 #[cfg(test)]
 #[path = "claude_bin_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "claude_prompt_tests.rs"]
+mod prompt_tests;
 
 #[cfg(test)]
 #[path = "claude_lockdown_tests.rs"]

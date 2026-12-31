@@ -63,7 +63,7 @@ fn assert_shut_to_other_sessions(a: &[String], what: &str) {
     for tool in ["SendMessage", "ListAgents"] {
         assert!(deny.contains(&tool), "{what}: {tool} not denied: {v}");
     }
-    assert_eq!(once(a, "--name", what), "Robora AI (in-app)");
+    assert_eq!(once(a, "--name", what), "Limaci AI (in-app)");
 }
 
 /// The same for the typed turn and Live: the permission mode is said,
@@ -88,7 +88,7 @@ fn every_run_is_shut_to_other_sessions() {
     let mcp = Path::new("/tmp/lsk-test/mcp.json");
     for web in [Web::Off, Web::Ask, Web::On] {
         let mut runs = vec![("live", args(&crate::live::live_command(Path::new("/bin/claude"), mcp, web)))];
-        runs.push(("typed", args(&crate::chat::claude_command(Path::new("/bin/claude"), "hi", mcp, Path::new("/tmp"), web))));
+        runs.push(("typed", args(&crate::chat::claude_command(Path::new("/bin/claude"), mcp, Path::new("/tmp"), web))));
         for (what, a) in runs {
             let what = format!("{what} {web:?}");
             assert_shut_to_other_sessions(&a, &what);
@@ -108,20 +108,20 @@ fn every_run_is_shut_to_other_sessions() {
             for d in rules["permissions"]["deny"].as_array().cloned().unwrap_or_default() {
                 assert!(deny.contains(&d), "{what}: lost {d}");
             }
-            assert_eq!(deny.len(), 2 + rules["permissions"]["deny"].as_array().map_or(0, Vec::len), "{what}: {deny:?}");
+            assert_eq!(deny.len(), 3 + rules["permissions"]["deny"].as_array().map_or(0, Vec::len), "{what}: {deny:?}");
             // The tools: none, or the web's two.
             assert_eq!(once(&a, "--tools", &what), if web.is_on() { "WebSearch,WebFetch" } else { "" });
         }
     }
     // The chat's name: no tools, no settings of his, but shut all the same.
-    let a = args(&crate::chat_name::command(Path::new("/bin/claude"), "hi", Path::new("/tmp")));
+    let a = args(&crate::chat_name::command(Path::new("/bin/claude"), Path::new("/tmp")));
     assert_shut_to_other_sessions(&a, "name");
 }
 
 #[test]
 fn a_typed_turn_starts_claude_with_only_our_server() {
     let mcp = Path::new("/tmp/lsk-test/mcp.json");
-    let cmd = crate::chat::claude_command(Path::new("/bin/claude"), "hi", mcp, Path::new("/tmp/lsk-test"), Web::Off);
+    let cmd = crate::chat::claude_command(Path::new("/bin/claude"), mcp, Path::new("/tmp/lsk-test"), Web::Off);
     assert_eq!(cmd.get_program(), OsStr::new("/bin/claude"));
     assert_locked_down(&cmd, mcp, "typed");
 }
@@ -144,14 +144,14 @@ fn live_starts_claude_with_only_our_server() {
 fn the_web_switch_adds_two_tools_and_the_question() {
     let _dir = crate::persistence::TestDir::new("lockdown-web-switch");
     let mcp = Path::new("/tmp/m.json");
-    let typed = |web| args(&crate::chat::claude_command(Path::new("/bin/claude"), "hi", mcp, Path::new("/tmp"), web));
+    let typed = |web| args(&crate::chat::claude_command(Path::new("/bin/claude"), mcp, Path::new("/tmp"), web));
     let live = |web| args(&crate::live::live_command(Path::new("/bin/claude"), mcp, web));
     let ours = "--mcp-config /tmp/m.json --strict-mcp-config --tools";
-    let mode = "--permission-mode default --permission-prompt-tool mcp__learning-skills-app__approve --name Robora AI (in-app) --setting-sources  --disable-slash-commands";
-    let mode_off = "--permission-mode default --name Robora AI (in-app) --setting-sources  --disable-slash-commands";
+    let mode = "--permission-mode default --permission-prompt-tool mcp__learning-skills-app__approve --name Limaci AI (in-app) --setting-sources  --disable-slash-commands";
+    let mode_off = "--permission-mode default --name Limaci AI (in-app) --setting-sources  --disable-slash-commands";
     let off = format!("--settings {} {mode_off}", super::run_settings(Web::Off));
     let end = format!("{off} --allowedTools=mcp__learning-skills-app");
-    let t = "-p hi --output-format stream-json --verbose --include-partial-messages --no-session-persistence";
+    let t = "-p --output-format stream-json --verbose --include-partial-messages --no-session-persistence";
     let l = "-p --input-format stream-json --output-format stream-json --verbose --no-session-persistence";
     // `--tools` is followed by an empty argument: two spaces.
     assert_eq!(typed(Web::Off).join(" "), format!("{t} {ours}  {end}"));
@@ -168,27 +168,6 @@ fn the_web_switch_adds_two_tools_and_the_question() {
     for s in [super::WEB_SETTINGS, super::WEB_SETTINGS_ASK] {
         assert!(serde_json::from_str::<serde_json::Value>(s).is_ok());
     }
-}
-
-/// `claude -p` reads a stdin that isn't a terminal before it starts (3 s
-/// measured): a typed turn's is /dev/null, whatever the app was started
-/// with.
-#[test]
-fn a_typed_turn_gives_claude_no_stdin() {
-    let dir = std::env::temp_dir().join(format!("lsk-stdin-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let fake = dir.join("claude");
-    let out = dir.join("out");
-    // Is its stdin the same file as /dev/null?
-    std::fs::write(&fake, "#!/bin/sh\n[ \"$(stat -L -f '%d %i' /dev/stdin)\" = \"$(stat -L -f '%d %i' /dev/null)\" ] && echo null > \"$LSK_FAKE_OUT\" || echo other > \"$LSK_FAKE_OUT\"\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut cmd = crate::chat::claude_command(&fake, "hi", &dir.join("mcp.json"), &dir, Web::Off);
-    // As if the app had a terminal or a pipe for its own stdin.
-    let status = cmd.env("LSK_FAKE_OUT", &out).status().unwrap();
-    assert!(status.success());
-    assert_eq!(std::fs::read_to_string(&out).unwrap().trim(), "null");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The config it's given names one server: the app itself.
@@ -226,9 +205,9 @@ fn no_run_inherits_a_parent_session() {
     let _dir = crate::persistence::TestDir::new("lockdown-env");
     let mcp = Path::new("/tmp/lsk-test/mcp.json");
     let cmds = [
-        ("typed", crate::chat::claude_command(Path::new("/bin/claude"), "hi", mcp, Path::new("/tmp"), Web::On)),
+        ("typed", crate::chat::claude_command(Path::new("/bin/claude"), mcp, Path::new("/tmp"), Web::On)),
         ("live", crate::live::live_command(Path::new("/bin/claude"), mcp, Web::Off)),
-        ("name", crate::chat_name::command(Path::new("/bin/claude"), "hi", Path::new("/tmp"))),
+        ("name", crate::chat_name::command(Path::new("/bin/claude"), Path::new("/tmp"))),
     ];
     for (what, cmd) in &cmds {
         let removed: Vec<String> = cmd.get_envs().filter(|(_, v)| v.is_none()).map(|(k, _)| k.to_string_lossy().into_owned()).collect();
@@ -253,7 +232,7 @@ fn the_prompt_tool_named_is_one_the_server_lists() {
         let web = Web::now();
         let listed: Vec<String> = crate::mcp::listed().iter().filter_map(|t| t["name"].as_str().map(|n| format!("mcp__learning-skills-app__{n}"))).collect();
         for (what, a) in [
-            ("typed", args(&crate::chat::claude_command(Path::new("/bin/claude"), "hi", mcp, Path::new("/tmp"), web))),
+            ("typed", args(&crate::chat::claude_command(Path::new("/bin/claude"), mcp, Path::new("/tmp"), web))),
             ("live", args(&crate::live::live_command(Path::new("/bin/claude"), mcp, web))),
         ] {
             if let Some(i) = a.iter().position(|x| x == "--permission-prompt-tool") {
@@ -280,12 +259,31 @@ fn no_claude_md_or_auto_memory_reaches_a_run() {
     for web in [Web::Off, Web::Ask, Web::On] {
         let runs = [
             ("live", crate::live::live_command(Path::new("/bin/claude"), mcp, web)),
-            ("typed", crate::chat::claude_command(Path::new("/bin/claude"), "hi", mcp, &crate::chat::turn_dir(), web)),
+            ("typed", crate::chat::claude_command(Path::new("/bin/claude"), mcp, &crate::chat::turn_dir(), web)),
         ];
         for (what, cmd) in runs {
             assert_eq!(env_of(&cmd, "CLAUDE_CODE_DISABLE_CLAUDE_MDS").as_deref(), Some("1"), "{what} {web:?}");
             assert_eq!(env_of(&cmd, "CLAUDE_CODE_DISABLE_AUTO_MEMORY").as_deref(), Some("1"), "{what} {web:?}");
         }
+    }
+}
+
+/// What a prompt says never makes Claude Code add a file to it: a note's
+/// text may be someone else's. Every run that sends text, chat names too:
+/// the switch, and Read denied for a Claude Code too old to know it.
+#[test]
+fn a_prompt_s_words_add_no_file_to_a_run() {
+    let _dir = crate::persistence::TestDir::new("prompt-files");
+    let mcp = Path::new("/tmp/mcp.json");
+    let mut runs = vec![("name", crate::chat_name::command(Path::new("/bin/claude"), Path::new("/tmp")))];
+    for web in [Web::Off, Web::Ask, Web::On] {
+        runs.push(("typed", crate::chat::claude_command(Path::new("/bin/claude"), mcp, Path::new("/tmp"), web)));
+        runs.push(("live", crate::live::live_command(Path::new("/bin/claude"), mcp, web)));
+    }
+    for (what, cmd) in runs {
+        assert_eq!(env_of(&cmd, "CLAUDE_CODE_DISABLE_FILE_MENTIONS").as_deref(), Some("1"), "{what}");
+        let v = settings(&args(&cmd), what);
+        assert!(v["permissions"]["deny"].as_array().unwrap().contains(&"Read".into()), "{what}: {v}");
     }
 }
 

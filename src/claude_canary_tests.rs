@@ -8,8 +8,8 @@ fn the_lines_are_the_typed_turns_command() {
     let dir = crate::persistence::TestDir::new("canary-lines");
     let sandbox = crate::persistence::app_dir();
     let claude = Path::new("/opt/fake/claude");
-    let lines = lines_for(Some(&sandbox), Some(claude), "say OK").unwrap();
-    let cmd = crate::chat::claude_command(claude, "say OK", &crate::persistence::mcp_config_path(), &sandbox, crate::web_pages::Web::Off);
+    let lines = lines_for(Some(&sandbox), Some(claude)).unwrap();
+    let cmd = crate::chat::claude_command(claude, &crate::persistence::mcp_config_path(), &sandbox, crate::web_pages::Web::Off);
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     let at = lines.iter().position(|l| l == "/opt/fake/claude").expect("the program");
     assert_eq!(lines[at + 1..], args[..], "the arguments, as the app gives them");
@@ -29,15 +29,13 @@ fn the_lines_are_the_typed_turns_command() {
 #[test]
 fn only_in_a_test_run_and_with_claude() {
     let _dir = crate::persistence::TestDir::new("canary-refuse");
-    assert!(lines_for(None, Some(Path::new("/opt/fake/claude")), "x").unwrap_err().contains("LSKILLS_SANDBOX"));
+    assert!(lines_for(None, Some(Path::new("/opt/fake/claude"))).unwrap_err().contains("LSKILLS_SANDBOX"));
     let sandbox = crate::persistence::app_dir();
-    assert!(lines_for(Some(&sandbox), None, "x").is_err());
+    assert!(lines_for(Some(&sandbox), None).is_err());
 }
 
 /// A line break would split an argument in two: refused, not printed.
 #[test]
 fn a_line_break_is_refused() {
-    let _dir = crate::persistence::TestDir::new("canary-newline");
-    let sandbox = crate::persistence::app_dir();
-    assert!(lines_for(Some(&sandbox), Some(Path::new("/opt/fake/claude")), "two\nlines").is_err());
+    assert!(command_lines(std::process::Command::new("/opt/fake/claude").arg("two\nlines")).is_err());
 }

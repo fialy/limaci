@@ -60,13 +60,14 @@ pub fn index() -> Rc<LinkIndex> {
     INDEX.with(|i| i.borrow().clone())
 }
 
-/// Whether a link mark's URL points at a note that exists (any link that
-/// isn't a note link does, as far as this goes).
+/// Whether a link mark's URL points at a note that exists, by slug or by
+/// title as `[[Title]]` in Markdown is kept (any link that isn't a note
+/// link does, as far as this goes).
 pub fn exists(url: &str) -> bool {
     let Some(link) = NoteLink::from_url(url) else { return true };
     INDEX.with(|i| {
         let i = i.borrow();
-        i.empty || link.note.is_empty() || i.by_slug.contains_key(&link.note)
+        i.empty || link.note.is_empty() || i.resolve(&link.note).is_some()
     })
 }
 
@@ -523,20 +524,30 @@ impl Editor {
     /// The caret's block, as `[[slug#^anchor]]` on the clipboard (the
     /// block gets an anchor if it has none).
     pub(crate) fn copy_block_link(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.core.sel {
+            self.copy_link_to(sel.caret.block, cx);
+        }
+    }
+
+    /// The same for `block`: a picture's menu has it too.
+    pub(super) fn copy_link_to(&mut self, block: learning_skills_core::BlockId, cx: &mut Context<Self>) {
         let ix = index();
         let Some(note) = ix.current.and_then(|c| ix.by_id(c)) else { return };
-        let Some(sel) = self.core.sel else { return };
-        let block = sel.caret.block;
         let Some(anchor) = self.core.anchor_block(block) else { return };
         let link = NoteLink { note: note.slug.clone(), heading: None, anchor: Some(anchor) };
+        let mut said = "Link to block copied";
         if let Some(b) = self.core.doc.blocks.iter().find(|b| b.id == block) {
-            let words = links::first_words(&b.text.text, PREVIEW);
+            let (words, picture) = match &b.kind {
+                learning_skills_core::BlockKind::Image { src, alt, .. } => (super::picture_menu::picture_label(src, alt.as_deref()), true),
+                _ => (links::first_words(&b.text.text, PREVIEW), false),
+            };
+            said = if picture { "Link to picture copied" } else { said };
             if !words.is_empty() {
                 COPIED.with(|c| c.borrow_mut().insert(link.url(), words));
             }
         }
         cx.write_to_clipboard(ClipboardItem::new_string(format!("[[{}]]", link.target())));
-        self.show_notice_for("Link to block copied".into(), std::time::Duration::from_secs(2), cx);
+        self.show_notice_for(said.into(), std::time::Duration::from_secs(2), cx);
     }
 
     /// Pasted text that is one `[[…]]`: a link, as when picked in the popup,
@@ -568,12 +579,13 @@ impl Editor {
     }
 
     /// Scroll block `i` into view (near the top) and light it up, the
-    /// caret at its start. No light with Reduce Motion (or fades off).
+    /// caret at its start. No light with Reduce Motion; "Fade menus and
+    /// popovers" isn't asked, as the light shows where you landed.
     pub fn reveal_block(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(b) = self.core.doc.blocks.get(i) else { return };
         let id = b.id;
         self.core.sel = Some(Sel::caret(Pos { block: id, offset: 0 }));
-        if crate::design::motion::reduced() {
+        if crate::design::motion::system_reduced() {
             self.reveal = None;
             self.list.scroll_to(gpui::ListOffset { item_ix: i + 1, offset_in_item: px(-48.) });
             cx.notify();
@@ -726,6 +738,8 @@ impl Editor {
                     .debug_selector(move || format!("backlink-{i}"))
                     .flex()
                     .flex_col()
+                    // Its words line up with the note's; the wash reaches out.
+                    .mx(px(-8.))
                     .px(px(8.))
                     .py(px(4.))
                     .rounded(px(crate::design::shape::radius()))
@@ -903,6 +917,18 @@ mod tests {
         let p = pick(&ix, &parse_query("Notes#^para|that"), &rows[0], &|_, _| false).unwrap();
         assert_eq!((p.shown.as_str(), p.url.as_str()), ("that", format!("note:{}#^ab12cd", l.slug(id).unwrap()).as_str()));
         assert!(p.anchor.is_none(), "it had one");
+    }
+
+    /// `[[Title]]`, as the AI and Markdown write it, reaches that note, so
+    /// it isn't drawn as a link to a missing one.
+    #[::core::prelude::v1::test]
+    fn a_link_by_title_is_no_broken_link() {
+        let l = lib();
+        set_index(LinkIndex::build(&l, None));
+        let slug = l.slug(l.roots()[0]).unwrap();
+        let there: Vec<bool> = ["note:Rust ownership", "note:rust ownership", &format!("note:{slug}"), "note:Gone", "https://example.org"].iter().map(|u| exists(u)).collect();
+        INDEX.with(|i| *i.borrow_mut() = Rc::new(LinkIndex { empty: true, ..Default::default() }));
+        assert_eq!(there, [true, true, true, false, true]);
     }
 
     #[::core::prelude::v1::test]

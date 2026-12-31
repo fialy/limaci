@@ -14,7 +14,7 @@ use learning_skills_store::{log, open_at, open_in_memory, read_library, save_cha
 use learning_skills_sync::{
     Crash, PullResult, PushResult, StartOver, SyncReport, Transport, TransportError, sync_once, sync_once_with,
 };
-use learning_skills_store::change::Change;
+use learning_skills_store::change::{Change, Op};
 use rusqlite::Connection;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -944,6 +944,190 @@ fn a_phone_paired_with_another_hub_brings_it_its_notes_and_a_waiting_edit() {
     assert_eq!(waiting, 0);
 }
 
+/// Bring back the deleted note `title` on `conn`, as Deleted Notes does.
+fn bring_back(conn: &Connection, title: &str) {
+    let ms = learning_skills_store::now() as u64 * 1000;
+    let t = learning_skills_store::trash::trashed(conn, ms).unwrap().into_iter().find(|t| t.title == title).unwrap();
+    learning_skills_store::in_tx(conn, || learning_skills_store::trash::restore(conn, &t.uid, ms).map(|_| ()).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.to_string().into()))).unwrap();
+}
+
+/// `conn` was with another hub, and is paired with `hub_id` now: it reads
+/// that one's log from its start.
+fn starts_over(conn: &Connection, hub_id: &str) {
+    learning_skills_sync::paired_with(conn, "hub-before").unwrap();
+    assert!(learning_skills_sync::paired_with(conn, hub_id).unwrap());
+}
+
+/// A deleted note brought back while a start over waits for its hub (the
+/// phone is offline just after it moved, say) has its text, here and,
+/// after the sync, on the other hub.
+#[test]
+fn a_note_restored_before_a_start_over_reads_the_log_has_its_text() {
+    let w = World::new("restored-meanwhile", 2, 1);
+    edit(w.phone(0), "Note 1", "the text to keep");
+    w.settle();
+    let before = notes(w.phone(0));
+    delete(w.phone(0), "Note 1");
+    w.settle();
+    let other = World::new("restored-meanwhile-second", 0, 0);
+    let (token, hub_id) = pair_with(&other, "Phone 0");
+    starts_over(w.phone(0), &hub_id);
+
+    bring_back(w.phone(0), "Note 1");
+    let text = |all: &[(String, Vec<String>)]| all.iter().find(|(t, _)| t == "Note 1").map(|(_, b)| b.clone());
+    assert_eq!(text(&notes(w.phone(0))), text(&before), "restored before anything was read");
+
+    sync_once(w.phone(0), &transport_to(&other, &token)).unwrap();
+    other.settle();
+    other.mac_sync();
+    sync_once(w.phone(0), &transport_to(&other, &token)).unwrap();
+    assert_eq!(text(&notes(w.phone(0))), text(&before), "after the sync");
+    assert_eq!(text(&notes(other.mac())), text(&before), "on the other hub");
+}
+
+/// "Note 1" has its newest text and is deleted, everywhere; then a start
+/// over is cut off just before the log's change with that text (`old`: as
+/// for a note agreed on before the app kept which change that was;
+/// `again`: the hub then says once more to start over, and is gone). The
+/// text brought back is the newest, here and on the Mac.
+fn restored_halfway(name: &str, old: bool, again: bool) {
+    let w = World::new(name, 2, 1);
+    edit(w.phone(0), "Note 1", "the newest text");
+    w.settle();
+    let before = notes(w.phone(0));
+    let rows = w.hub_log().iter().position(|c| matches!(&c.op, Op::NoteBodySet { body, .. } if body.contains("the newest text"))).unwrap();
+    delete(w.phone(0), "Note 1");
+    w.settle();
+    if old {
+        w.phone(0).execute("DELETE FROM note_base", []).unwrap();
+    }
+    let (_, hub_id) = pair_with(&w, "Phone 0 again");
+    starts_over(w.phone(0), &hub_id);
+    let cut = |again: bool| CutOff { t: w.t(0), rows, again: again.into() };
+    sync_once(w.phone(0), &cut(false)).unwrap_err();
+    if again {
+        sync_once_with(w.phone(0), &cut(true), Some(Crash::AfterStartOver)).unwrap_err();
+    }
+
+    bring_back(w.phone(0), "Note 1");
+    let text = |all: &[(String, Vec<String>)]| all.iter().find(|(t, _)| t == "Note 1").map(|(_, b)| b.clone());
+    assert_eq!(text(&notes(w.phone(0))), text(&before), "restored halfway");
+    w.settle();
+    w.assert_agree();
+    assert_eq!(text(&notes(w.mac())), text(&before), "everywhere, after the sync");
+}
+
+/// The same with a start over cut off halfway: the log read so far has
+/// the note's first text only, and the newest one is what comes back.
+#[test]
+fn a_note_restored_halfway_through_a_start_over_has_its_newest_text() {
+    restored_halfway("restored-halfway", false, false);
+}
+
+#[test]
+fn a_note_restored_after_a_start_over_began_again_has_its_newest_text() {
+    restored_halfway("restored-again", false, true);
+}
+
+#[test]
+fn a_note_restored_that_was_agreed_on_long_ago_has_its_newest_text() {
+    restored_halfway("restored-old", true, false);
+    restored_halfway("restored-old-again", true, true);
+}
+
+/// Another phone's newer text and its delete, read during the start over:
+/// that text is what comes back, not the one agreed on before.
+#[test]
+fn a_note_restored_during_a_start_over_has_what_the_log_brought_since() {
+    restored_newer("restored-newer", false, false);
+    restored_newer("restored-newer-old", true, false);
+    restored_newer("restored-newer-old-again", true, true);
+}
+
+/// `old`, `again`: as for `restored_halfway`.
+fn restored_newer(name: &str, old: bool, again: bool) {
+    let w = World::new(name, 2, 2);
+    edit(w.phone(0), "Note 1", "the text before");
+    w.settle();
+    edit(w.phone(1), "Note 1", "a newer text");
+    w.sync(1);
+    delete(w.phone(1), "Note 1");
+    w.sync(1);
+    let rows = w.hub_log().len();
+    // One change more, so that the start over isn't at its end.
+    edit(w.phone(1), "Note 0", "after it");
+    w.sync(1);
+    if old {
+        w.phone(0).execute("DELETE FROM note_base", []).unwrap();
+    }
+    let (_, hub_id) = pair_with(&w, "Phone 0 again");
+    starts_over(w.phone(0), &hub_id);
+    sync_once(w.phone(0), &CutOff { t: w.t(0), rows, again: false.into() }).unwrap_err();
+    if again {
+        sync_once_with(w.phone(0), &CutOff { t: w.t(0), rows, again: true.into() }, Some(Crash::AfterStartOver)).unwrap_err();
+    }
+
+    bring_back(w.phone(0), "Note 1");
+    let has = |c: &Connection| texts(c).iter().any(|t| t.contains("a newer text"));
+    assert!(has(w.phone(0)), "{name}: {:?}", notes(w.phone(0)));
+    w.settle();
+    w.assert_agree();
+    assert!(has(w.mac()), "{name}: {:?}", notes(w.mac()));
+}
+
+/// This phone's own last edit, taken by the hub with its answer lost, and
+/// read back during the start over: that text, not the one agreed on long
+/// before.
+#[test]
+fn a_note_restored_during_a_start_over_has_this_phones_own_last_edit() {
+    let w = World::new("restored-own", 2, 1);
+    w.phone(0).execute("DELETE FROM note_base", []).unwrap();
+    edit(w.phone(0), "Note 1", "my last words");
+    sync_once(w.phone(0), &LosesPushAnswer(w.t(0))).unwrap_err();
+    let rows = w.hub_log().len();
+    assert!(w.hub_log().iter().any(|c| matches!(&c.op, Op::NoteBodySet { body, .. } if body.contains("my last words"))));
+    w.mac_sync();
+    edit(w.mac(), "Note 0", "after it");
+    w.mac_sync();
+    delete(w.phone(0), "Note 1");
+    let (_, hub_id) = pair_with(&w, "Phone 0 again");
+    starts_over(w.phone(0), &hub_id);
+    sync_once(w.phone(0), &CutOff { t: w.t(0), rows, again: false.into() }).unwrap_err();
+
+    bring_back(w.phone(0), "Note 1");
+    let has = |c: &Connection| texts(c).iter().any(|t| t.contains("my last words"));
+    assert!(has(w.phone(0)), "{:?}", notes(w.phone(0)));
+    w.settle();
+    w.assert_agree();
+    assert!(has(w.mac()), "{:?}", notes(w.mac()));
+}
+
+/// Answers the first `rows` of the log, then nothing. `again`: its first
+/// answer is to start over.
+struct CutOff {
+    t: HttpTransport,
+    rows: usize,
+    again: std::cell::Cell<bool>,
+}
+
+impl Transport for CutOff {
+    fn push(&self, _: &[Change]) -> Result<PushResult, TransportError> {
+        Err(TransportError::Offline)
+    }
+    fn pull(&self, after: Option<u64>, limit: usize) -> Result<PullResult, TransportError> {
+        self.pull_from(&learning_skills_sync::Cursor { after, ..Default::default() }, limit)
+    }
+    fn pull_from(&self, from: &learning_skills_sync::Cursor, _: usize) -> Result<PullResult, TransportError> {
+        if self.again.take() {
+            let mut r = self.t.pull(None, 1)?;
+            r.changes.clear();
+            r.start_over = Some(StartOver::WentBack);
+            return Ok(r);
+        }
+        if from.after.is_some_and(|a| a > 0) { Err(TransportError::Offline) } else { self.t.pull_from(from, self.rows) }
+    }
+}
+
 /// Test 5: paired again with the same hub, nothing is forgotten: the
 /// cursor stays, nothing is pulled again, and an edit waiting still goes.
 #[test]
@@ -1309,4 +1493,65 @@ fn two_phones_putting_back_the_same_chat_and_lock_at_once_double_nothing() {
     chat::delete_chat_in(&mut w.phones[1], here).unwrap();
     w.settle();
     assert!(chat_here(w.mac(), &chat).unwrap().2, "deleted: the hub counted two lines, not four");
+}
+
+/// A title made from a note's words has an old clock (just after the title
+/// it replaced): lost by the hub, it's sent again like any other, whether
+/// its note is still there or went too, and one given since still wins.
+#[test]
+fn a_made_title_the_restore_lost_is_sent_again() {
+    let made = |conn: &Connection, title: &str, to: &str| {
+        let mut lib = read_library(conn).unwrap();
+        let id = find(&lib, title);
+        lib.set_automatic_title(id, to);
+        lib.set_title(id, to);
+        save_changes_in(conn, &mut lib, 3).unwrap();
+    };
+    for given in [false, true] {
+        let mut w = World::new(if given { "made-given" } else { "made" }, 2, 2);
+        rename(w.phone(0), "Note 0", "");
+        w.settle();
+        let backup = w.backup();
+        made(w.phone(0), "", "Words");
+        add_note(w.phone(0), "Later", "text");
+        w.settle();
+        made(w.phone(0), "Later", "Later words");
+        w.settle();
+        if given {
+            // On a phone that knows the made one; only here so far.
+            rename(w.phone(1), "Words", "Given");
+        }
+        w.restore(&backup);
+        w.settle();
+        w.assert_agree();
+        let titles: Vec<String> = notes(w.mac()).into_iter().map(|n| n.0).collect();
+        assert_eq!(titles, [if given { "Given" } else { "Later words" }, if given { "Later words" } else { "Note 1" }, if given { "Note 1" } else { "Words" }]);
+    }
+}
+
+/// The same note named from other words after the restore, before the
+/// phone that has the first ones was heard: one of the two, everywhere.
+#[test]
+fn two_made_titles_from_before_and_after_a_restore_agree() {
+    let mut w = World::new("made-twice", 2, 2);
+    rename(w.phone(0), "Note 0", "");
+    w.settle();
+    let backup = w.backup();
+    let made = |conn: &Connection, to: &str| {
+        let mut lib = read_library(conn).unwrap();
+        let id = find(&lib, "");
+        lib.set_automatic_title(id, to);
+        lib.set_title(id, to);
+        save_changes_in(conn, &mut lib, 3).unwrap();
+    };
+    made(w.mac(), "Words");
+    w.settle();
+    w.restore(&backup);
+    made(w.mac(), "Other");
+    let clock = |c: &Connection, t: &str| c.query_row("SELECT title_hlc FROM note_sync WHERE title = ?", [t], |r| r.get::<_, String>(0)).unwrap();
+    if clock(w.mac(), "Other") == clock(w.phone(0), "Words") {
+        return; // The same count by chance, one time in a thousand.
+    }
+    w.settle();
+    w.assert_agree();
 }

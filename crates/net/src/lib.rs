@@ -33,6 +33,12 @@ pub mod pairing;
 #[cfg(feature = "server")]
 pub mod relay;
 #[cfg(feature = "server")]
+pub mod move_library;
+#[cfg(feature = "server")]
+pub mod go_back;
+#[cfg(feature = "server")]
+pub mod move_number;
+#[cfg(feature = "server")]
 pub mod server;
 
 #[cfg(feature = "browse")]

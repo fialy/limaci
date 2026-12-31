@@ -179,9 +179,10 @@ fn a_note_the_ai_deletes_leaves_every_window_that_showed_it(cx: &mut TestAppCont
 
 /// The bridge's store work stays on the main thread (agent-speed.md,
 /// phase 2, part 2): a search and a read on a library of the owner's
-/// size, during a turn, each hold it under a frame's 50 ms. A search with
-/// few hits walks every note: 4-12 ms optimized, 62-83 ms unoptimized, so
-/// this runs in optimized builds only:
+/// size, during a turn, each hold it under a frame's 50 ms. A search walks
+/// every note, and ranks and counts in each that matches; text with
+/// accents or curly quotes costs a copy, so half the notes here have some
+/// in every block. This runs in optimized builds only:
 /// `cargo test --profile quick -p learning-skills-app -- turn_apply`.
 #[gpui::test]
 #[cfg_attr(debug_assertions, ignore = "times the main thread: optimized builds only (--profile quick)")]
@@ -192,6 +193,11 @@ fn a_search_and_a_read_during_a_turn_hold_the_main_thread_under_50_ms(cx: &mut T
     let (a, acx) = open(cx);
     let mut lib = learning_skills_core::Library::default();
     crate::speed_library::fill(&mut lib, crate::speed_library::NOTES, &dir.0.join("assets"));
+    for id in lib.roots().to_vec().into_iter().step_by(2).flat_map(|r| lib.children(r).to_vec()).collect::<Vec<_>>() {
+        for b in &mut lib.get_mut(id).unwrap().blocks {
+            b.text = learning_skills_core::RichText::plain(format!("\u{201C}{}\u{201D} \u{e9}\u{e9}n", b.text.text));
+        }
+    }
     // Saved, as a library loaded from disk is: nothing dirty.
     crate::persistence::save_changes(&mut lib);
     let slug = lib.slug(lib.children(lib.roots()[7])[3]).unwrap().to_string();
@@ -204,6 +210,9 @@ fn a_search_and_a_read_during_a_turn_hold_the_main_thread_under_50_ms(cx: &mut T
     acx.run_until_parked();
     for (tool, args) in [
         ("search", serde_json::json!({ "query": "interleaving note 1234" })),
+        // In every note: each is ranked.
+        ("search", serde_json::json!({ "query": "interleaving" })),
+        ("search", serde_json::json!({ "query": "spaced retrieval interleaving paragraph" })),
         ("read_note", serde_json::json!({ "id_or_slug": slug })),
     ] {
         let (reply, got) = std::sync::mpsc::channel();

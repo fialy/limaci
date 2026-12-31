@@ -2,15 +2,17 @@
 //!
 //! Each tool call is still stored as today's `Line::System("→ {name}")`
 //! (`stored_line`, the one place that decides it). Its plain-words label
-//! ("Searching for “wgpu shaders”…") is made as soon as the call's
+//! ("Looking for “wgpu shaders”…") is made as soon as the call's
 //! arguments say it, while they stream in (`PartialArgs`), before the call
 //! is made; the bridge then says that it was. Labels are kept in memory by
-//! the line's index (`Chat::steps`). The panel draws what `view` says: the finished steps,
+//! the line's index (`Chat::steps`). The panel draws them as one pill a turn
+//! (`step_pill`), or, with "Last three" chosen, what `view` says: the finished steps,
 //! repeated ones grouped, folded once the answer starts, and one closed
 //! line for the whole turn when it ends (a click opens and closes it);
 //! edits stay visible in their place, with the journal's Undo.
 
 use crate::agent_panel::Line;
+use learning_skills_core::DocId;
 use std::collections::{HashMap, HashSet};
 
 /// A stored tool line starts with this.
@@ -50,8 +52,11 @@ impl Kind {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Step {
     pub tool: String,
-    /// While it runs: "Searching for “wgpu shaders”…".
+    /// While it runs: "Looking for “wgpu shaders”…".
     pub live: String,
+    /// What the iPhone is told, where it isn't `live`: its words stayed as
+    /// they were when the Mac's changed (the owner, 2026-12-30).
+    pub told: Option<String>,
     /// Once it's done: "Searched for “wgpu shaders”".
     pub done: String,
     /// The journal entry it made (an edit's Undo).
@@ -70,6 +75,54 @@ pub struct Step {
     pub whole: Option<String>,
     /// Why it didn't work, when the app knows: a sentence on hover.
     pub why: Option<Why>,
+    /// What a click on it opens.
+    pub opens: Opens,
+    /// Its call waits for the user's yes: the question's id (`ai_ask`).
+    pub asked: Option<u64>,
+}
+
+/// A note's uid (`cards.uid`).
+pub type Uid = std::rc::Rc<str>;
+
+/// The notes a step was about, by uid only: a note's number goes to
+/// another one after a delete. Which notes they are now, their titles and
+/// their locks are looked up when they're drawn, and again at the click. Never in the
+/// chat's lines: kept beside them, on this Mac only
+/// (`persistence::save_step_notes`), for a chat opened again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Opens {
+    #[default]
+    Nothing,
+    /// The note it read, changed or made.
+    Note(Uid),
+    /// What a search or a list gave the assistant, in its order.
+    Found(std::rc::Rc<[Uid]>),
+}
+
+impl Opens {
+    /// From a call that went through: `named`, the note its arguments
+    /// named (`mcp::named_note`), and its answer, when it has one yet.
+    /// `uids`: those of notes with these numbers now (`persistence::note_uids`).
+    pub fn of_call(tool: &str, named: Option<DocId>, answer: Option<&[serde_json::Value]>, uids: impl Fn(&[DocId]) -> Vec<Uid>) -> Opens {
+        let said = || serde_json::from_str::<serde_json::Value>(answer?.first()?["text"].as_str()?).ok();
+        let id = |v: &serde_json::Value| v["id"].as_u64().map(DocId);
+        let note = |id: Option<DocId>| id.and_then(|id| uids(&[id]).pop()).map_or(Opens::Nothing, Opens::Note);
+        match tool {
+            "search" | "list_notes" => match said() {
+                Some(serde_json::Value::Array(hits)) => {
+                    let found: Vec<DocId> = hits.iter().filter_map(id).collect();
+                    let known = uids(&found);
+                    // None known: not "found nothing".
+                    if known.is_empty() && !hits.is_empty() { Opens::Nothing } else { Opens::Found(known.into()) }
+                }
+                _ => Opens::Nothing,
+            },
+            "create_note" => note(said().as_ref().and_then(id)),
+            // Gone, once it's done.
+            "delete_note" => Opens::Nothing,
+            _ => note(named),
+        }
+    }
 }
 
 /// Why a step didn't work: one of a few fixed sentences, never the tool's
@@ -82,6 +135,19 @@ pub enum Why {
     /// The AI may read it but not change it (hands-off, or read-only in
     /// Settings › AI).
     ReadOnly,
+    /// The tool is off in Settings › AI › More AI settings.
+    SwitchedOff,
+    /// "Search the web" is off (`web_finds::WEB_OFF`).
+    WebOff,
+    /// A recording that isn't finished would have had to go.
+    Recording,
+    /// One the AI hadn't read since it was added or ended.
+    NewRecording,
+    /// The note was changed since the AI read it (`mcp::known`).
+    Changed,
+    /// The user was asked and said no, or didn't answer in time.
+    SaidNo,
+    NoAnswer,
     Other,
 }
 
@@ -91,6 +157,16 @@ impl Why {
     pub fn of_error(error: &str) -> Why {
         if error.starts_with("no such note") || error.starts_with("no such parent") || error == "doc gone" {
             Why::NoNote
+        } else if crate::ai_tools::refused(error).is_some() {
+            Why::SwitchedOff
+        } else if error == crate::web_finds::WEB_OFF {
+            Why::WebOff
+        } else if error == crate::mcp::RECORDING_STAYS {
+            Why::Recording
+        } else if error == crate::mcp::NEW_RECORDING_STAYS {
+            Why::NewRecording
+        } else if [crate::mcp::known::NOTE_CHANGED, crate::mcp::known::BLOCK_CHANGED, crate::mcp::known::KEEPS_CHANGING].contains(&error) {
+            Why::Changed
         } else if crate::mcp::refusal_line(error).is_some() {
             Why::ReadOnly
         } else {
@@ -102,6 +178,13 @@ impl Why {
         match self {
             Why::NoNote => "That note isn\u{2019}t there, or it\u{2019}s locked from the AI.",
             Why::ReadOnly => "The AI may read this, but not change it.",
+            Why::SwitchedOff => "This tool is switched off in Settings \u{203A} AI \u{203A} More AI settings.",
+            Why::WebOff => "\u{201C}Search the web\u{201D} is off in Settings \u{203A} AI. Nothing was changed.",
+            Why::Recording => "A recording there isn\u{2019}t finished yet. Nothing was changed.",
+            Why::NewRecording => "The AI hadn\u{2019}t read that recording yet. Nothing was changed.",
+            Why::Changed => "The note had changed since the AI read it. Nothing was changed.",
+            Why::SaidNo => "You said no. Nothing was changed.",
+            Why::NoAnswer => "You didn\u{2019}t answer. Nothing was changed.",
             Why::Other => "Something went wrong.",
         }
     }
@@ -130,6 +213,18 @@ fn couldnt(tool: &str, done: &str) -> String {
 }
 
 impl Step {
+    /// A step of a chat opened again: a stored line's plain words, and
+    /// what it opens.
+    pub fn stored(tool: &str, opens: Opens) -> Step {
+        let plain = for_call(tool, &serde_json::Value::Null, &crate::chat::Activity::Working);
+        Step { opens, ..plain }
+    }
+
+    /// Its words while it runs, for the iPhone.
+    pub fn for_phone(&self) -> String {
+        self.told.as_ref().unwrap_or(&self.live).clone()
+    }
+
     /// A web tool's call is over.
     pub fn ended(&mut self, ok: bool) {
         self.waiting = false;
@@ -147,6 +242,23 @@ impl Step {
         }
         self.why = self.why.or(why);
         self.journal = None;
+        self.opens = Opens::Nothing;
+    }
+
+    /// Notes were locked from the AI. One whose note is now `locked` (or
+    /// isn't known, though its words may name one) says only what kind of
+    /// step it was. (Whether it opens is asked as it's drawn.)
+    pub fn after_a_lock(&mut self, locked: impl Fn(&str) -> bool) {
+        let hide = match &self.opens {
+            Opens::Note(uid) => locked(uid),
+            Opens::Found(_) => false,
+            Opens::Nothing => matches!(naming_arg(&self.tool), Some("id_or_slug" | "title")),
+        };
+        if hide {
+            let plain = for_call(&self.tool, &serde_json::Value::Null, &crate::chat::Activity::Working);
+            self.done = if self.missed { couldnt(&self.tool, &plain.done) } else { plain.done };
+            self.live = plain.live;
+        }
     }
 }
 
@@ -162,7 +274,7 @@ const WHOLE_MAX: usize = 2000;
 /// `None`: it has none.
 pub fn naming_arg(tool: &str) -> Option<&'static str> {
     match tool {
-        "search" | "WebSearch" => Some("query"),
+        "search" | "WebSearch" | crate::web_finds::FIND => Some("query"),
         "WebFetch" => Some("url"),
         "create_note" => Some("title"),
         "read_note" | "write_note" | "append_to_note" | "insert_after_block" | "replace_block" => Some("id_or_slug"),
@@ -263,8 +375,13 @@ pub fn for_call(tool: &str, args: &serde_json::Value, activity: &crate::chat::Ac
     };
     let (live, done) = match tool {
         "search" => match args["query"].as_str().map(trimmed).filter(|q| !q.is_empty()) {
-            Some(q) => (format!("Searching for {}\u{2026}", quoted(&q)), format!("Searched for {}", quoted(&q))),
-            None => ("Searching\u{2026}".into(), "Searched".into()),
+            Some(q) => (format!("Looking for {}\u{2026}", quoted(&q)), format!("Searched for {}", quoted(&q))),
+            None => ("Looking in your notes\u{2026}".into(), "Searched".into()),
+        },
+        crate::past_chats::TOOL if !args["chat"].is_null() => ("Reading a past chat\u{2026}".into(), "Read a past chat".into()),
+        crate::past_chats::TOOL => match args["query"].as_str().map(trimmed).filter(|q| !q.is_empty()) {
+            Some(q) => (format!("Searching past chats for {}\u{2026}", quoted(&q)), format!("Searched past chats for {}", quoted(&q))),
+            None => ("Searching past chats\u{2026}".into(), "Searched past chats".into()),
         },
         "WebSearch" => match args["query"].as_str().map(trimmed).filter(|q| !q.is_empty()) {
             Some(q) => (format!("Searching the web for {}\u{2026}", quoted(&q)), format!("Searched the web for {}", quoted(&q))),
@@ -274,7 +391,8 @@ pub fn for_call(tool: &str, args: &serde_json::Value, activity: &crate::chat::Ac
             Some(site) => (format!("Reading {site}\u{2026}"), format!("Read {site}")),
             None => ("Reading a web page\u{2026}".into(), "Read a web page".into()),
         },
-        "list_notes" => ("Listing notes\u{2026}".into(), "Listed notes".into()),
+        crate::practice_history::TOOL => ("Looking back at your practice\u{2026}".into(), "Looked at past practice".into()),
+        "list_notes" => ("Looking over your notes\u{2026}".into(), "Listed notes".into()),
         "read_note" => match &title {
             Some(t) => (format!("Reading {}\u{2026}", quoted(t)), format!("Read {}", quoted(t))),
             None => ("Reading a note\u{2026}".into(), "Read a note".into()),
@@ -285,11 +403,11 @@ pub fn for_call(tool: &str, args: &serde_json::Value, activity: &crate::chat::Ac
         },
         "write_note" | "replace_block" => match &title {
             Some(t) => (format!("Writing {}\u{2026}", quoted(t)), format!("Wrote {}", quoted(t))),
-            None => ("Writing a note\u{2026}".into(), "Wrote a note".into()),
+            None => ("Writing in a note\u{2026}".into(), "Wrote a note".into()),
         },
         "create_note" => match args["title"].as_str().map(trimmed).filter(|t| !t.is_empty()) {
-            Some(t) => (format!("Making a note {}\u{2026}", quoted(&t)), format!("Made a note {}", quoted(&t))),
-            None => ("Making a note\u{2026}".into(), "Made a note".into()),
+            Some(t) => (format!("Starting a new note {}\u{2026}", quoted(&t)), format!("Made a note {}", quoted(&t))),
+            None => ("Starting a new note\u{2026}".into(), "Made a note".into()),
         },
         // The file's name comes as the activity's title (`mcp_bridge::read_file`).
         crate::attachments::TOOL => match &title {
@@ -298,17 +416,40 @@ pub fn for_call(tool: &str, args: &serde_json::Value, activity: &crate::chat::Ac
         },
         "delete_note" => ("Deleting a note\u{2026}".into(), "Deleted a note".into()),
         "view_image" => ("Looking at a picture\u{2026}".into(), "Looked at a picture".into()),
-        "add_svg" => ("Adding a drawing\u{2026}".into(), "Added a drawing".into()),
+        "add_svg" => ("Putting the drawing in your note\u{2026}".into(), "Added a drawing".into()),
+        crate::web_finds::FIND => match args["query"].as_str().map(trimmed).filter(|q| !q.is_empty()) {
+            Some(q) => (format!("Looking for pictures of {}\u{2026}", quoted(&q)), format!("Looked for pictures of {}", quoted(&q))),
+            None => ("Looking for pictures\u{2026}".into(), "Looked for pictures".into()),
+        },
+        crate::web_finds::ADD => ("Putting the picture in your note\u{2026}".into(), "Added a picture".into()),
         "add_page" => ("Making a page\u{2026}".into(), "Made a page".into()),
-        "get_context" => ("Checking what\u{2019}s open\u{2026}".into(), "Checked what\u{2019}s open".into()),
+        "get_context" => ("Seeing what you have open\u{2026}".into(), "Checked what\u{2019}s open".into()),
         "list_commands" => ("Looking up commands\u{2026}".into(), "Looked up commands".into()),
-        "run_command" => ("Running a command\u{2026}".into(), "Ran a command".into()),
+        "run_command" => ("Doing it in the app\u{2026}".into(), "Ran a command".into()),
         // No identifier ever reaches the screen: a tool without words of
         // its own is "a tool".
         _ => ("Working\u{2026}".into(), "Used a tool".into()),
     };
     let whole = is_web(tool).then(|| naming_arg(tool).and_then(|k| args[k].as_str())).flatten().map(|t| cut_at(t, WHOLE_MAX));
-    Step { tool: tool.into(), live, done, whole, ..Default::default() }
+    let told = told(tool, args, title.is_some());
+    Step { tool: tool.into(), live, told, done, whole, ..Default::default() }
+}
+
+/// `Step::told`. `named`: its words have the note's title.
+fn told(tool: &str, args: &serde_json::Value, named: bool) -> Option<String> {
+    let arg = |k: &str| args[k].as_str().map(trimmed).filter(|t| !t.is_empty()).map(|t| quoted(&t));
+    let was = match tool {
+        "search" => arg("query").map_or("Searching".into(), |q| format!("Searching for {q}")),
+        "create_note" => arg("title").map_or("Making a note".into(), |t| format!("Making a note {t}")),
+        "write_note" | "replace_block" if !named => "Writing a note".into(),
+        "list_notes" => "Listing notes".into(),
+        "add_svg" => "Adding a drawing".into(),
+        "get_context" => "Checking what\u{2019}s open".into(),
+        "run_command" => "Running a command".into(),
+        crate::practice_history::TOOL => "Looking at past practice".to_string(),
+        _ => return None,
+    };
+    Some(was + "\u{2026}")
 }
 
 /// What a tool call is stored as. The labels are live only until the
@@ -343,6 +484,7 @@ pub struct Shown {
     pub whole: Option<String>,
     /// Why it didn't work, for the row's hover.
     pub why: Option<Why>,
+    pub opens: Opens,
 }
 
 /// What a run of tool lines draws.
@@ -380,13 +522,13 @@ fn change_of(tool: &str) -> Option<Change> {
 /// edit, one whose note isn't known (no entry, a chat opened again, an
 /// entry of several notes). `opened`: the folds opened, by first step.
 /// Drawing only: the steps and their Undo are as they were.
-pub fn fold_edits(blocks: &mut [Block], note_of: impl Fn(u64) -> Option<learning_skills_core::DocId>, opened: &HashSet<usize>) {
+pub fn fold_edits(blocks: &mut [Block], note_of: impl Fn(u64) -> Option<DocId>, opened: &HashSet<usize>) {
     for b in blocks {
         b.items = fold_items(std::mem::take(&mut b.items), &note_of, opened);
     }
 }
 
-fn fold_items(items: Vec<Item>, note_of: &impl Fn(u64) -> Option<learning_skills_core::DocId>, opened: &HashSet<usize>) -> Vec<Item> {
+fn fold_items(items: Vec<Item>, note_of: &impl Fn(u64) -> Option<DocId>, opened: &HashSet<usize>) -> Vec<Item> {
     let key = |it: &Item| match it {
         Item::Step(s) if s.kind == Kind::Edit && !s.failed && !s.missed && !s.waiting => Some((change_of(&s.tool)?, note_of(s.journal?)?)),
         _ => None,
@@ -446,8 +588,8 @@ pub fn spoken_edit_fold(words: &str, state: &str, open: bool) -> String {
 /// show before its answer starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Look {
-    /// One live line: what runs now, and the count; the finished steps
-    /// behind a click.
+    /// One pill a turn, under your message (`step_pill`): what runs now,
+    /// then a short summary; every step behind a click.
     #[default]
     OneLine,
     /// What runs now and the last two finished steps; older ones in the
@@ -487,24 +629,12 @@ pub fn set_look(l: Look) {
 }
 
 /// How many finished steps stay rows outside the fold while a turn runs.
-fn kept(look: Look) -> usize {
-    match look {
-        Look::OneLine => 0,
-        Look::LastThree => 2,
-    }
-}
+const KEPT: usize = 2;
 
 /// A step that's never folded away: an edit (with its Undo), one that
 /// failed, a page not opened.
 fn stays(s: &Shown) -> bool {
     s.kind == Kind::Edit || s.failed || s.missed
-}
-
-/// The live line's count, after what runs now: "· 6 steps ▸", the arrow
-/// only when there are finished steps to open.
-pub fn count_line(n: usize, more: bool, open: bool) -> String {
-    let arrow = if !more { "" } else if open { " \u{25BE}" } else { " \u{25B8}" };
-    format!("\u{00B7} {}{arrow}", count_words(n))
 }
 
 /// "6 steps", "1 step".
@@ -517,10 +647,6 @@ pub fn count_words(n: usize) -> String {
 pub struct Block {
     pub start: usize,
     pub end: usize,
-    /// The running block in the one-line look: its steps so far, every
-    /// one counted. The live line beside the rings shows the count and
-    /// opens the steps; the folded line isn't drawn here then.
-    pub live: Option<usize>,
     /// The line that opens and closes the steps: "Searched 5 times, read 2
     /// notes".
     pub folded: Option<String>,
@@ -532,7 +658,7 @@ pub struct Block {
     /// Its steps, under it, when it's open.
     pub inside: Vec<Item>,
     /// What always shows: the edits, failed steps and pages not opened;
-    /// while the turn runs in the last-three look, the last two finished.
+    /// while the turn runs, the last two finished.
     pub items: Vec<Item>,
 }
 
@@ -615,24 +741,47 @@ fn grouped(steps: Vec<Shown>) -> Vec<Item> {
 /// `streaming`: a turn runs (the last one); `steps`: the labels this run
 /// made; `opened`: the lines the user opened (by their block's start).
 ///
-/// While a turn runs, a block is folded from the start: in `look`'s one
-/// line, or behind the last two steps. A finished turn, however it ended,
+/// This is the last-three look (`step_pill` draws the other). While a turn
+/// runs, a block is folded behind its last two steps. A finished turn, however it ended,
 /// has one line for all its steps, where the first was. Edits, failed
 /// steps and pages not opened are never in it: each keeps its own line,
 /// in its own place.
-pub fn view(log: &[Line], streaming: bool, steps: &HashMap<usize, Step>, opened: &HashSet<usize>, look: Look) -> Vec<Block> {
+pub fn view(log: &[Line], streaming: bool, steps: &HashMap<usize, Step>, opened: &HashSet<usize>) -> Vec<Block> {
     let mut out = Vec::new();
     let mut from = 0;
     while from < log.len() {
         let to = log[from + 1..].iter().position(|l| matches!(l, Line::User(_))).map_or(log.len(), |n| from + 1 + n);
-        turn(log, from..to, streaming && to == log.len(), steps, opened, look, &mut out);
+        turn(log, from..to, streaming && to == log.len(), steps, opened, &mut out);
         from = to;
     }
     out
 }
 
+/// The step of tool line `i` in `log`, as drawn.
+pub(crate) fn shown(log: &[Line], steps: &HashMap<usize, Step>, i: usize) -> Shown {
+    let tool = tool_of(&log[i]).unwrap_or_default();
+    let s = steps.get(&i);
+    let waiting = s.is_some_and(|s| s.waiting);
+    Shown {
+        at: i,
+        tool: tool.to_string(),
+        words: s.map(|s| if waiting { s.live.clone() } else { s.done.clone() }).unwrap_or_else(|| stored_words(tool)),
+        kind: match Kind::of_tool(tool) {
+            Kind::Page if s.is_some_and(|s| s.missed) => Kind::PageMissed,
+            k => k,
+        },
+        failed: s.is_some_and(|s| s.failed),
+        waiting,
+        missed: s.is_some_and(|s| s.missed),
+        journal: s.and_then(|s| s.journal),
+        whole: s.and_then(|s| s.whole.clone()),
+        why: s.and_then(|s| s.why),
+        opens: s.map(|s| s.opens.clone()).unwrap_or_default(),
+    }
+}
+
 /// One turn's blocks: the lines `at` of `log`.
-fn turn(log: &[Line], at: std::ops::Range<usize>, running: bool, steps: &HashMap<usize, Step>, opened: &HashSet<usize>, look: Look, out: &mut Vec<Block>) {
+fn turn(log: &[Line], at: std::ops::Range<usize>, running: bool, steps: &HashMap<usize, Step>, opened: &HashSet<usize>, out: &mut Vec<Block>) {
     let is_text = |l: &Line| matches!(l, Line::Assistant(t) if !t.is_empty());
     let mut blocks: Vec<std::ops::Range<usize>> = Vec::new();
     for i in at.clone().filter(|&i| tool_of(&log[i]).is_some()) {
@@ -642,26 +791,7 @@ fn turn(log: &[Line], at: std::ops::Range<usize>, running: bool, steps: &HashMap
         }
     }
     let Some(last) = blocks.last().cloned() else { return };
-    let shown = |i: usize| {
-        let tool = tool_of(&log[i]).unwrap_or_default();
-        let s = steps.get(&i);
-        let waiting = s.is_some_and(|s| s.waiting);
-        Shown {
-            at: i,
-            tool: tool.to_string(),
-            words: s.map(|s| if waiting { s.live.clone() } else { s.done.clone() }).unwrap_or_else(|| stored_words(tool)),
-            kind: match Kind::of_tool(tool) {
-                Kind::Page if s.is_some_and(|s| s.missed) => Kind::PageMissed,
-                k => k,
-            },
-            failed: s.is_some_and(|s| s.failed),
-            waiting,
-            missed: s.is_some_and(|s| s.missed),
-            journal: s.and_then(|s| s.journal),
-            whole: s.and_then(|s| s.whole.clone()),
-            why: s.and_then(|s| s.why),
-        }
-    };
+    let shown = |i: usize| shown(log, steps, i);
     // One line for `hidden`, and the block's own rows (edits, failed
     // steps) under it. `closed`: no more steps come to this line (its
     // answer started, or the turn ended); then one step alone is its own
@@ -674,7 +804,6 @@ fn turn(log: &[Line], at: std::ops::Range<usize>, running: bool, steps: &HashMap
         Block {
             start: b.start,
             end: b.end - 1,
-            live: None,
             folded: (!hidden.is_empty()).then(|| words + if stopped { ", then stopped" } else { "" }),
             open,
             lone,
@@ -688,14 +817,10 @@ fn turn(log: &[Line], at: std::ops::Range<usize>, running: bool, steps: &HashMap
             let now = b == last && log[b.end..at.end].iter().all(|l| matches!(l, Line::Assistant(t) if t.is_empty()));
             let all: Vec<Shown> = b.clone().filter(|&i| !(now && i + 1 == b.end)).map(shown).collect();
             let closed = log[b.end..at.end].iter().any(is_text);
-            let keep = if closed { 0 } else { kept(look) };
+            let keep = if closed { 0 } else { KEPT };
             let from = all.len().saturating_sub(keep);
             let (rows, hidden): (Vec<_>, Vec<_>) = all.into_iter().enumerate().partition(|(i, s)| *i >= from || stays(s));
-            let mut block = folded(&b, hidden.into_iter().map(|(_, s)| s).collect(), rows.into_iter().map(|(_, s)| s).collect(), false, closed);
-            if now && look == Look::OneLine {
-                block.live = Some(b.len());
-            }
-            out.push(block);
+            out.push(folded(&b, hidden.into_iter().map(|(_, s)| s).collect(), rows.into_iter().map(|(_, s)| s).collect(), false, closed));
         }
         return;
     }

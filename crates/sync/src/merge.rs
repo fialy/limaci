@@ -17,11 +17,14 @@
 //!   `merge_with_losses` names them;
 //! - changed differently on both sides: a real conflict. Ours stays in
 //!   place and theirs goes right below it as a new block, marked
-//!   "↳ also edited on <device>: ", so both versions sit side by side.
+//!   "↳ also edited on <device>: ", so both versions sit side by side;
+//! - a table changed on both sides is merged cell by cell into one
+//!   (`table_merge`); a cell changed on both has both versions in it.
 //!
 //! Nested blocks (in quotes, callouts, columns) are merged as one list in
 //! document order, each keeping its parent.
 
+use crate::table_merge::{Merged, later_of, mark_first_cell, merge_tables};
 use learning_skills_store::BlockRow;
 use std::collections::{HashMap, HashSet};
 
@@ -68,7 +71,7 @@ fn cells_styled(attrs: &str) -> Option<serde_json::Value> {
 
 /// `runs_json` as (marks, length) with neighbours of the same marks
 /// joined; no runs at all is one unmarked run over the whole text.
-fn styles(runs: &str, text_len: usize) -> Vec<(serde_json::Map<String, serde_json::Value>, u64)> {
+pub(crate) fn styles(runs: &str, text_len: usize) -> Vec<(serde_json::Map<String, serde_json::Value>, u64)> {
     let parsed: Vec<serde_json::Map<String, serde_json::Value>> = if runs.is_empty() {
         Vec::new()
     } else {
@@ -192,7 +195,8 @@ pub enum Lost {
 }
 
 /// The merged blocks (sorted as stored: by parent, position, id) and the
-/// ids of the "also edited" blocks it added.
+/// ids of the "also edited" blocks it added, and of tables with a cell
+/// that has both versions in it.
 pub fn merge(
     base: &[BlockRow],
     ours: &[BlockRow],
@@ -206,7 +210,7 @@ pub fn merge(
 }
 
 /// As `merge`, with the blocks where the earlier side lost by clock and
-/// kept no twin, in the order they're met (each block once per kind).
+/// kept no twin (in a table: a cell's formatting, a row's place), in the order they're met (each block once per kind).
 /// Which side lost: the earlier clock (`theirs_hlc > ours_hlc`: ours).
 /// The merged blocks are exactly `merge`'s.
 pub fn merge_with_losses(
@@ -231,6 +235,7 @@ pub fn merge_with_losses(
     }
     let mut keep: HashMap<i64, Content> = HashMap::new();
     let mut twins: Vec<(i64, Content)> = Vec::new();
+    let mut both_in: Vec<i64> = Vec::new();
     let mut lost: Vec<(i64, Lost)> = Vec::new();
     for &id in &ids {
         let (bc, oc, tc) = (b.blocks.get(&id).map(|x| &x.1), o.blocks.get(&id).map(|x| &x.1), t.blocks.get(&id).map(|x| &x.1));
@@ -240,7 +245,13 @@ pub fn merge_with_losses(
                     Some(tc.clone())
                 } else if tc == bc {
                     Some(oc.clone())
-                } else if oc.text == tc.text {
+                } else if let Some((c, m)) = tables(bc, oc, tc, theirs_later, their_device) {
+                    lost.extend(m.lost.iter().map(|l| (id, *l)));
+                    if m.both {
+                        both_in.push(id);
+                    }
+                    Some(c)
+                } else if oc.text == tc.text && oc.kind != "Table" && tc.kind != "Table" {
                     // Same words, different kind or marks: the later wins.
                     lost.push((id, Lost::Format));
                     Some(if theirs_later { tc.clone() } else { oc.clone() })
@@ -331,7 +342,7 @@ pub fn merge_with_losses(
 
     // The "also edited" blocks, right below their originals.
     let mut taken: HashSet<i64> = keep.keys().copied().collect();
-    let mut twin_ids = Vec::new();
+    let mut twin_ids: Vec<i64> = both_in.into_iter().filter(|id| keep.contains_key(id)).collect();
     let mut twin_content: HashMap<i64, Content> = HashMap::new();
     let mut twin_parent: HashMap<i64, i64> = HashMap::new();
     for (orig, c) in &twins {
@@ -407,10 +418,39 @@ fn twin_id(orig: i64, text: &str) -> i64 {
     if id == 0 { 1 } else { id }
 }
 
-/// Theirs, with the marker in front (its runs moved along).
+/// One table changed on both sides, merged cell by cell. `None`: not
+/// three tables, or one that won't read.
+fn tables(b: &Content, o: &Content, t: &Content, theirs_later: bool, device: &str) -> Option<(Content, Merged)> {
+    if [b, o, t].iter().any(|c| c.kind != "Table") {
+        return None;
+    }
+    let mut m = merge_tables(&b.attrs, &o.attrs, &t.attrs, theirs_later, device)?;
+    let (depth, lost) = later_of(&b.depth, &o.depth, &t.depth, theirs_later);
+    if lost && !m.lost.contains(&Lost::Format) {
+        m.lost.push(Lost::Format);
+    }
+    // A table's own text is empty; were there any, it shows nowhere.
+    let from = if o.text == b.text { t } else { o };
+    let c = Content { kind: o.kind.clone(), text: from.text.clone(), runs: from.runs.clone(), attrs: std::mem::take(&mut m.attrs), depth };
+    Some((c, m))
+}
+
+/// What goes before the other side's version of the same words.
+pub(crate) fn marker(device: &str) -> String {
+    format!("↳ also edited on {device}: ")
+}
+
+/// Theirs, with the marker in front (its runs moved along); a table's in
+/// its first cell, where it shows.
 fn marked(c: &Content, device: &str) -> Content {
-    let marker = format!("↳ also edited on {device}: ");
+    let marker = marker(device);
     let mut out = c.clone();
+    if c.kind == "Table"
+        && let Some(attrs) = mark_first_cell(&c.attrs, &marker)
+    {
+        out.attrs = attrs;
+        return out;
+    }
     out.text = format!("{marker}{}", c.text);
     if !c.runs.is_empty()
         && let Ok(serde_json::Value::Array(mut runs)) = serde_json::from_str::<serde_json::Value>(&c.runs)

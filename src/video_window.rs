@@ -1,11 +1,15 @@
-//! The video window: a YouTube link clicked in a note, played by YouTube's
+//! The video window ("shadowing window"): a YouTube link opened with its
+//! menu's Open in Shadowing Window (a click opens the browser), played by YouTube's
 //! own player (`learning_skills_video`) with a strip of the app's buttons
 //! under it, one for each step of shadowing, each with a key: play and
-//! pause (Space), back a little (8, 5, 2), hear the line again (A, `video_line`), record yourself
-//! (R), hear that (L), the line and then that (C). Under them the tries at
-//! the line it's at (`tries`): their numbers, and the chosen one's
-//! waveform. One thing sounds or records at a time: a step ends
-//! the one before it. A recording goes into the note the link was clicked
+//! pause (Space), back a little (8, 5, 2), then along the home row: hear
+//! the line again (A, `video_line`), record yourself (S), hear that (D),
+//! the line and then that (F). R, L and C, their first keys, still work.
+//! Under them the tries of
+//! this session (`tries`): their numbers, and the chosen one's waveform. A
+//! session begins each time a link is opened in it, and all that's recorded in
+//! it, wherever the video is, goes into one group in the note. One thing sounds or records at a time: a step ends
+//! the one before it. A recording goes into the note the link is
 //! in, under the link (`record_under`).
 //! Nothing is ever drawn over the player (YouTube's rule).
 //!
@@ -16,9 +20,9 @@
 use crate::app::{CloseTab, CloseWindow, Workspace};
 use crate::design::{color, shape};
 use crate::editor::render::AudioAction;
-use crate::editor::tries_block::{WAVE_H, dots};
 use crate::recording::ToggleRecording;
-use crate::tries::{self, Lines};
+use crate::tries;
+use crate::tries_strip::{self, GAP, LINE, Live, PAD, Strip, dots, muted, number};
 use crate::video_line::{Do, Line};
 use crate::video_look::{self, Mark, Moves, Tone, Words};
 use gpui::prelude::FluentBuilder as _;
@@ -44,10 +48,6 @@ const LEAST: (f32, f32) = (VIDEO_LEAST.0, 270. + STRIP_MOST);
 const LOOK: Duration = Duration::from_millis(50);
 /// How long "Try 6 saved" stays.
 const SAVED: Duration = Duration::from_millis(1400);
-/// The looks each bar of the live level stands for.
-const PER_BAR: u32 = 2;
-/// As many of those as the widest window shows, and more.
-const BARS: usize = 1200;
 /// The longest a recording waits for the video to have paused.
 const PAUSED_BY: Duration = Duration::from_secs(1);
 
@@ -64,11 +64,11 @@ actions!(
         Back2,
         /// A: the line again.
         HearLine,
-        /// R: record, or stop.
+        /// S, or R: record, or stop.
         RecordTake,
-        /// L: the chosen try, or the last recording, plays, or pauses.
+        /// D, or L: the chosen try, or the last recording, plays, or pauses.
         HearTake,
-        /// C: the line, then the chosen try.
+        /// F, or C: the line, then the chosen try.
         Compare
     ]
 );
@@ -84,13 +84,16 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("5", Back5, Some(KEYS)),
         KeyBinding::new("2", Back2, Some(KEYS)),
         KeyBinding::new("a", HearLine, Some(KEYS)),
+        KeyBinding::new("s", RecordTake, Some(KEYS)),
+        KeyBinding::new("d", HearTake, Some(KEYS)),
+        KeyBinding::new("f", Compare, Some(KEYS)),
         KeyBinding::new("r", RecordTake, Some(KEYS)),
         KeyBinding::new("l", HearTake, Some(KEYS)),
         KeyBinding::new("c", Compare, Some(KEYS)),
     ]);
 }
 
-/// Where the link was clicked.
+/// Where the link is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place {
     pub note: DocId,
@@ -174,9 +177,9 @@ pub struct VideoWindow {
     view: Option<NativeView>,
     focus: FocusHandle,
     line: Line,
-    /// The lines met since this link was clicked.
-    lines: Lines,
-    /// The try chosen last: shown and played while it's one of its line's.
+    /// This session's recordings, in order, and the line each was made at.
+    session: Vec<(BlockId, Option<(f32, f32)>)>,
+    /// The try chosen last: shown and played while it's in the note.
     chosen: Option<BlockId>,
     /// The line plays, and then this try.
     compare: Option<Then>,
@@ -184,8 +187,8 @@ pub struct VideoWindow {
     compared: Option<BlockId>,
     /// What moves in the strip.
     moves: Moves,
-    /// A recording runs: since when, its loudness so far, and now.
-    heard: Option<Heard>,
+    /// A recording runs: its loudness so far, and now.
+    heard: Option<Live>,
     /// The try saved last, and when.
     saved: Option<(u32, Instant)>,
     /// A new try's waveform grows, once it's read.
@@ -194,8 +197,8 @@ pub struct VideoWindow {
     wave_at: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// The waveform is held: the try, where it's drawn, its length.
     scrub: Option<(BlockId, Bounds<Pixels>, f32)>,
-    /// Every number is shown for this line.
-    all: Option<u32>,
+    /// Every number is shown.
+    all: bool,
     shown: Shown,
     /// The recording started here that runs, or was the last to.
     made: Option<BlockId>,
@@ -212,15 +215,6 @@ struct Then {
     take: BlockId,
     /// The line has ended: the looks the video may take to pause.
     ended: Option<u32>,
-}
-
-/// How loud a recording is, as it runs (0 to 1).
-struct Heard {
-    since: Instant,
-    bars: Vec<f32>,
-    looks: u32,
-    /// Smoothed, for the ring; `None`: it can't be told.
-    now: Option<f32>,
 }
 
 /// The one thing that sounds.
@@ -253,9 +247,8 @@ struct Shown {
     compares: bool,
     /// The try that was just saved, while it's said.
     saved: Option<u32>,
-    /// The line the video is at, its tries, and the one chosen (`take`,
-    /// by its place): where it is, how long, and its file.
-    line: Option<u32>,
+    /// The session's tries, and the one chosen (`take`, by its place):
+    /// where it is, how long, and its file.
     tries: Vec<(BlockId, u32)>,
     at: usize,
     pos: f32,
@@ -347,7 +340,7 @@ impl VideoWindow {
                 }
             }
         });
-        let mut v = Self { video: video.clone(), from, screen, view, focus: cx.focus_handle(), line: Line::default(), lines: Lines::default(), chosen: None, compare: None, compared: None, moves: Moves::default(), heard: None, saved: None, grows: None, wave_at: Default::default(), scrub: None, all: None, shown: Shown::default(), made: None, starting: None, notice: None, _look: look };
+        let mut v = Self { video: video.clone(), from, screen, view, focus: cx.focus_handle(), line: Line::default(), session: Vec::new(), chosen: None, compare: None, compared: None, moves: Moves::default(), heard: None, saved: None, grows: None, wave_at: Default::default(), scrub: None, all: false, shown: Shown::default(), made: None, starting: None, notice: None, _look: look };
         v.show(video, from, window, cx);
         // Closed while it records: the take is finished and kept. What
         // plays here stops.
@@ -366,12 +359,9 @@ impl VideoWindow {
         // Before the next video sounds: the microphone would hear it.
         self.finish_own(cx);
         (self.starting, self.saved, self.compared) = (None, None, None);
-        if self.from != from {
-            (self.made, self.chosen) = (None, None);
-        }
-        if self.from != from || self.video.id() != video.id() {
-            self.lines = Lines::default();
-        }
+        // A session of its own, also of the same link.
+        self.session.clear();
+        (self.made, self.chosen, self.all) = (None, None, false);
         if let Some(s) = &self.screen {
             s.load(&video);
         }
@@ -459,20 +449,12 @@ impl VideoWindow {
         if let Some(shared) = crate::shared::get(cx) {
             let sh = shared.read(cx);
             now.recording = sh.recording.as_ref().map(|r| r.time().max(0.) as u32);
-            now.recorded = sh.recording.as_ref().and_then(|r| r.at_line());
+            now.recorded = sh.recording.as_ref().filter(|r| Some(r.block()) == self.made).and_then(|r| r.number());
             if let Some(from) = self.from
                 && let Some(d) = sh.library.get(from.note)
             {
                 now.note = Some(learning_skills_core::links::shown_title(&d.title.text));
-                let tries = crate::recording::tries_under(&d.blocks, from.link);
-                if let Some(line) = self.line.here() {
-                    let name = self.lines.name(line, &tries.lines());
-                    (now.line, now.tries) = (Some(name), tries.at(name));
-                    // Met as it is once it has ended.
-                    if !playing && !now.tries.is_empty() {
-                        self.lines.learn(name, line);
-                    }
-                }
+                now.tries = tries::of_session(&d.blocks, &self.made_here());
                 let chosen = now.tries.iter().position(|(id, _)| Some(*id) == self.chosen);
                 now.at = chosen.unwrap_or(now.tries.len().saturating_sub(1));
                 now.take = now.tries.get(now.at).map(|(id, _)| *id).or_else(|| crate::recording::last_take(&d.blocks, from.link, self.made));
@@ -504,20 +486,13 @@ impl VideoWindow {
         let time = cx.background_executor().now();
         if now.recording.is_some() {
             self.saved = None;
-            let level = crate::shared::get(cx).and_then(|sh| sh.read(cx).recording.as_ref()?.level()).map(video_look::loudness);
-            let h = self.heard.get_or_insert_with(|| Heard { since: time, bars: Vec::new(), looks: 0, now: None });
-            h.now = level.map(|l| l.max(h.now.unwrap_or(0.) * 0.8));
-            if let Some(l) = level {
-                if h.looks.is_multiple_of(PER_BAR) {
-                    if h.bars.len() == BARS {
-                        h.bars.remove(0);
-                    }
-                    h.bars.push(l);
-                } else if let Some(b) = h.bars.last_mut() {
-                    *b = b.max(l);
-                }
-            }
-            h.looks += 1;
+            self.heard = crate::shared::get(cx).and_then(|sh| {
+                sh.update(cx, |sh, _| {
+                    let r = sh.recording.as_mut()?;
+                    r.hear(time);
+                    Some(r.live(time))
+                })
+            });
             cx.notify();
             return;
         }
@@ -593,6 +568,7 @@ impl VideoWindow {
         let Some(from) = self.from.filter(|_| self.starting.is_none()) else { return };
         // The line as it is now: it may move while this waits.
         let line = self.line.here();
+        let at = line.map(|l| l.0).or_else(|| self.screen.as_ref().map(|s| s.now().1)).filter(|s| s.is_finite()).unwrap_or(0.);
         self.pause_video();
         self.quiet_take(cx);
         self.starting = Some(cx.spawn(async move |this, cx| {
@@ -606,13 +582,11 @@ impl VideoWindow {
                 v.starting = None;
                 // The pause is seen before the recording is: it's no start.
                 v.look(cx);
-                let name = line.map(|l| (l, v.lines.name(l, &v.tries_there(cx))));
-                match in_a_note_window(cx, |ws, cx| ws.record_under(from.note, from.link, name.map(|(_, n)| n), cx)) {
+                let session = v.made_here();
+                match in_a_note_window(cx, |ws, cx| ws.record_under(from.note, from.link, at.max(0.) as u32, &session, cx)) {
                     Some(Ok(block)) => {
                         (v.made, v.chosen) = (Some(block), Some(block));
-                        if let Some((line, name)) = name {
-                            v.lines.learn(name, line);
-                        }
+                        v.session.push((block, line));
                     }
                     Some(Err(why)) => v.notice = Some(why),
                     None => {}
@@ -623,10 +597,9 @@ impl VideoWindow {
         }));
     }
 
-    /// The lines with tries under the link.
-    fn tries_there(&self, cx: &App) -> Vec<u32> {
-        let doc = self.from.and_then(|f| Some((f, crate::shared::get(cx)?)));
-        doc.and_then(|(f, sh)| Some(crate::recording::tries_under(&sh.read(cx).library.get(f.note)?.blocks, f.link).lines())).unwrap_or_default()
+    /// The blocks of this session's recordings.
+    fn made_here(&self) -> Vec<BlockId> {
+        self.session.iter().map(|(id, _)| *id).collect()
     }
 
     /// The chosen try, or the last take, plays, or pauses. One that's
@@ -643,6 +616,7 @@ impl VideoWindow {
     fn hear_try(&mut self, take: BlockId, cx: &mut Context<Self>) {
         if self.ready_to_hear(cx) {
             self.chosen = Some(take);
+            self.choose_line_of(take);
             self.look(cx);
             self.play_take(take, AudioAction::Play(take), cx);
         }
@@ -673,12 +647,28 @@ impl VideoWindow {
         self.look(cx);
     }
 
-    /// Whether there's a line and a try at it, to hear one after the other.
-    fn can_compare(&self) -> bool {
-        self.shown.can_again && !self.shown.tries.is_empty() && self.shown.file.is_some()
+    /// The line `take` was made at in this session.
+    fn line_of(&self, take: BlockId) -> Option<(f32, f32)> {
+        self.session.iter().find(|(id, _)| *id == take).and_then(|(_, line)| *line)
     }
 
-    /// The line again, up to its end, and then the chosen try.
+    /// The line is the one `take` was made at: what's heard again, compared
+    /// or recorded next goes with it. One that has ended and is mostly that
+    /// one stays as it is.
+    fn choose_line_of(&mut self, take: BlockId) {
+        if let Some(line) = self.line_of(take)
+            && (self.screen.as_ref().is_some_and(|s| s.now().0) || !self.line.line().is_some_and(|l| tries::same_line(l, line)))
+        {
+            self.line.choose(line);
+        }
+    }
+
+    /// Whether the try's own line is known, to hear one after the other.
+    fn can_compare(&self) -> bool {
+        self.shown.file.is_some() && self.shown.take.is_some_and(|t| self.line_of(t).is_some())
+    }
+
+    /// The chosen try's line, up to its end, and then that try.
     fn compare_with_line(&mut self, cx: &mut Context<Self>) {
         // One that's being recorded is finished, and is the one.
         if Self::records(cx) && !self.ready_to_hear(cx) {
@@ -688,6 +678,7 @@ impl VideoWindow {
             return;
         }
         let Some(take) = self.shown.take else { return };
+        self.choose_line_of(take);
         self.hear_line(cx);
         if self.line.is_again() {
             (self.compare, self.compared) = (Some(Then { take, ended: None }), Some(take));
@@ -747,20 +738,18 @@ impl VideoWindow {
             .when(can, |b| b.on_click(cx.listener(move |v, _, _, cx| run(v, cx))))
     }
 
-    /// The tries at the line, the chosen one's waveform, and Compare. While
+    /// The session's tries, the chosen one's waveform, and Compare. While
     /// one is recorded: its number, and how loud it is.
     fn tries_row(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let Shown { line, tries, at, take, pos, len, file, recording, recorded, .. } = self.shown.clone();
+        let Shown { tries, at, take, pos, len, file, recording, recorded, .. } = self.shown.clone();
         let time = cx.background_executor().now();
-        let muted = |s: String| div().flex_none().text_color(color::muted_foreground()).child(s);
-        let every = self.all.is_some() && self.all == line;
         let mut numbers: Vec<AnyElement> = Vec::new();
-        for k in tries::shortened(tries.len(), at, every) {
+        for k in tries::shortened(tries.len(), at, self.all) {
             let Some(k) = k else {
                 numbers.push(
                     dots(tries[0].0)
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.all = line;
+                            v.all = true;
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -772,37 +761,17 @@ impl VideoWindow {
             let chosen = k == at && recording.is_none();
             let (below, solid) = self.moves.landing(id.0, time);
             numbers.push(
-                video_look::numeral(n, chosen.then(|| (color::primary(), color::primary_foreground())))
-                    .id(("try", id.0 as usize))
-                    .debug_selector(move || format!("try-{}", id.0))
-                    .aria_label(format!("Try {n}"))
+                number(id, n, chosen)
                     .top(px(below))
                     .opacity(solid)
                     .cursor_pointer()
-                    .when(!chosen, |d| d.hover(|s| s.bg(video_look::wash()).text_color(color::foreground())))
                     .on_click(cx.listener(move |v, _, _, cx| v.hear_try(id, cx)))
                     .into_any_element(),
             );
         }
         if let (Some(n), Some(h)) = (recorded, &self.heard) {
-            let solid = video_look::pulse(time.saturating_duration_since(h.since));
-            let coming = video_look::numeral(n, Some((color::delete_fill(), color::delete_fill_foreground())));
-            numbers.push(coming.debug_selector(|| "video-coming".into()).opacity(solid).into_any_element());
+            numbers.push(tries_strip::coming(n, h).debug_selector(|| "video-coming".into()).into_any_element());
         }
-        let none = numbers.is_empty();
-        let numbers = div()
-            .id("video-tries")
-            .debug_selector(|| "video-tries".into())
-            .flex()
-            .flex_wrap()
-            .min_w_0()
-            .max_h(px(NUMBERS_H))
-            // Cut off only where there may be more than fit: a number that
-            // lands comes from below.
-            .when(numbers.len() > 9, |d| d.overflow_y_scroll())
-            .gap(px(4.))
-            .children(numbers)
-            .when(none, |d| d.child(muted("None yet".into())));
         let there = file.is_some() && !tries.is_empty() && recording.is_none();
         let place = self.wave_at.clone();
         let pressed = place.clone();
@@ -812,13 +781,8 @@ impl VideoWindow {
             Some(h) => crate::wave::live(h.bars.clone()).into_any_element(),
             None => crate::wave::wave(peaks, if there && len > 0. { pos / len } else { 0. }, there, grown).into_any_element(),
         };
-        let wave = div()
-            .id("video-wave")
+        let wave = tries_strip::wave_box("video-wave", 120.)
             .debug_selector(|| "video-wave".into())
-            .relative()
-            .flex_1()
-            .min_w(px(120.))
-            .h(px(WAVE_H))
             .child(canvas(move |b, _, _| place.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .child(sound)
             .when_some(take.filter(|_| there), |d, take| {
@@ -836,17 +800,17 @@ impl VideoWindow {
             None => crate::clip::time_text(pos, len),
         };
         let can = self.can_compare();
-        let words = Words { label: "Compare with Line", widest: "Compare with Line", key: "C", mark: Mark::Bars };
+        let words = Words { label: "Compare with Line", widest: "Compare with Line", key: "F".into(), mark: Mark::Bars };
         let tone = if self.shown.sounds() == Sounds::Compare { Tone::On } else { Tone::Plain };
         let compare = self.step("video-compare", words, tone, can, Self::compare_with_line, cx);
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(14.))
-            .gap_y(px(6.))
-            .child(div().flex().items_center().gap(px(8.)).min_w_0().child(muted("Tries at this line".into())).child(numbers))
-            .child(div().flex().flex_1().min_w(px(380.)).items_center().gap(px(10.)).child(wave).child(muted(clock)).child(compare))
+        tries_strip::strip(Strip {
+            name: "video-tries".into(),
+            numbers,
+            most: Some(NUMBERS_H),
+            none: Some("None yet"),
+            sound: vec![wave.into_any_element(), muted(clock).into_any_element(), compare.into_any_element()],
+            least: 380.,
+        })
     }
 
     /// The seconds since the new try's waveform began to grow; `None`: it
@@ -936,10 +900,7 @@ impl Render for VideoWindow {
         let tried = tries.get(at).map(|(_, n)| *n);
         let line = match (&self.notice, recording, &note) {
             (Some(why), ..) => why.clone(),
-            (None, Some(s), _) => {
-                let time = crate::clip::clock(s as f32);
-                recorded.map_or_else(|| format!("Recording {time}"), |n| format!("Recording try {n}, {time}"))
-            }
+            (None, Some(s), _) => tries_strip::recording_words(recorded, s as f32),
             _ if let (Some(_), Some(n)) = (self.compare, tried) => format!("The line, then try {n}"),
             _ if let Some(n) = tried.filter(|_| take_plays) => format!("Try {n} is playing"),
             _ if take_plays => "Your recording is playing".into(),
@@ -957,16 +918,16 @@ impl Render for VideoWindow {
         let tone = |s: Sounds| if sounds == s { Tone::On } else { Tone::Plain };
         let mark = |on: bool| Mark::Icon(if on { "pause" } else { "play" });
         let (record, red, dot) = if recording.is_some() { ("Stop", Tone::Red, Mark::Square) } else { ("Record", Tone::Plain, Mark::Dot) };
-        let words = |label, widest, key, mark| Words { label, widest, key, mark };
-        let back = |label, key| Words { label, widest: label, key, mark: Mark::None };
+        let words = |label, widest, key: &'static str, mark| Words { label, widest, key: key.into(), mark };
+        let back = |label, key: &'static str| Words { label, widest: label, key: key.into(), mark: Mark::None };
         let steps = [
             self.step("video-play", words(if playing { "Pause Video" } else { "Play Video" }, "Pause Video", "Space", mark(playing)), tone(Sounds::Video), can_play, Self::play_or_pause, cx),
             self.step("video-back-8", back("Back 8 s", "8"), Tone::Plain, can_play, |v, cx| v.back(8., cx), cx),
             self.step("video-back-5", back("Back 5 s", "5"), Tone::Plain, can_play, |v, cx| v.back(5., cx), cx),
             self.step("video-back-2", back("Back 2 s", "2"), Tone::Plain, can_play, |v, cx| v.back(2., cx), cx),
             self.step("video-again", words("Hear Line Again", "Hear Line Again", "A", Mark::Icon("rotate-ccw")), tone(Sounds::Line), can_again, Self::hear_line, cx),
-            self.step("video-record", words(record, "Record", "R", dot), red, can_record, Self::record_or_stop, cx),
-            self.step("video-take", words(if take_plays { "Pause Recording" } else { "Play Recording" }, "Pause Recording", "L", mark(take_plays)), tone(Sounds::Take), can_hear, Self::hear_take, cx),
+            self.step("video-record", words(record, "Record", "S", dot), red, can_record, Self::record_or_stop, cx),
+            self.step("video-take", words(if take_plays { "Pause Recording" } else { "Play Recording" }, "Pause Recording", "D", mark(take_plays)), tone(Sounds::Take), can_hear, Self::hear_take, cx),
         ];
         let (edge, ground) = self.moves.strip(recording.is_some(), cx.background_executor().now());
         if self.moves.going {
@@ -997,13 +958,13 @@ impl Render for VideoWindow {
                 div()
                     .flex_none()
                     .min_h(px(STRIP_H))
-                    .px(px(12.))
-                    .py(px(10.))
+                    .px(px(PAD.0))
+                    .py(px(PAD.1))
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .gap(px(8.))
-                    .border_t(px(3.))
+                    .gap(px(GAP))
+                    .border_t(px(LINE))
                     .border_color(edge)
                     .bg(ground)
                     .text_size(px(shape::ui_text()))
@@ -1017,36 +978,30 @@ impl Render for VideoWindow {
                     )
                     .child(row)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(shape::ui_small()))
-                            .text_color(color::muted_foreground())
-                            .when(recording.is_some(), |d| d.child(div().flex_none().size(px(8.)).rounded_full().bg(color::destructive())))
-                            .child(
-                                div()
-                                    .id("video-line")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .when(recording.is_some() || self.notice.is_some(), |d| d.text_color(color::foreground()))
-                                    .child(line),
-                            )
-                            .child(
-                                div()
-                                    .id("video-browser")
-                                    .debug_selector(|| "video-browser".into())
-                                    .flex_none()
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(color::foreground()))
-                                    .child("Open in Browser")
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        // Not both at once.
-                                        v.pause_video();
-                                        cx.open_url(&url);
-                                    })),
-                            ),
+                        tries_strip::said(
+                            recording.is_some(),
+                            div()
+                                .id("video-line")
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .when(recording.is_some() || self.notice.is_some(), |d| d.text_color(color::foreground()))
+                                .child(line),
+                        )
+                        .child(
+                            div()
+                                .id("video-browser")
+                                .debug_selector(|| "video-browser".into())
+                                .flex_none()
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(color::foreground()))
+                                .child("Open in Browser")
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    // Not both at once.
+                                    v.pause_video();
+                                    cx.open_url(&url);
+                                })),
+                        ),
                     ),
             )
     }

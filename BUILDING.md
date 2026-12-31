@@ -3,6 +3,7 @@
 You need a Mac with:
 
 - **Xcode**, the full app and not only the command line tools. `xcode-select` must point at it: `sudo xcode-select -s /Applications/Xcode.app`. If the Metal toolchain is missing, `xcodebuild -downloadComponent metaltoolchain` installs it.
+- **CMake**: `brew install cmake`. It builds whisper.cpp, which turns speech into text.
 - **Rust**, a current stable version, from [rustup.rs](https://rustup.rs). The app is built with Rust 1.100.0.
 
 ```sh
@@ -13,25 +14,27 @@ cargo run --locked       # the first build downloads the packages and takes a wh
 
 Good to know:
 
-- **Your notes** are in one folder on your Mac: `~/Library/Application Support/learning-skills-app/`. To back up, close the app and copy the whole folder. The tests never open it.
+- **Your notes** are in one folder on your Mac: `~/Library/Application Support/learning-skills-app/`. To back up, close the app and copy the whole folder. The tests never open it. An app you build uses the same folder as the Limaci you downloaded. Only one of them can be open at a time.
 - **The microphone and the camera** only work in an app bundle. `scripts/bundle.sh` builds one and opens it.
 - **`scripts/release.sh`** makes an app and a `.dmg` that work on the Mac that built them. They aren't signed with a Developer ID, so other Macs refuse them.
 
 ## What works today
 
-- **There is no download yet.** It will come at [limaci.com](https://limaci.com). Until then, you can build the Mac app from the code here.
-- **The code here is a copy from 27 December 2026**, version 0.1.0. Newer code follows. In this copy the app still has its earlier name, Robora, and its earlier icon.
+- **The code here is the code of the version you can [download](https://limaci.com/download).** The version number is in `Cargo.toml`. Some comments, and the links that open the app, still have its earlier name, Robora.
 - **Only the Mac app is here.** The iPhone app and the server are not part of this repository.
-- **Accounts, note packs and syncing with an iPhone can't be used yet**, although the app mentions them.
-- It has only been built and run on macOS 27 with Apple silicon. Other versions, and Macs with an Intel chip, are untried.
+- **New accounts aren't open yet.** So you can't sync through our server yet. The iPhone app isn't out either, so there is no iPhone to sync with. Notes and the AI work without an account.
+- **The download is for Macs with Apple silicon** (M1 or later). A build of your own is for the kind of Mac you build it on. We have only built and run the app on macOS 27 with Apple silicon, never on a Mac with an Intel chip.
 
 ## Which AI gets your text
 
-You can write, practise and search without any AI. If you want one, the Mac app works with an assistant you install yourself:
+You can write, practise and search without any AI. If you want one, the Mac app works with one you set up yourself:
 
 - **[Claude Code](https://claude.com/claude-code)**, under your own account. What you ask, and the notes it reads to answer, go to Anthropic.
 - **[Ollama](https://ollama.com)**, which runs a model on your Mac, and your text stays there. With one of Ollama's cloud models, or Ollama on another computer, your text leaves your Mac.
+- **[OpenRouter](https://openrouter.ai)**, with a key you make there. What you ask, and the notes it reads to answer, go to OpenRouter and from there to the company that runs the model. OpenRouter bills you for what you use. The key stays in your Mac's Keychain.
 - **Another AI program on your Mac**, such as LM Studio or llama.cpp. Your questions and notes go to that program.
+
+The AI can also search the web, if you turn that on in Settings; it is off at first. Claude Code's searches go to Anthropic, and searches for pictures go to Wikimedia Commons, whichever AI you use. A search can contain words from your notes.
 
 Limaci is an independent app. The companies named here didn't make it and don't endorse it.
 
@@ -62,6 +65,6 @@ Bug reports and ideas are welcome in [Issues](https://github.com/fialy/limaci/is
 
 ## Licence
 
-The Mac app and the crates it is built from are open source under the GNU General Public License, version 3 or later: see [LICENSE](LICENSE). Code and icons from other projects are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+The Mac app and the crates it is built from are open source under the GNU General Public License, version 3 or later: see [LICENSE](LICENSE). Code, icons and fonts from other projects keep their own licences: see [THIRD_PARTY.md](THIRD_PARTY.md).
 
 The licence doesn't cover the names "Limaci" and "Robora", the snail, the app icon, or Google's "G" in `assets/brands/`.

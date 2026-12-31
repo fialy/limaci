@@ -10,9 +10,9 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const DISK_FULL_WORDS: &str =
-    "Robora couldn\u{2019}t save your changes: this Mac\u{2019}s disk is full. They\u{2019}re kept while Robora stays open. Free some space; Robora keeps trying.";
-pub const NOT_OPENED_WORDS: &str = "Robora couldn\u{2019}t save your changes: the library couldn\u{2019}t be opened. They\u{2019}re kept while Robora stays open.";
-pub const OTHER_WORDS: &str = "Robora couldn\u{2019}t save your changes. They\u{2019}re kept while Robora stays open.";
+    "Limaci couldn\u{2019}t save your changes: this Mac\u{2019}s disk is full. They\u{2019}re kept while Limaci stays open. Free some space; Limaci keeps trying.";
+pub const NOT_OPENED_WORDS: &str = "Limaci couldn\u{2019}t save your changes: the library couldn\u{2019}t be opened. They\u{2019}re kept while Limaci stays open.";
+pub const OTHER_WORDS: &str = "Limaci couldn\u{2019}t save your changes. They\u{2019}re kept while Limaci stays open.";
 /// A setting that couldn't be written: the page shows what's stored.
 pub const SETTING_NOT_SAVED: &str = "Couldn\u{2019}t save the setting, so it\u{2019}s as it was.";
 pub const SETTING_DISK_FULL: &str = "Couldn\u{2019}t save the setting: this Mac\u{2019}s disk is full. It\u{2019}s as it was.";
@@ -93,15 +93,27 @@ pub fn keep_as_file(file: &Path, markdown: &str) -> Result<(), String> {
     std::fs::write(file, markdown).map_err(|e| e.to_string())
 }
 
-/// ⌘Q and Quit: through a window's `before_leaving`, so anything still
-/// unsaved is asked about first.
+/// ⌘Q and Quit: every open page's last words are kept (`page_window`),
+/// then through a window's `before_leaving`, so anything still unsaved is
+/// asked about. In this order: a save may fail during the wait for a page.
 pub fn quit(cx: &mut gpui::App) {
-    let first = cx.windows().into_iter().find_map(|w| w.downcast::<crate::app::Workspace>());
+    // After this update: ⌘Q comes through the window it's pressed in, which
+    // can't be reached (nor asked in) from within its own update.
+    cx.defer(|cx| crate::page_window::after_last_words(cx, ask_and_leave));
+}
+
+fn ask_and_leave(cx: &mut gpui::App) {
+    let windows: Vec<_> = cx.windows().into_iter().filter_map(|w| w.downcast::<crate::app::Workspace>()).collect();
+    // A title half typed in any of them, before it's known what's unsaved.
+    for w in &windows {
+        let _ = w.update(cx, |ws, window, cx| ws.name_before_leaving(crate::app::Goes::App, window, cx));
+    }
+    let first = windows.first().copied();
     let Some(w) = first else {
-        cx.quit();
+        crate::quit_request::leave(cx);
         return;
     };
-    if w.update(cx, |ws, window, cx| ws.before_leaving(window, cx, |_, cx| cx.quit())).is_err() {
-        cx.quit();
+    if w.update(cx, |ws, window, cx| ws.before_leaving(window, cx, |_, cx| crate::quit_request::leave(cx))).is_err() {
+        crate::quit_request::leave(cx);
     }
 }

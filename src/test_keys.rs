@@ -25,6 +25,22 @@ pub(crate) fn press_command(cx: &mut VisualTestContext, id: &str) {
     press_binding(cx, binding, id);
 }
 
+/// Escape with the keys in the AI panel's field, opened if it isn't.
+pub(crate) fn escape_in_the_ai_field(ws: &gpui::Entity<crate::app::Workspace>, cx: &mut VisualTestContext) {
+    ws.update(cx, |ws, cx| {
+        ws.agent_open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    ws.update_in(cx, |ws, window, cx| {
+        let f = gpui::Focusable::focus_handle(ws.agent_field.read(cx), cx);
+        window.focus(&f, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+}
+
 /// Presses the key of "go to tab `n`" (9: the last tab).
 pub(crate) fn press_tab(cx: &mut VisualTestContext, n: i64) {
     let binding = cx.update(|_, cx| crate::shortcuts::binding_of_command("tab.go", Some(n), cx));

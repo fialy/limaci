@@ -19,6 +19,12 @@
 //! - An upload refused for what it is (not a picture, too big) is said
 //!   once, and tried `GIVE_UP_AFTER` times for the same bytes (counted in
 //!   this device's `asset_refusals`), then left alone until they change.
+//!   A picture that came as it was made (`as_made`) and isn't one this
+//!   device takes, the same: said once, fetched `GIVE_UP_AFTER` times.
+//!   Nothing that may pass (cut off, damaged on the hub, no space, a file
+//!   that can't be written, a drawing the hub didn't manage) uses up a
+//!   try, and a version with other rules tries again
+//!   (`assets::PICTURE_RULES`).
 //!
 //! - File blocks' files (`files/<name>`, file-sync.md) go after the
 //!   pictures, only to and from a hub that takes them (its hello says
@@ -88,6 +94,9 @@ pub struct FileReport {
     pub failed: Vec<(String, PictureProblem)>,
     /// Why the pictures stopped before the end (offline, busy).
     pub stopped: Option<TransportError>,
+    /// The account has no room (402), in the server's words: the uploads
+    /// wait, the downloads go on.
+    pub over_plan: Option<String>,
     /// A picture couldn't be written here for lack of space: the
     /// pictures stopped for this round (the rest wait, nothing marked).
     pub disk_full: bool,
@@ -189,6 +198,15 @@ fn refused(e: &TransportError, name: &str, size: usize) -> PictureProblem {
 pub const GIVE_UP_AFTER: u32 = 3;
 
 pub fn sync_files(conn: &Connection, t: &dyn Transport, o: &FileOptions) -> Result<FileReport, SyncError> {
+    // A full disk there stops the uploads only. It's what is said, also
+    // when something else then stopped the downloads: it lasts longer.
+    let mut hub_full = None;
+    let mut r = up_and_down(conn, t, o, &mut hub_full)?;
+    r.stopped = hub_full.or(r.stopped);
+    Ok(r)
+}
+
+fn up_and_down(conn: &Connection, t: &dyn Transport, o: &FileOptions, hub_full: &mut Option<TransportError>) -> Result<FileReport, SyncError> {
     let mut r = FileReport::default();
     let Some(dir) = assets::assets_dir(conn) else { return Ok(r) };
     for d in [Some(dir.clone()), assets::audio_dir(conn), Some(dir.join(files::DIR))].into_iter().flatten() {
@@ -206,7 +224,21 @@ pub fn sync_files(conn: &Connection, t: &dyn Transport, o: &FileOptions) -> Resu
     };
     // Up. With pictures to come down, at most half the round: uploads the
     // hub keeps refusing can't keep the downloads from ever happening.
-    let downloads = o.pull && assets::missing(conn)?.iter().any(|a| taken(&a.name));
+    let mut missing = if o.pull { assets::missing(conn)? } else { Vec::new() };
+    missing.retain(|a| taken(&a.name));
+    // Refused here three times: never fetched again. Of one whose hash is
+    // known, only those very bytes count, not a damaged file that was here.
+    let mut given_up = std::collections::HashSet::new();
+    for a in &missing {
+        let refused = match &a.sha256 {
+            Some(sha) => assets::refusals(conn, &a.name, sha)?,
+            None => assets::refusals_of(conn, &a.name)?,
+        };
+        if refused >= GIVE_UP_AFTER {
+            given_up.insert(a.name.clone());
+        }
+    }
+    let downloads = missing.len() > given_up.len();
     let mut up = if downloads { budget.div_ceil(2) } else { budget };
     for a in up_first(assets::to_push(conn)?) {
         if up == 0 {
@@ -298,6 +330,16 @@ pub fn sync_files(conn: &Connection, t: &dyn Transport, o: &FileOptions) -> Resu
                 }
                 requeue(conn, &a.name)?;
             }
+            Err(TransportError::OverPlan(m)) => {
+                r.over_plan = Some(m);
+                break;
+            }
+            // No room on its disk: what waits here stays, and what's there
+            // still comes down.
+            Err(e @ TransportError::HubDiskFull(_)) => {
+                *hub_full = Some(e);
+                break;
+            }
             Err(e) => {
                 r.stopped = Some(e);
                 return Ok(r);
@@ -308,8 +350,6 @@ pub fn sync_files(conn: &Connection, t: &dyn Transport, o: &FileOptions) -> Resu
         return Ok(r);
     }
     // Down: the open note's first, then oldest first.
-    let mut missing = assets::missing(conn)?;
-    missing.retain(|a| taken(&a.name));
     missing.sort_by_key(|a| (is_file(&a.name), o.first.iter().position(|n| *n == a.name).unwrap_or(usize::MAX)));
     for a in missing {
         // Already here (made here, or copied in): just recorded.
@@ -317,7 +357,11 @@ pub fn sync_files(conn: &Connection, t: &dyn Transport, o: &FileOptions) -> Resu
             && let Ok((sha, size)) = assets::sha256_file(&p)
         {
             assets::mark_have(conn, &a.name, &sha, size as i64)?;
+            assets::forget_refusals(conn, &a.name)?;
             r.ready.push(a.name);
+            continue;
+        }
+        if given_up.contains(&a.name) {
             continue;
         }
         if budget == 0 {
@@ -330,8 +374,17 @@ pub fn sync_files(conn: &Connection, t: &dyn Transport, o: &FileOptions) -> Resu
             fetch(conn, t, &into, &a, o, &mut budget)
         };
         match got {
-            Ok(true) => r.ready.push(a.name),
+            Ok(true) => {
+                assets::forget_refusals(conn, &a.name)?;
+                r.ready.push(a.name);
+            }
             Ok(false) => requeue(conn, &a.name)?,
+            Err(Fail::Refused(sha)) => {
+                if assets::note_refusal(conn, &a.name, &sha)? == 1 {
+                    r.failed.push((a.name.clone(), PictureProblem::NotAPicture));
+                }
+                requeue(conn, &a.name)?;
+            }
             Err(Fail::Bad(m)) => {
                 r.failed.push((a.name.clone(), PictureProblem::NotDownloaded(m)));
                 requeue(conn, &a.name)?;
@@ -358,6 +411,8 @@ pub fn sync_files(conn: &Connection, t: &dyn Transport, o: &FileOptions) -> Resu
         match draw(t, &dir, &name, o, &mut budget) {
             Ok(true) => r.ready.push(name),
             Ok(false) => {}
+            // `draw` never says so: only a whole download is refused.
+            Err(Fail::Refused(_)) => {}
             Err(Fail::Bad(m)) => r.failed.push((name, PictureProblem::NotDownloaded(m))),
             Err(Fail::Stop(e)) => {
                 r.stopped = Some(e);
@@ -374,8 +429,11 @@ pub fn sync_files(conn: &Connection, t: &dyn Transport, o: &FileOptions) -> Resu
 }
 
 enum Fail {
-    /// This picture: a bad hash, not a picture, refused.
+    /// This picture: a bad hash, damaged, refused by the hub. It may pass.
     Bad(String),
+    /// This picture came as it was made and isn't one this device takes:
+    /// its hash. The same next time.
+    Refused(String),
     /// All of them for now: offline, busy.
     Stop(TransportError),
     /// All of them for now: no space here to write one.
@@ -410,13 +468,21 @@ fn fetch(conn: &Connection, t: &dyn Transport, dir: &Path, a: &Asset, o: &FileOp
         return Err(Fail::Bad(format!("the hash doesn't match ({} bytes came)", f.bytes.len())));
     }
     let ext = a.name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
-    assets::check_file_as(&f.bytes, &ext).map_err(|e| Fail::Bad(e.to_string()))?;
+    assets::check_file_as(&f.bytes, &ext).map_err(|e| if as_made(a, &sha, &f.bytes) { Fail::Refused(sha.clone()) } else { Fail::Bad(e.to_string()) })?;
     if assets::is_svg_ext(&ext) && !draw(t, dir, &a.name, o, budget)? {
         return Ok(false);
     }
     write_new(dir, &a.name, &f.bytes, o.write_file)?;
     assets::mark_have(conn, &a.name, &sha, f.bytes.len() as i64)?;
     Ok(true)
+}
+
+/// Whether what came for `a` is surely the picture as it was made: by the
+/// hash this device has for it, or the one in a drawing's name. The hub's
+/// own word isn't enough: for a file damaged there it may send the
+/// damage's hash. With neither, no.
+fn as_made(a: &Asset, sha: &str, bytes: &[u8]) -> bool {
+    a.sha256.as_deref() == Some(sha) || a.name == assets::svg_name(bytes)
 }
 
 /// A download's hidden file left over an hour: a crash cut it off.
@@ -446,10 +512,10 @@ fn remove_cut_off_downloads(dir: &Path) {
 
 /// A writer that keeps its own error, so a full disk here is told apart
 /// from the hub's trouble.
-struct Kept<'a> {
-    file: &'a mut std::fs::File,
-    write: fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
-    err: Option<std::io::Error>,
+pub(crate) struct Kept<'a> {
+    pub(crate) file: &'a mut std::fs::File,
+    pub(crate) write: fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    pub(crate) err: Option<std::io::Error>,
 }
 
 impl std::io::Write for Kept<'_> {

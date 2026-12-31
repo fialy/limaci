@@ -4,8 +4,9 @@
 //! and every rule live in `learning_skills_packs`; this is the phone's
 //! door to it. Nothing here touches the network.
 
-use crate::{Engine, EngineError, guard};
+use crate::{Engine, EngineError, State, guard};
 use learning_skills_packs as packs;
+use learning_skills_store::ai_marks;
 
 /// What a pack says about itself (filled in by its author).
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +72,7 @@ pub struct PackLeftOut {
     pub missing_pictures: u32,
     /// Links to notes outside the pack, now plain text: what each showed.
     pub links_out: Vec<String>,
-    /// Pictures from the web: they stay as their address.
+    /// Pictures from the web: their addresses, now ordinary links.
     pub web_pictures: Vec<String>,
 }
 
@@ -151,7 +152,7 @@ impl From<packs::Meta> for PackMeta {
 /// How the phone and Neovim check a pack's SVGs: here, in this process,
 /// as before (they draw none; the SVG helper is the Mac's and the
 /// server's). The server has checked a published pack's SVGs already.
-struct OwnCheck;
+pub(crate) struct OwnCheck;
 
 impl packs::SvgCheck for OwnCheck {
     fn check_svg(&self, bytes: &[u8]) -> Result<(), packs::SvgProblem> {
@@ -246,7 +247,42 @@ fn thumbnail(file: &str, bytes: Vec<u8>) -> Result<Vec<u8>, EngineError> {
     Ok(out.into_inner())
 }
 
-/// Today as `YYYY-MM-DD` (UTC), for a copy's attribution.
+/// `pack` put into the library as a copy, under note `under` (`None`: at
+/// the top), its pictures waiting to go to the hub, and saved: the one way
+/// a pack comes in, from a file (`pack_import`) or the server (`pack_add`).
+/// `origin`: where it was downloaded from. An error means nothing was
+/// added, on the disk or in memory; `NotFound`: `under` isn't there.
+/// Under a locked note every copy is locked from the AI too, as a new note
+/// there is (`State::create`), wherever it's moved later.
+pub(crate) fn add_copy(s: &mut State, pack: &packs::Pack, under: Option<&str>, origin: Option<&packs::Origin>) -> Result<packs::Imported, EngineError> {
+    s.writable()?;
+    let locked = match under {
+        Some(u) => ai_marks::ai_level_in(&s.conn, u)? == ai_marks::AiLevel::Locked,
+        None => false,
+    };
+    let under = under.map(|u| s.id(u)).transpose()?;
+    let got = packs::import(&mut s.lib, pack, under, &s.assets, learning_skills_store::now(), origin).map_err(pack_error)?;
+    // Before the save, whose pass would take them for pictures that came
+    // from the hub.
+    for name in &got.pictures {
+        if let Err(e) = learning_skills_store::assets::record_added(&s.conn, name) {
+            // The copies are in memory only: out again, or a later save
+            // would store them.
+            let _ = s.reread_library();
+            return Err(EngineError::Other { message: e.to_string() });
+        }
+    }
+    // Reads the library again itself if it fails.
+    s.save_then(|conn| {
+        for id in got.notes.iter().filter(|_| locked) {
+            let uid: String = conn.query_row("SELECT uid FROM cards WHERE id = ?", [id.0 as i64], |r| r.get(0))?;
+            ai_marks::set_ai_level_in(conn, &uid, ai_marks::AiLevel::Locked)?;
+        }
+        Ok(())
+    })?;
+    Ok(got)
+}
+
 impl Engine {
     /// The pack for note `uid` and everything under it, with what the
     /// author must see before publishing. Nothing is written.
@@ -286,14 +322,7 @@ impl Engine {
         // Checked before the lock: reading a big pack takes a moment.
         let pack = guard(|| packs::Pack::from_zip(&zip, &OwnCheck).map_err(pack_error))?;
         self.with(|s| {
-            let under = under_uid.as_deref().map(|u| s.id(u)).transpose()?;
-            let got = packs::import(&mut s.lib, &pack, under, &s.assets, learning_skills_store::now(), None).map_err(pack_error)?;
-            // Before the save, whose pass would take them for pictures
-            // that came from the hub.
-            for name in &got.pictures {
-                learning_skills_store::assets::record_added(&s.conn, name).map_err(|e| EngineError::Other { message: e.to_string() })?;
-            }
-            s.save()?;
+            let got = add_copy(s, &pack, under_uid.as_deref(), None)?;
             Ok(PackImported { root_uid: s.uid(got.root), notes: got.notes.len() as u32, pictures: got.pictures.len() as u32 })
         })
     }

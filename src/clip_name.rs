@@ -33,6 +33,21 @@ pub fn of_file(path: &Path) -> String {
     name
 }
 
+/// "Practice, 27 Dec 2026, 11:05": a practice session that begins now.
+pub fn of_practice() -> String {
+    of_now("Practice")
+}
+
+/// "Recording, 27 Dec 2026, 11:05": a recording in a note that begins now.
+pub fn of_recording() -> String {
+    of_now("Recording")
+}
+
+fn of_now(what: &str) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    learning_skills_core::clean_clip_name(&format!("{what}, {}", date(now.as_secs_f64())))
+}
+
 /// `t` (seconds since 1970) as this Mac writes a date and a time.
 fn date(t: f64) -> String {
     use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle as Style};

@@ -44,8 +44,13 @@ pub(crate) fn begin(conn: &Connection) -> rusqlite::Result<()> {
         for k in [log::META_CURSOR, log::META_CURSOR_ID, log::META_CURSOR_FP, log::META_ACKED] {
             conn.execute("DELETE FROM meta WHERE key = ?", [k])?;
         }
+        // Begun again halfway: of a note not read again yet, what was agreed
+        // before is only in `restate_mine`.
+        if !is_on(conn) {
+            conn.execute("DELETE FROM restate_mine", [])?;
+        }
         write_meta_in(conn, log::META_RESTATING, "1")?;
-        conn.execute_batch("DELETE FROM restate_seen; DELETE FROM restate_hub; DELETE FROM restate_mine; DELETE FROM restate_sessions; DELETE FROM restate_visits; DELETE FROM restate_marks; DELETE FROM restate_covers; DELETE FROM restate_chats; DELETE FROM restate_chat_parts; DELETE FROM restate_chat_titles; DELETE FROM restate_chat_deletes;")?;
+        conn.execute_batch("DELETE FROM restate_seen; DELETE FROM restate_hub; DELETE FROM restate_sessions; DELETE FROM restate_visits; DELETE FROM restate_marks; DELETE FROM restate_covers; DELETE FROM restate_chats; DELETE FROM restate_chat_parts; DELETE FROM restate_chat_titles; DELETE FROM restate_chat_deletes;")?;
         // The version agreed here, before it's forgotten: the change it
         // came from, its clock and its body.
         let agreed: Vec<(String, String, Option<String>, Option<String>)> = conn
@@ -54,7 +59,8 @@ pub(crate) fn begin(conn: &Connection) -> rusqlite::Result<()> {
             .collect::<Result<_, _>>()?;
         for (uid, body, change_id, hlc) in agreed {
             conn.execute(
-                "INSERT INTO restate_mine(uid, change_id, hlc, body) VALUES (?, ?, ?, ?)",
+                "INSERT INTO restate_mine(uid, change_id, hlc, body) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(uid) DO UPDATE SET change_id = ?2, hlc = ?3, body = ?4 WHERE hlc <> '' AND ?3 >= hlc",
                 params![uid, change_id, hlc.unwrap_or_default(), body],
             )?;
         }
@@ -155,6 +161,18 @@ pub(crate) fn hub_version(conn: &Connection, c: &Change) -> rusqlite::Result<()>
     ns.save(conn)
 }
 
+/// A change not applied here before (ours whose answer was lost, or a new
+/// one): a body newer than the one agreed here. By the clocks that's
+/// known, except for one agreed on before `note_base` was kept: its row
+/// goes, so that nothing takes it for the newest (`trash`'s `last_body`,
+/// a start over that begins again).
+pub(crate) fn newer_body(conn: &Connection, c: &Change) -> rusqlite::Result<()> {
+    if matches!(c.op, Op::NoteBodySet { .. }) {
+        conn.execute("DELETE FROM restate_mine WHERE uid = ? AND hlc = ''", [c.op.uid()])?;
+    }
+    Ok(())
+}
+
 /// A change made after the restore, about to apply: if it sets or
 /// deletes a note whose body here isn't the hub's version just before it,
 /// ours is queued first (unless an edit of ours already waits), so it
@@ -195,9 +213,36 @@ pub fn paired_with(conn: &Connection, hub_id: &str) -> rusqlite::Result<bool> {
         if other && !is_on(conn) {
             begin(conn)?;
         }
+        // It may lack files of notes it has: each is offered (it keeps one
+        // it has already).
+        if other {
+            conn.execute("UPDATE assets SET pushed = 0 WHERE have = 1", [])?;
+        }
         write_meta_in(conn, log::META_HUB_ID, hub_id)
     })?;
     Ok(other)
+}
+
+/// Hub `hub_id` has this library, but not the log this device knows: read
+/// it from its start, whatever hub this device was with.
+pub fn start_over_with(conn: &Connection, hub_id: &str) -> rusqlite::Result<()> {
+    learning_skills_store::in_tx(conn, || {
+        if !is_on(conn) {
+            begin(conn)?;
+        }
+        write_meta_in(conn, log::META_HUB_ID, hub_id)
+    })
+}
+
+/// `start_over_with`, for a hub that never had this library: every file
+/// here is offered to it too, also those of a note another device brings.
+/// One already under way was over another hub's log: it begins again.
+pub fn start_afresh_with(conn: &Connection, hub_id: &str) -> rusqlite::Result<()> {
+    learning_skills_store::in_tx(conn, || {
+        begin(conn)?;
+        write_meta_in(conn, log::META_HUB_ID, hub_id)?;
+        conn.execute("UPDATE assets SET pushed = 0 WHERE have = 1", []).map(|_| ())
+    })
 }
 
 /// Step 3: what the hub hasn't, queued to go. Returns how many notes.
@@ -244,7 +289,7 @@ pub(crate) fn finish(conn: &Connection) -> rusqlite::Result<usize> {
 fn offer_pictures(conn: &Connection, ns: &NoteSync) -> rusqlite::Result<()> {
     let Some(id) = ns.local_id.filter(|_| !ns.deleted) else { return Ok(()) };
     let blocks = learning_skills_store::library_io::read_doc_blocks(conn, id)?;
-    for name in learning_skills_store::assets::refs(&blocks) {
+    for name in learning_skills_store::assets::refs(&blocks).into_iter().chain(learning_skills_store::files::refs(&blocks)) {
         conn.execute("UPDATE assets SET pushed = 0 WHERE name = ? AND have = 1 AND pushed = 1", [&name])?;
     }
     Ok(())

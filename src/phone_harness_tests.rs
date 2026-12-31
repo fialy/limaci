@@ -14,8 +14,8 @@ use learning_skills_engine::Engine;
 /// A paired phone. Its notes are `SYNC TEST …` ones.
 pub(crate) struct Phone {
     pub engine: Engine,
-    port: u16,
-    token: String,
+    pub port: u16,
+    pub token: String,
 }
 
 impl Phone {
@@ -264,5 +264,101 @@ fn a_picture_whose_file_comes_a_round_later_shows_when_it_comes(cx: &mut TestApp
     assert!(file.is_file(), "its file came: {file:?}");
     assert_eq!(::image::open(&file).unwrap().to_rgba8().get_pixel(0, 0).0, [30, 30, 200, 255], "the phone's picture");
     assert!(src(cx).is_some(), "still in the open note");
+    stop_hub(&ws, cx);
+}
+
+/// The phone records into the note open on the Mac: the Mac says so, and a
+/// round of its own changes nothing on the phone. Ended there, the Mac has it, with its file.
+#[gpui::test]
+fn a_recording_running_on_the_phone_is_left_alone_and_comes(cx: &mut TestAppContext) {
+    use learning_skills_engine::recordings::RecordingPlace;
+    let _look = crate::design::theme_tests::hold_look();
+    let dir = crate::persistence::TestDir::new("harness-recording");
+    let (ws, cx) = open(cx);
+    let phone = pair_phone(&ws, &dir, cx);
+    let (id, uid) = note_from_phone(&phone, "SYNC TEST recording", "Above.", &ws, cx);
+    open_note(&ws, id, cx);
+    let r = phone.engine.start_recording(uid.clone(), None).unwrap();
+    phone.sync();
+    mac_round(&ws, cx);
+    let at = |what: &str| -> &'static str { Box::leak(format!("audio-{what}-{}", r.block_id).into_boxed_str()) };
+    assert!(cx.debug_bounds(at("elsewhere")).is_some(), "said to be recorded elsewhere");
+    assert!(cx.debug_bounds(at("interrupted")).is_none(), "not cut off");
+    mac_round(&ws, cx);
+    phone.sync();
+    assert_eq!(phone.engine.recording_place(r.block_id).unwrap(), RecordingPlace::InNote, "it goes on");
+    std::fs::write(&r.finished, include_bytes!("../crates/store/src/testdata/tiny.m4a")).unwrap();
+    assert_eq!(phone.engine.finish_recording(r.block_id, "Recording, x".into(), 3.).unwrap(), RecordingPlace::InNote);
+    phone.sync();
+    mac_round(&ws, cx);
+    let src = ws.read_with(cx, |ws, cx| {
+        ws.editor.read(cx).core.doc.blocks.iter().find(|b| b.id.0 == r.block_id).and_then(|b| match &b.kind {
+            BlockKind::Audio { src, duration_s } if *duration_s == 3. => Some(src.clone()),
+            _ => None,
+        })
+    });
+    let src = src.expect("the open note has the recording");
+    assert!(crate::recording::clip_file(&src).is_some_and(|f| f.is_file()), "its file came: {src}");
+    assert!(cx.debug_bounds(at("elsewhere")).is_none());
+    stop_hub(&ws, cx);
+}
+
+/// The Mac's AI rewrites the note while the phone records into it and the
+/// Mac doesn't know yet: the recording comes into the rewritten note, runs
+/// on, and ends in it. Then one that comes whole between the AI's reading
+/// and its writing.
+#[gpui::test]
+fn the_macs_ai_never_takes_out_a_phones_recording(cx: &mut TestAppContext) {
+    use learning_skills_engine::recordings::RecordingPlace;
+    let _look = crate::design::theme_tests::hold_look();
+    let dir = crate::persistence::TestDir::new("harness-recording-ai");
+    let (ws, cx) = open(cx);
+    let phone = pair_phone(&ws, &dir, cx);
+    let (id, uid) = note_from_phone(&phone, "SYNC TEST recording", "Above.", &ws, cx);
+    open_note(&ws, id, cx);
+    let call = |tool: &str, args: serde_json::Value, cx: &mut VisualTestContext| {
+        ws.update(cx, |ws, cx| ws.apply_tool_call(tool, &args, crate::mcp::Asked::Yes, cx)).unwrap();
+        cx.run_until_parked();
+    };
+    let shown = |block: u64, cx: &mut VisualTestContext| {
+        ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks.iter().find(|b| b.id.0 == block).map(|b| b.kind.clone()))
+    };
+    let ended = |r: &learning_skills_engine::recordings::RecordingHere| {
+        std::fs::write(&r.finished, include_bytes!("../crates/store/src/testdata/tiny.m4a")).unwrap();
+        assert_eq!(phone.engine.finish_recording(r.block_id, "Recording, x".into(), 3.).unwrap(), RecordingPlace::InNote);
+    };
+    let note = id.0.to_string();
+
+    let r = phone.engine.start_recording(uid.clone(), None).unwrap();
+    call("read_note", serde_json::json!({ "id_or_slug": note }), cx);
+    call("write_note", serde_json::json!({ "id_or_slug": note, "markdown": "Above, rewritten." }), cx);
+    assert_eq!(shown(r.block_id, cx), None, "not here yet");
+    for _ in 0..2 {
+        mac_round(&ws, cx);
+        phone.sync();
+    }
+    assert_eq!(phone.engine.recording_place(r.block_id).unwrap(), RecordingPlace::InNote, "it goes on");
+    mac_round(&ws, cx);
+    assert!(shown(r.block_id, cx).is_some_and(|k| k.is_recording()));
+    assert!(texts(&ws, cx).contains(&"Above, rewritten.".to_string()));
+    ended(&r);
+
+    // It ends on the phone, and another is made there, before the AI writes.
+    call("read_note", serde_json::json!({ "id_or_slug": note }), cx);
+    let other = phone.engine.start_recording(uid.clone(), None).unwrap();
+    ended(&other);
+    phone.sync();
+    mac_round(&ws, cx);
+    call("write_note", serde_json::json!({ "id_or_slug": note, "markdown": "All new." }), cx);
+    for block in [r.block_id, other.block_id] {
+        let Some(BlockKind::Audio { src, .. }) = shown(block, cx) else { panic!("it stays") };
+        assert!(crate::recording::clip_file(&src).is_some_and(|f| f.is_file()), "its file is here: {src}");
+    }
+    assert_eq!(texts(&ws, cx).iter().filter(|t| *t == "All new.").count(), 1);
+    // The Mac's round hands it out, the phone's takes it.
+    mac_round(&ws, cx);
+    phone.sync();
+    let there = phone.engine.markdown(uid).unwrap();
+    assert!(there.contains("All new.") && there.matches(".m4a (3.0s): Recording, x -->").count() == 2, "on the phone too: {there}");
     stop_hub(&ws, cx);
 }

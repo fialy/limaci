@@ -52,7 +52,7 @@ fn a_row_rename_sits_where_the_title_was(cx: &mut TestAppContext) {
     let id = current(&ws, cx);
     let row = bounds(cx, &format!("doc-row-{}", id.0));
     let title = bounds(cx, &format!("row-title-{}", id.0));
-    let text_x = title.origin.x + gpui::px(crate::sidebar::ICON_GAP);
+    let text_x = title.origin.x + gpui::px(crate::sidebar::TITLE_GAP);
     ws.update_in(cx, |ws, window, cx| ws.start_rename(id, Some(crate::sidebar::Slot::Tree), window, cx));
     cx.run_until_parked();
     let sel = field_text(&ws, cx);
@@ -148,29 +148,6 @@ fn a_double_click_on_a_chat_renames_it(cx: &mut TestAppContext) {
     assert_eq!(ws.read_with(cx, |ws, _| ws.chat_renaming), Some(id), "a double-click renames it");
 }
 
-/// The same for a study session's row, which stays folded or open as it
-/// was.
-#[gpui::test]
-fn a_double_click_on_a_study_session_renames_it(cx: &mut TestAppContext) {
-    let _look = crate::design::theme_tests::hold_look();
-    let _dir = crate::persistence::TestDir::new("rename-session-double-click");
-    let now = crate::persistence::now();
-    let id = crate::persistence::start_session("SYNC TEST session", now - 600).expect("started");
-    crate::persistence::end_session(id, now).expect("ended");
-    let (ws, cx) = open(cx);
-    ws.update(cx, |ws, cx| ws.set_sidebar_tab(crate::sidebar::SidebarTab::Study, cx));
-    cx.run_until_parked();
-    let at = bounds(cx, &format!("study-session-{id}")).center();
-    click(cx, at, 1);
-    let open_after_one = ws.read_with(cx, |ws, _| ws.expanded_session);
-    assert_eq!(ws.read_with(cx, |ws, _| ws.session_renaming), None, "a single click doesn't rename");
-    click(cx, at, 2);
-    ws.read_with(cx, |ws, _| {
-        assert_eq!(ws.session_renaming, Some(id), "a double-click renames it");
-        assert_ne!(ws.expanded_session, open_after_one, "and undoes the first click's fold");
-    });
-}
-
 /// The selected title, in a selected row, stays readable: at least 4.5:1
 /// for the text on the selection over the row's tint over the sidebar, in
 /// every theme, light and dark.
@@ -192,10 +169,12 @@ fn a_selected_title_in_a_selected_row_is_readable() {
             theme::set_dark(dark);
             let mut side = theme::window_surface();
             side.a = 1.;
-            let fill = over(over(side, color::sidebar_selected()), color::selection());
-            let c = crate::highlight::contrast(color::sidebar_text_on(), fill);
-            if c < 4.5 {
-                low.push(format!("{t:?} dark={dark}: {c:.2}"));
+            for row in [color::sidebar_selected(), color::sidebar_row_selected()] {
+                let fill = over(over(side, row), color::selection());
+                let c = crate::highlight::contrast(color::sidebar_text_on(), fill);
+                if c < 4.5 {
+                    low.push(format!("{t:?} dark={dark}: {c:.2}"));
+                }
             }
         }
     }
@@ -337,73 +316,4 @@ fn return_in_the_title_goes_to_the_text(cx: &mut TestAppContext) {
     field.update(cx, |_, cx| cx.emit(crate::design::text_field::TextFieldEvent::Submit { shift: false }));
     cx.run_until_parked();
     assert_eq!(keys(&ws, cx), "note");
-}
-
-/// The owner on 1019: starting a study session, its name is ready to be
-/// typed over: the field has the keys, the whole default name selected.
-fn start_with_vim<'a>(cx: &'a mut TestAppContext, dir: &str) -> (Entity<Workspace>, &'a mut VisualTestContext, crate::persistence::TestDir) {
-    let d = crate::persistence::TestDir::new(dir);
-    let (ws, cx) = open(cx);
-    // An inactive test window sends no blur, and the click-away test
-    // needs the name field's blur.
-    cx.update(|window, _| window.activate_window());
-    ws.update(cx, |ws, cx| {
-        ws.editor.update(cx, |ed, cx| ed.set_vim(true, false, cx));
-        ws.set_sidebar_tab(crate::sidebar::SidebarTab::Study, cx);
-    });
-    cx.run_until_parked();
-    let start = bounds(cx, "study-start").center();
-    click(cx, start, 1);
-    (ws, cx, d)
-}
-
-fn active_name(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
-    ws.read_with(cx, |ws, cx| ws.sh(cx).active_session.as_ref().expect("a session runs").name.clone())
-}
-
-#[gpui::test]
-fn a_new_study_session_is_named_by_typing_at_once_even_in_vim_mode(cx: &mut TestAppContext) {
-    let (ws, cx, _d) = start_with_vim(cx, "study-name-typed");
-    let id = ws.read_with(cx, |ws, cx| ws.sh(cx).active_session.as_ref().map(|a| a.id));
-    assert_eq!(ws.read_with(cx, |ws, _| ws.session_renaming), id, "the name isn't being edited");
-    bounds(cx, "rename-input");
-    // Vim's keys, typed: they're the name, not commands.
-    cx.simulate_keystrokes("i j k");
-    cx.simulate_keystrokes("enter");
-    assert_eq!(active_name(&ws, cx), "ijk");
-    let stored = crate::persistence::load_study().sessions.into_iter().find(|s| Some(s.id) == id).map(|s| s.name);
-    assert_eq!(stored.as_deref(), Some("ijk"), "the name isn't saved");
-}
-
-#[gpui::test]
-fn escape_keeps_the_default_name_and_the_session_runs(cx: &mut TestAppContext) {
-    let (ws, cx, _d) = start_with_vim(cx, "study-name-escape");
-    let before = active_name(&ws, cx);
-    cx.simulate_keystrokes("x escape");
-    assert_eq!(active_name(&ws, cx), before);
-    assert_eq!(ws.read_with(cx, |ws, _| ws.session_renaming), None);
-    assert!(ws.read_with(cx, |ws, cx| ws.sh(cx).active_session.as_ref().is_some_and(|a| a.paused_at.is_none())), "not running");
-}
-
-#[gpui::test]
-fn a_click_elsewhere_keeps_the_default_name(cx: &mut TestAppContext) {
-    let (ws, cx, _d) = start_with_vim(cx, "study-name-click-away");
-    let before = active_name(&ws, cx);
-    let note = bounds(cx, "editor-row-1").center();
-    click(cx, note, 1);
-    assert_eq!(keys(&ws, cx), "note");
-    assert_eq!(active_name(&ws, cx), before);
-    assert_eq!(ws.read_with(cx, |ws, _| ws.session_renaming), None, "still renaming after the click away");
-}
-
-/// ⌘⇧S starts one the same way.
-#[gpui::test]
-fn the_shortcut_starts_a_session_ready_to_name(cx: &mut TestAppContext) {
-    let _d = crate::persistence::TestDir::new("study-name-shortcut");
-    let (ws, cx) = open(cx);
-    ws.update_in(cx, |ws, window, cx| ws.run_command("study.session", &serde_json::Value::Null, crate::app::commands::By::User, window, cx)).expect("ran");
-    cx.run_until_parked();
-    let id = ws.read_with(cx, |ws, cx| ws.sh(cx).active_session.as_ref().map(|a| a.id));
-    assert!(id.is_some());
-    assert_eq!(ws.read_with(cx, |ws, _| ws.session_renaming), id);
 }

@@ -28,7 +28,7 @@ fn click(cx: &mut VisualTestContext, selector: String) {
 /// The AI writes note `id` (the bridge's `write_note`, ids kept).
 fn write(ws: &Entity<Workspace>, id: DocId, md: &str, cx: &mut VisualTestContext) {
     let args = json!({ "id_or_slug": id.0.to_string(), "markdown": md });
-    let r = ws.update_in(cx, |ws, window, cx| ws.apply_call("write_note", &args, crate::mcp::Asked::No, window, cx));
+    let r = ws.update_in(cx, |ws, window, cx| ws.apply_call("write_note", &args, crate::mcp::Asked::Yes, window, cx));
     assert!(matches!(r, Ok(crate::mcp::Outcome::Done(_))), "{:?}", r.map(|_| ()));
     cx.run_until_parked();
 }
@@ -37,8 +37,24 @@ fn md_of(ws: &Entity<Workspace>, id: DocId, cx: &mut VisualTestContext) -> Strin
     ws.read_with(cx, |ws, cx| learning_skills_core::format::markdown::to_markdown(ws.lib(cx).get(id).unwrap()))
 }
 
+/// Settings on More AI settings, where the list is.
+fn ai_page(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    ws.update_in(cx, |ws, window, cx| crate::settings_overlay::open_settings(ws, Some(crate::settings_overlay::Section::AiMore), window, cx));
+    cx.run_until_parked();
+    // The list is the page's last.
+    ws.update(cx, |ws, cx| {
+        crate::settings_overlay::scroll_of(&ws.settings).scroll_to_bottom();
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+fn is_drawn(cx: &mut VisualTestContext, selector: String) -> bool {
+    cx.debug_bounds(Box::leak(selector.into_boxed_str())).is_some()
+}
+
 fn listed(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<super::Row> {
-    ws.read_with(cx, |ws, cx| rows(ws.lib(cx)))
+    ws.read_with(cx, |ws, cx| rows(ws.lib(cx), ws.chat.read(cx)))
 }
 
 fn two_notes(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> (DocId, DocId) {
@@ -72,7 +88,7 @@ fn an_ai_edit_is_listed_and_what_it_changed_is_tinted(cx: &mut TestAppContext) {
     assert_eq!(kept, 0., "the one left alone isn't");
 }
 
-/// The list folds out from its line; Undo on an older line takes back
+/// Undo on an older line takes back
 /// that action only, which then says "Undone"; the newer one stays.
 #[gpui::test]
 fn undo_on_a_line_takes_back_that_action_only(cx: &mut TestAppContext) {
@@ -85,21 +101,14 @@ fn undo_on_a_line_takes_back_that_action_only(cx: &mut TestAppContext) {
     let a_before = md_of(&ws, a, cx);
     write(&ws, a, "A, by the assistant", cx);
     write(&ws, b, "B, by the assistant", cx);
-    ws.update(cx, |ws, cx| {
-        ws.agent_open = true;
-        cx.notify();
-    });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("ai-activity-toggle").is_some(), "the line is there");
     let older = listed(&ws, cx)[1].id;
-    assert!(cx.debug_bounds(Box::leak(format!("ai-activity-row-{older}").into_boxed_str())).is_none(), "folded until clicked");
-    click(cx, "ai-activity-toggle".into());
+    ai_page(&ws, cx);
     click(cx, format!("ai-activity-undo-{older}"));
     assert_eq!(md_of(&ws, a, cx), a_before, "the older one is undone");
     assert!(md_of(&ws, b, cx).contains("B, by the assistant"), "the newer one stays");
     let r = listed(&ws, cx);
     assert_eq!((r[0].undone, r[1].undone), (Some(false), Some(true)));
-    assert!(cx.debug_bounds(Box::leak(format!("ai-activity-undo-{older}").into_boxed_str())).is_none(), "no Undo on it any more");
+    assert!(!is_drawn(cx, format!("ai-activity-undo-{older}")), "no Undo on it any more");
 }
 
 /// ⌘Z in the note took the AI's edit back: the line says "Undone", and
@@ -177,13 +186,8 @@ fn clicking_a_line_opens_its_note_and_lights_what_changed(cx: &mut TestAppContex
     let (ws, cx) = open(cx);
     let (_, other) = two_notes(&ws, cx);
     write(&ws, other, "Changed by the assistant.", cx);
-    ws.update(cx, |ws, cx| {
-        ws.agent_open = true;
-        ws.activity_open = true;
-        cx.notify();
-    });
-    cx.run_until_parked();
     let id = listed(&ws, cx)[0].id;
+    ai_page(&ws, cx);
     click(cx, format!("ai-activity-row-{id}"));
     assert_eq!(ws.read_with(cx, |ws, _| ws.current), Some(other), "its note is open");
     let lit = ws.read_with(cx, |ws, cx| {
@@ -214,17 +218,56 @@ fn an_undo_that_kept_both_versions_says_so(cx: &mut TestAppContext) {
             ed.core.insert("mine: ");
         });
         ws.save_current(cx);
-        ws.agent_open = true;
-        ws.activity_open = true;
-        cx.notify();
     });
     cx.run_until_parked();
     let id = listed(&ws, cx)[0].id;
+    ai_page(&ws, cx);
     click(cx, format!("ai-activity-undo-{id}"));
     let r = &listed(&ws, cx)[0];
     assert_eq!(r.undone, Some(true));
     assert_eq!(r.outcome.as_deref(), Some(format!("Undone; both versions kept in \u{201C}{title}\u{201D}").as_str()));
-    assert!(cx.debug_bounds(Box::leak(format!("ai-activity-undone-{id}").into_boxed_str())).is_some(), "drawn on its line");
+    assert!(is_drawn(cx, format!("ai-activity-outcome-{id}")), "said under its line");
     let md = md_of(&ws, cur, cx);
     assert!(md.contains("mine: second, by the assistant") && md.contains("also edited"), "both kept: {md}");
+}
+
+/// Nothing to list: no list on the page. What another app was refused is in
+/// it, what a chat was isn't. Seven: five show at first.
+#[gpui::test]
+fn five_show_at_first(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-activity-others");
+    let _turn = crate::ai_ask::tests::turn();
+    crate::ai_journal::journal().entries.clear();
+    let (ws, cx) = open(cx);
+    let (cur, _) = two_notes(&ws, cx);
+    ai_page(&ws, cx);
+    assert!(!is_drawn(cx, "ai-activity".into()));
+    for i in 1..=8 {
+        write(&ws, cur, &format!("first\n\nsecond {i}"), cx);
+    }
+    {
+        let mut j = crate::ai_journal::journal();
+        let mut refused = |what: &str, turn| {
+            let mut e = crate::ai_journal::Entry::note(what);
+            e.turn = turn;
+            j.push(e);
+        };
+        refused("SYNC TEST refused in a chat", Some(1));
+        refused("SYNC TEST refused", None);
+        // (Eight writes: two left out, so there are seven with that one.)
+        j.entries.drain(..2);
+    }
+    ws.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let ids: Vec<u64> = listed(&ws, cx).iter().map(|r| r.id).collect();
+    assert_eq!(ids.len(), 7);
+    let drawn = |cx: &mut VisualTestContext| ids.iter().filter(|id| is_drawn(cx, format!("ai-activity-row-{id}"))).count();
+    assert_eq!(drawn(cx), 5);
+    ws.update(cx, |ws, cx| {
+        ws.other_changes_open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(drawn(cx), 7);
 }

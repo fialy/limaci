@@ -117,3 +117,113 @@ fn a_spoken_send_then_quiet_sends_without_the_word(cx: &mut TestAppContext) {
     ticks(&ws, g, t0, 3.0, 4.0, Some(-60.0), &[], cx);
     assert_eq!(users(&ws, cx), ["SYNC TEST add a line"]);
 }
+
+fn heard(ws: &Entity<Workspace>, generation: u64, text: &str, is_final: bool, cx: &mut VisualTestContext) {
+    ws.update(cx, |ws, cx| ws.live_heard(generation, Transcript { text: text.into(), is_final }, cx));
+    cx.run_until_parked();
+}
+
+fn field(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    ws.read_with(cx, |ws, cx| ws.agent_text(cx))
+}
+
+fn type_in(ws: &Entity<Workspace>, text: &str, cx: &mut VisualTestContext) {
+    ws.update(cx, |ws, cx| ws.set_agent_text(text, cx));
+}
+
+/// Live on as `live`, with a recognizer to come after this one.
+fn again(ws: &Entity<Workspace>, pause: Pause, cx: &mut VisualTestContext) -> u64 {
+    live(ws, pause, cx)
+}
+
+/// What he types or corrects stays while Live hears more: its words come
+/// after it, and all of it goes together.
+#[gpui::test]
+fn words_typed_in_live_stay_and_go_with_what_is_heard(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("live-typed");
+    let (ws, cx) = open(cx);
+    // Typed before anything is heard.
+    let g = live(&ws, Pause::Secs2, cx);
+    type_in(&ws, "Please", cx);
+    heard(&ws, g, "add a", false, cx);
+    assert_eq!(field(&ws, cx), "Please add a");
+    // Typed between two partials.
+    type_in(&ws, "Please add a red", cx);
+    heard(&ws, g, "add a line", false, cx);
+    assert_eq!(field(&ws, cx), "Please add a red line");
+    // A word heard is corrected, in the middle.
+    type_in(&ws, "Please put a red line", cx);
+    heard(&ws, g, "add a line under it", false, cx);
+    assert_eq!(field(&ws, cx), "Please put a red line under it");
+    heard(&ws, g, "add a line under it now", true, cx);
+    assert_eq!(users(&ws, cx), ["Please put a red line under it now"], "all of it, as it was changed");
+    assert_eq!(field(&ws, cx), "");
+    // Live turned off: it stays in the field.
+    let g = again(&ws, Pause::Secs2, cx);
+    heard(&ws, g, "more", false, cx);
+    type_in(&ws, "more words", cx);
+    ws.update(cx, |ws, cx| ws.stop_live(cx));
+    heard(&ws, g, "more late", true, cx);
+    assert_eq!((field(&ws, cx), users(&ws, cx).len()), ("more words".to_string(), 1));
+}
+
+/// "When I press Send": neither a recognizer that ends on its own nor one
+/// that hears nothing more sends the words; the next one's come after.
+#[gpui::test]
+fn only_on_send_nothing_goes_when_a_recognizer_ends(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("live-only-send-ends");
+    let (ws, cx) = open(cx);
+    let g = live(&ws, Pause::OnlyOnSend, cx);
+    heard(&ws, g, "one two", false, cx);
+    heard(&ws, g, "one two three", true, cx);
+    assert_eq!((users(&ws, cx).len(), field(&ws, cx)), (0, "one two three".to_string()), "its own final");
+    let g = again(&ws, Pause::OnlyOnSend, cx);
+    heard(&ws, g, "four", false, cx);
+    assert_eq!(field(&ws, cx), "one two three four");
+    heard(&ws, g, "(recognition error: No speech detected)", true, cx);
+    assert_eq!((users(&ws, cx).len(), field(&ws, cx)), (0, "one two three four".to_string()), "nothing more heard");
+    // Then Return: the final that follows sends it all.
+    let g = again(&ws, Pause::OnlyOnSend, cx);
+    heard(&ws, g, "five", false, cx);
+    ws.update(cx, |ws, _| ws.live_ending = true);
+    heard(&ws, g, "five six", true, cx);
+    assert_eq!(users(&ws, cx), ["one two three four five six"]);
+    // A spoken "send" that's all the next one hears.
+    ws.update(cx, |ws, _| ws.live_ending = false);
+    let g = again(&ws, Pause::OnlyOnSend, cx);
+    heard(&ws, g, "seven", true, cx);
+    let g = again(&ws, Pause::OnlyOnSend, cx);
+    heard(&ws, g, "send", true, cx);
+    assert_eq!(users(&ws, cx).last().unwrap(), "seven");
+}
+
+/// With a pause set, both still send.
+#[gpui::test]
+fn with_a_pause_a_recognizers_end_sends(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("live-pause-ends");
+    let (ws, cx) = open(cx);
+    for pause in [Pause::Secs1_2, Pause::Secs2, Pause::Secs3] {
+        let before = users(&ws, cx).len();
+        let g = live(&ws, pause, cx);
+        heard(&ws, g, "one", true, cx);
+        let g = again(&ws, pause, cx);
+        heard(&ws, g, "two", false, cx);
+        heard(&ws, g, "(recognition error: No speech detected)", true, cx);
+        assert_eq!(users(&ws, cx)[before..], ["one", "two"], "{pause:?}");
+    }
+}
+
+/// A final with no words takes back none that were heard.
+#[gpui::test]
+fn an_empty_final_loses_nothing(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("live-empty-final");
+    let (ws, cx) = open(cx);
+    let g = live(&ws, Pause::OnlyOnSend, cx);
+    heard(&ws, g, "kept words", false, cx);
+    heard(&ws, g, "", true, cx);
+    assert_eq!((users(&ws, cx).len(), field(&ws, cx)), (0, "kept words".to_string()));
+}

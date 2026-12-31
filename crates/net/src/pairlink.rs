@@ -75,8 +75,8 @@ impl std::fmt::Display for LinkError {
     // (the QR sheet's words can name it once it ships).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LinkError::NotOurs => write!(f, "This isn't a Robora pairing code."),
-            LinkError::Newer => write!(f, "This pairing code is from a newer version. Update Robora on this device."),
+            LinkError::NotOurs => write!(f, "This isn't a Limaci pairing code."),
+            LinkError::Newer => write!(f, "This pairing code is from a newer version. Update Limaci on this device."),
             LinkError::Bad(_) => write!(f, "This pairing code can't be read. Show a new code on your Mac, then try again."),
             LinkError::Expired => f.write_str(EXPIRED),
         }

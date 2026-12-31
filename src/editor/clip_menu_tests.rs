@@ -14,7 +14,9 @@ use std::path::PathBuf;
 const ROWS: [&str; 7] = ["ctx-clip-play", "ctx-clip-rename", "ctx-clip-try", "ctx-clip-again", "ctx-clip-save", "ctx-clip-finder", "ctx-clip-delete"];
 
 fn right_click(b: BlockId, cx: &mut VisualTestContext) {
-    let p = cx.debug_bounds(sel("audio-pill", b)).unwrap().origin + point(px(5.), px(5.));
+    // One that records is drawn as a try.
+    let drawn = cx.debug_bounds(sel("audio-pill", b)).or_else(|| cx.debug_bounds(sel("tries", b)));
+    let p = drawn.unwrap().origin + point(px(5.), px(5.));
     cx.simulate_mouse_down(p, MouseButton::Right, Modifiers::none());
     cx.simulate_mouse_up(p, MouseButton::Right, Modifiers::none());
     cx.run_until_parked();
@@ -22,7 +24,7 @@ fn right_click(b: BlockId, cx: &mut VisualTestContext) {
 
 /// The menu's rows that are shown.
 fn rows(cx: &mut VisualTestContext) -> Vec<&'static str> {
-    let mut all: Vec<_> = ROWS.into_iter().chain(["ctx-clip-stop", "ctx-cut", "ctx-pic-open"]).filter_map(|r| cx.debug_bounds(r).map(|b| (b.top(), r))).collect();
+    let mut all: Vec<_> = ROWS.into_iter().chain(["ctx-clip-feedback", "ctx-clip-stop", "ctx-cut", "ctx-pic-open"]).filter_map(|r| cx.debug_bounds(r).map(|b| (b.top(), r))).collect();
     all.sort_by(|a, b| a.partial_cmp(b).unwrap());
     all.into_iter().map(|(_, r)| r).collect()
 }
@@ -208,6 +210,22 @@ fn save_as_copies_and_never_moves(cx: &mut TestAppContext) {
     cx.simulate_new_path_selection(move |_| Some(nowhere));
     cx.run_until_parked();
     assert!(notice(&ws, cx).starts_with("Couldn't save the recording"));
+}
+
+/// Get Feedback is parked (`said_pane::GET_FEEDBACK`): with it on, it comes
+/// after Play, and the rest is as without it.
+#[gpui::test]
+fn get_feedback_comes_after_play_when_its_on(cx: &mut TestAppContext) {
+    let (_g, _ws, _n, cx) = setup("menu-feedback", cx);
+    let on = crate::said_pane::tests::on();
+    right_click(ONE, cx);
+    let mut with = rows(cx);
+    assert_eq!(with.remove(1), "ctx-clip-feedback");
+    assert_eq!(with, ROWS);
+    cx.simulate_keystrokes("escape");
+    drop(on);
+    right_click(ONE, cx);
+    assert_eq!(rows(cx), ROWS);
 }
 
 /// Without its file: only Rename… and Delete do something.

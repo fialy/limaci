@@ -11,9 +11,15 @@
 //! that it's theirs to share. Only then does Publish turn on.
 //!
 //! The pack is built on the main thread, reading only. Publish builds it
-//! again: if the notes changed since the check, it's checked again and
-//! not sent, so what's sent is always what was checked. The upload runs
-//! in the background.
+//! again: if the notes, or which are locked from AI, changed since the
+//! check, it's checked again and not sent, so what's sent is always what
+//! was checked. The upload runs in the background.
+//!
+//! A note locked from AI is private by intent: one in the pack is asked
+//! about, and a link to one outside it shows "a linked note" unless the
+//! author says its title may show. The locks are read from the database
+//! at each check, never from the badges; if they can't be read, nothing
+//! is published.
 
 use crate::account_client::AccountState;
 use crate::app::Workspace;
@@ -25,8 +31,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use learning_skills_core::{DocId, Library};
 use learning_skills_net::packs::{PackError, Published};
-use learning_skills_packs::{FindingKind, Meta};
-use std::collections::HashSet;
+use learning_skills_packs::{Built, FindingKind, Hidden, Meta};
+use std::collections::{HashMap, HashSet};
 
 actions!(packs_publish, [ClosePublish]);
 
@@ -53,7 +59,8 @@ struct Fields {
     description: Entity<TextField>,
     exam: Entity<TextField>,
     tags: Entity<TextField>,
-    /// Asked only until a name is saved.
+    /// Asked only until a name is saved, and again when it may be what
+    /// wasn't accepted (`publish_ask_name`).
     author: Option<Entity<TextField>>,
 }
 
@@ -79,6 +86,62 @@ struct Checked {
     /// "1 recording and 2 attached files", if anything.
     not_included: Option<String>,
     findings: Vec<Shown>,
+    /// The notes locked from AI that the pack links to, outside it.
+    locked_links: Vec<LockedLink>,
+    /// The notes in the pack that are locked from AI, each asked about.
+    locked: HashSet<DocId>,
+}
+
+/// The packs on their way to the server, by number: the app's, not a
+/// window's, which can close.
+#[derive(Default)]
+struct Uploads {
+    now: HashMap<u64, Sending>,
+    /// How many there have been.
+    count: u64,
+}
+
+impl Global for Uploads {}
+
+/// Whether notes under `root` are being sent as a pack now.
+fn sending(root: DocId, cx: &App) -> bool {
+    cx.try_global::<Uploads>().is_some_and(|u| u.now.values().any(|s| s.root == root))
+}
+
+/// Whether the try remembered under `key` is still being sent.
+fn on_its_way(key: &str, cx: &App) -> bool {
+    cx.try_global::<Uploads>().is_some_and(|u| u.now.values().any(|s| s.key == key))
+}
+
+/// A pack on its way to the server: what's needed once it's there, as it
+/// was when it left, whatever the sheet shows by then.
+struct Sending {
+    /// Its entry until the server answers (`remember_unsure`).
+    key: String,
+    root: DocId,
+    /// The notes in it.
+    notes: Vec<DocId>,
+    /// Those locked from AI when it left: asked about, and kept.
+    locked: HashSet<DocId>,
+    meta: Meta,
+    update: bool,
+}
+
+/// A link out to a note locked from AI: hidden unless its title may show.
+struct LockedLink {
+    doc: DocId,
+    title: String,
+    /// The author said yes: the link shows its text.
+    shown: bool,
+}
+
+impl Checked {
+    /// The same pack, with the same things asked about: what was agreed
+    /// to for `self` holds for `other`.
+    fn same_as(&self, other: &Checked) -> bool {
+        let asked = |c: &Checked| -> (Vec<_>, Vec<_>) { (c.findings.iter().map(|f| f.id.clone()).collect(), c.locked_links.iter().map(|l| (l.doc, l.shown)).collect()) };
+        self.hash == other.hash && asked(self) == asked(other)
+    }
 }
 
 /// What the sheet says above its footer, if anything.
@@ -88,6 +151,12 @@ struct Notice {
     sign_in: bool,
     /// The server's own text behind Copy Details, when it isn't shown.
     details: Option<String>,
+}
+
+impl Notice {
+    fn plain(text: impl Into<String>) -> Notice {
+        Notice { text: text.into(), retry: false, sign_in: false, details: None }
+    }
 }
 
 pub struct PublishSheet {
@@ -102,10 +171,16 @@ pub struct PublishSheet {
     /// An update of this pack (My packs' Publish an update…), not a new one.
     into: Option<String>,
     kept: HashSet<(String, usize, String)>,
+    /// The notes locked from AI whose titles may show in links to them.
+    titles_shown: HashSet<DocId>,
     permission: bool,
     busy: bool,
+    /// The upload it waits for (`Uploads`), while busy.
+    sending: Option<u64>,
     notice: Option<Notice>,
-    focus: FocusHandle,
+    /// The field with a word a public pack can't have (its name in `Meta`).
+    bad_field: Option<String>,
+    pub(crate) focus: FocusHandle,
     _events: Vec<Subscription>,
 }
 
@@ -114,13 +189,113 @@ fn published_key(id: &str) -> String {
     format!("packs.published.{id}")
 }
 
-/// Remember that pack `id` came from `root`, with `meta` (this Mac only).
-pub fn remember_published(id: &str, root: DocId, meta: &Meta) {
+/// Remember that pack `id` came from `root`, with `meta`, and which notes
+/// (their slugs) were in it (this Mac only).
+pub fn remember_published(id: &str, root: DocId, notes: &[String], meta: &Meta) {
     let v = serde_json::json!({
-        "root": root.0, "title": meta.title, "description": meta.description, "subject": meta.subject,
+        "root": root.0, "notes": notes, "title": meta.title, "description": meta.description, "subject": meta.subject,
         "exam": meta.exam, "language": meta.language, "tags": meta.tags, "licence": meta.licence,
     });
     crate::persistence::write_meta(&published_key(id), &v.to_string());
+}
+
+/// `meta` keys: one try at sending a pack, by its note and the time, from
+/// before it goes until the server answers. It stays if no answer comes
+/// (the app quit, the network went), as the pack may be online, until My
+/// packs shows it (`settle_unsure`) or `UNSURE_FOR` is over. Not under
+/// `published_key`: an older build takes everything there for online.
+const UNSURE_KEY: &str = "packs.sent-from.";
+
+/// How long, in seconds, a pack without an answer is remembered: 30 days.
+const UNSURE_FOR: i64 = 30 * 86_400;
+
+/// Remember that the notes under `root` (their slugs) are sent as a pack
+/// with this title and hash, or as an update of `into`: its key.
+fn remember_unsure(root: DocId, notes: &[String], title: &str, sha256: &str, into: Option<&str>) -> String {
+    let key = format!("{UNSURE_KEY}{}.{}", root.0, learning_skills_store::now_ms());
+    let v = serde_json::json!({ "root": root.0, "notes": notes, "title": title, "sha256": sha256, "into": into, "at": crate::persistence::now() });
+    crate::persistence::write_meta(&key, &v.to_string());
+    key
+}
+
+/// The packs sent without an answer, by key; those past `UNSURE_FOR` are
+/// dropped here.
+fn unsure_in(conn: &rusqlite::Connection) -> Vec<(String, serde_json::Value)> {
+    let read = || -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = conn.prepare("SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1")?;
+        stmt.query_map([UNSURE_KEY], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    };
+    let now = crate::persistence::now();
+    let mut out = Vec::new();
+    for (key, value) in read().unwrap_or_default() {
+        let v = serde_json::from_str::<serde_json::Value>(&value).ok();
+        match v.filter(|v| v.get("at").and_then(|a| a.as_i64()).is_some_and(|at| now.saturating_sub(at) < UNSURE_FOR)) {
+            Some(v) => out.push((key, v)),
+            None => {
+                let _ = conn.execute("DELETE FROM meta WHERE key = ?", [&key]);
+            }
+        }
+    }
+    out
+}
+
+/// Forget the tries that `which` picks, by key and entry.
+fn forget_unsure(which: impl Fn(&str, &serde_json::Value) -> bool) {
+    crate::persistence::with_conn(|c| {
+        for (key, _) in unsure_in(c).into_iter().filter(|(k, v)| which(k, v)) {
+            let _ = c.execute("DELETE FROM meta WHERE key = ?", [&key]);
+        }
+    });
+}
+
+/// Which of the account's packs are one sent without an answer, by hash:
+/// `settle_unsure` wants their facts.
+pub(crate) fn unsure_among(mine: &[learning_skills_net::packs::MyPack]) -> Vec<String> {
+    let mut shas = HashSet::new();
+    crate::persistence::with_conn(|c| shas = unsure_in(c).iter().filter_map(|(_, v)| v.get("sha256")?.as_str().map(str::to_string)).collect());
+    mine.iter().filter(|p| p.sha256.as_ref().is_some_and(|s| shas.contains(s))).map(|p| p.id.clone()).collect()
+}
+
+/// `notes` and those remembered as pack `id`'s: published from other notes
+/// with just the same words, it's one pack, and both are in it.
+fn with_recorded(id: &str, mut notes: Vec<String>) -> Vec<String> {
+    let v = crate::persistence::read_meta(&published_key(id)).and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok());
+    for n in v.as_ref().and_then(|v| v.get("notes")?.as_array()).into_iter().flatten().filter_map(|n| n.as_str()) {
+        if !notes.iter().any(|m| m == n) {
+            notes.push(n.to_string());
+        }
+    }
+    notes
+}
+
+/// A pack that's online, sent from here without an answer: remembered as
+/// published, as if the answer had come. Not one still being sent, whose
+/// answer may come. The note a new pack came from.
+pub(crate) fn settle_unsure(pack: &learning_skills_net::packs::Detail, cx: &App) -> Option<DocId> {
+    let its = |v: &serde_json::Value| v.get("sha256").and_then(|s| s.as_str()) == Some(pack.sha256.as_str());
+    let mut found = None;
+    crate::persistence::with_conn(|c| found = unsure_in(c).into_iter().find(|(k, v)| its(v) && !on_its_way(k, cx)));
+    let (_, v) = found?;
+    let root = DocId(v.get("root")?.as_u64()?);
+    let new = v.get("into").is_none_or(|i| i.is_null());
+    let notes: Vec<String> = v.get("notes").and_then(|n| n.as_array()).map(|n| n.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let meta = Meta {
+        title: pack.title.clone(),
+        description: pack.description.clone(),
+        subject: pack.subject.clone(),
+        exam: pack.exam.clone(),
+        language: pack.language.clone(),
+        tags: pack.tags.clone(),
+        licence: pack.licence.clone(),
+        author: pack.author.clone(),
+    };
+    let notes = if new { with_recorded(&pack.id, notes) } else { notes };
+    remember_published(&pack.id, root, &notes, &meta);
+    if crate::persistence::read_meta(AUTHOR_KEY).is_none_or(|a| a.is_empty()) {
+        crate::persistence::write_meta(AUTHOR_KEY, &meta.author);
+    }
+    forget_unsure(|k, v| its(v) && !on_its_way(k, cx));
+    new.then_some(root)
 }
 
 /// Pack `id`'s notes in this library and what was sent last, if it was
@@ -129,6 +304,82 @@ pub(crate) fn published_from_here(lib: &Library, id: &str) -> Option<(DocId, ser
     let v: serde_json::Value = serde_json::from_str(&crate::persistence::read_meta(&published_key(id))?).ok()?;
     let root = DocId(v.get("root")?.as_u64()?);
     lib.contains(root).then_some((root, v))
+}
+
+/// Pack `id` isn't online any more: locking its notes says nothing of it.
+/// `sha256`: its latest version's, if the server said.
+pub(crate) fn forget_published(id: &str, sha256: Option<&str>) {
+    crate::persistence::write_meta(&published_key(id), "");
+    let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|s| s.as_str()).map(str::to_string);
+    forget_unsure(|_, v| text(v, "into").as_deref() == Some(id) || (sha256.is_some() && text(v, "sha256").as_deref() == sha256));
+}
+
+/// A pack published from this Mac that a note is in.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PublishedPack {
+    pub id: String,
+    pub title: String,
+    /// It isn't the note itself that's in it, but notes under it.
+    pub under: bool,
+    /// Sent without an answer, under this key: it may be online. `id` is
+    /// the pack it updates, or empty.
+    pub unsure: Option<String>,
+}
+
+/// Without those being sent now: a lock during that is said once it's
+/// over (`locked_meanwhile`).
+pub(crate) fn not_on_its_way(mut packs: Vec<PublishedPack>, cx: &App) -> Vec<PublishedPack> {
+    packs.retain(|p| p.unsure.as_ref().is_none_or(|k| !on_its_way(k, cx)));
+    packs
+}
+
+/// The packs published from this Mac that hold note `id`, then those that
+/// hold only notes under it, then those that may be online; each by title. By the notes each was sent
+/// with, wherever they are now; a pack remembered before those were
+/// kept goes by its root's branch today.
+pub(crate) fn published_with_in(conn: &rusqlite::Connection, lib: &Library, id: DocId) -> Vec<PublishedPack> {
+    let prefix = published_key("");
+    let rows = || -> rusqlite::Result<Vec<(String, String)>> {
+        let mut stmt = conn.prepare("SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1")?;
+        stmt.query_map([&prefix], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    };
+    let at_or_under = |mut n: DocId, top: DocId| loop {
+        if n == top {
+            return true;
+        }
+        match lib.parent(n) {
+            Some(p) => n = p,
+            None => return false,
+        }
+    };
+    let known = rows().unwrap_or_default().into_iter().filter_map(|(key, value)| Some((key[prefix.len()..].to_string(), None, serde_json::from_str(&value).ok()?)));
+    let unsure = unsure_in(conn).into_iter().map(|(key, v)| (v.get("into").and_then(|i| i.as_str()).unwrap_or_default().to_string(), Some(key), v));
+    let mut out: Vec<PublishedPack> = known
+        .chain(unsure)
+        .filter_map(|(pack, unsure, v): (String, Option<String>, serde_json::Value)| {
+            let (inside, under) = match v.get("notes").and_then(|n| n.as_array()) {
+                Some(sent) => {
+                    let sent: Vec<DocId> = sent.iter().filter_map(|s| lib.id_for_slug(s.as_str()?)).collect();
+                    (sent.contains(&id), sent.iter().any(|&n| at_or_under(n, id)))
+                }
+                None => {
+                    let root = DocId(v.get("root")?.as_u64()?);
+                    if !lib.contains(root) {
+                        return None;
+                    }
+                    (at_or_under(id, root), at_or_under(root, id))
+                }
+            };
+            (inside || under).then(|| PublishedPack {
+                id: pack,
+                title: v.get("title").and_then(|t| t.as_str()).unwrap_or("Untitled").to_string(),
+                under: !inside,
+                unsure,
+            })
+        })
+        .collect();
+    out.sort_by_key(|p| (p.unsure.is_some(), p.under, p.title.to_lowercase(), p.id.clone()));
+    out
 }
 
 fn title_of(lib: &Library, id: DocId) -> String {
@@ -161,6 +412,16 @@ fn read(f: &Entity<TextField>, cx: &App) -> String {
 }
 
 impl PublishSheet {
+    /// The server found a word in a line everyone sees: back to the
+    /// details, with that `field` marked.
+    fn back_to(&mut self, field: Option<String>) {
+        if field.is_some() {
+            self.step = Step::Details;
+            self.check = None;
+            self.bad_field = field;
+        }
+    }
+
     /// The details as a pack's `Meta`, or what's wrong.
     fn meta(&self, cx: &App) -> Result<Meta, String> {
         let author = match &self.f.author {
@@ -205,35 +466,131 @@ impl PublishSheet {
     }
 }
 
-/// The pack built from the library as it is now, and what the check shows.
-fn check_now(lib: &Library, root: DocId, meta: Meta) -> Result<Checked, String> {
+/// Said when the locks can't be read: nothing goes out on a guess.
+const LOCKS_UNREADABLE: &str = "Couldn't read which notes are locked from AI, so nothing was published. Try again.";
+
+/// The notes locked from AI, from the database now, never the badges'
+/// cache (it can be behind). An error, never "none", if the library can't
+/// open or its locks can't be read. With the locked notes that were
+/// deleted: links still show their words.
+fn locked_now(lib: &Library) -> Result<Hidden, String> {
+    use crate::ai_lock::{List, ids_in, locked_deleted_in};
+    let mut out = Err("the library isn't open".to_string());
+    crate::persistence::with_conn(|c| {
+        out = (|| {
+            let mut locked: HashSet<DocId> = ids_in(c, List::Locked)?.into_iter().collect();
+            // A lock holds everything under it, a note whose move there
+            // isn't saved yet (a full disk) too.
+            if learning_skills_store::ai_marks::moved_in(c).map_err(|e| e.to_string())? {
+                let mut under: Vec<DocId> = locked.iter().flat_map(|&id| lib.children(id).iter().copied()).collect();
+                while let Some(id) = under.pop() {
+                    if locked.insert(id) {
+                        under.extend(lib.children(id).iter().copied());
+                    }
+                }
+            }
+            let mut hidden = Hidden::default();
+            for (slug, title) in locked_deleted_in(c)? {
+                hidden.add_gone(&slug, &title);
+            }
+            // Deleted here, the delete not saved yet.
+            for id in locked.iter().filter(|&&id| !lib.contains(id)) {
+                let (slug, title): (String, String) = c.query_row("SELECT slug, title FROM cards WHERE id = ?", [id.0 as i64], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+                hidden.add_gone(&slug, &title);
+            }
+            hidden.notes = locked;
+            Ok(hidden)
+        })();
+    });
+    out
+}
+
+/// Whether `text` has `title` in it as whole words, case ignored.
+fn names(text: &str, title: &str) -> bool {
+    let (text, title) = (text.to_lowercase(), title.trim().to_lowercase());
+    if title.is_empty() {
+        return false;
+    }
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    text.match_indices(&title).any(|(i, t)| !(word(text[..i].chars().next_back()) && word(t.chars().next())) && !(word(text[i + t.len()..].chars().next()) && word(t.chars().next_back())))
+}
+
+/// The pack built from the library as it is now, and what the check
+/// shows. `titles_shown`: the locked notes outside it whose titles may
+/// show in the links to them.
+fn check_now(lib: &Library, root: DocId, meta: Meta, titles_shown: &HashSet<DocId>) -> Result<(Checked, Built), Notice> {
+    let mut locked = locked_now(lib).map_err(|e| Notice { details: Some(crate::feedback::details("Reading the AI locks", &e)), ..Notice::plain(LOCKS_UNREADABLE) })?;
     let assets = crate::persistence::assets_dir();
     let ids = subtree(lib, root);
-    let built = learning_skills_packs::build(lib, root, &assets, meta).map_err(|e| build_failed(&e, ids.len()))?;
+    let build = |hidden: &Hidden| learning_skills_packs::build_hiding(lib, root, &assets, meta.clone(), hidden).map_err(|e| Notice::plain(build_failed(&e, ids.len())));
+    // With every locked note hidden first: that names the ones linked to.
+    // Then without those that may show, until no more are named (one can
+    // stand behind another with its title).
+    let all = locked.notes.clone();
+    let mut locked_links: Vec<LockedLink> = Vec::new();
+    let built = loop {
+        let built = build(&locked)?;
+        for &doc in built.left_out.iter().flat_map(|l| &l.hidden) {
+            if !locked_links.iter().any(|l| l.doc == doc) {
+                locked_links.push(LockedLink { doc, title: title_of(lib, doc), shown: titles_shown.contains(&doc) });
+            }
+        }
+        let shown = locked_links.iter().filter(|l| l.shown && locked.notes.remove(&l.doc)).count();
+        if shown == 0 {
+            break built;
+        }
+    };
+    locked.notes = all;
     let m = &built.pack.manifest;
     let note_of = |key: &str| m.notes.iter().position(|n| n.key == key);
     let title_at = |key: &str| note_of(key).map(|i| m.notes[i].title.clone()).unwrap_or_else(|| "The pack's details".into());
     // A locked note (hidden from the assistant) is private by intent:
     // asked about like an email, to keep or take out.
-    let mut locked = std::collections::HashSet::new();
-    crate::persistence::with_conn(|c| locked = crate::ai_lock_ui::locked_in(c));
     let locked_items: Vec<Shown> = ids
         .iter()
         .enumerate()
-        .filter(|(_, id)| locked.contains(id))
+        .filter(|(_, id)| locked.notes.contains(id))
         .map(|(i, &id)| {
-            let (key, title) = m.notes.get(i).map(|n| (n.key.clone(), n.title.clone())).unwrap_or_default();
+            let title = m.notes.get(i).map(|n| n.title.clone()).unwrap_or_default();
             Shown {
                 block: false,
                 label: format!("\u{201C}{title}\u{201D} is locked from AI, so the assistant can\u{2019}t see it. Publish it anyway?"),
                 text: String::new(),
                 doc: Some(id),
-                id: (format!("locked:{key}"), 0, String::new()),
+                // The note's own id: its key is another note's once the
+                // order changes, and that one must be asked about.
+                id: (format!("locked:{}", id.0), 0, String::new()),
             }
         })
         .collect();
+    // The details are typed, or what an earlier version said: they can
+    // name a locked note the pack hides.
+    let details = [&meta.title, &meta.description].into_iter().chain(&meta.exam).chain(&meta.tags).cloned().collect::<Vec<_>>().join("\n");
+    // As shown, and as written: "unit_3_answers" shows without its lines.
+    let named_in = |doc: DocId| lib.get(doc).is_some_and(|d| names(&details, &title_of(lib, doc)) || names(&details, &d.title.text));
+    let named = locked_links.iter().filter(|l| !l.shown && named_in(l.doc)).map(|l| Shown {
+        block: false,
+        label: format!("The pack\u{2019}s details name \u{201C}{}\u{201D}, a note locked from AI. Publish them anyway?", l.title),
+        text: String::new(),
+        doc: None,
+        id: (format!("details:{}", l.doc.0), 0, details.clone()),
+    });
+    // The same for one deleted since.
+    let mut gone: Vec<&String> = built.left_out.iter().flat_map(|l| &l.gone).collect();
+    gone.sort();
+    gone.dedup();
+    let strip = learning_skills_core::format::markdown::strip_markdown;
+    let named_gone = gone.into_iter().filter(|t| names(&details, &strip(t)) || names(&details, t)).map(|t| Shown {
+        block: false,
+        label: format!("The pack\u{2019}s details name \u{201C}{}\u{201D}, a deleted note locked from AI. Publish them anyway?", strip(t).trim()),
+        text: String::new(),
+        doc: None,
+        id: (format!("details-gone:{t}"), 0, details.clone()),
+    });
     let findings = locked_items
         .into_iter()
+        .chain(named)
+        .chain(named_gone)
         .chain(learning_skills_packs::scan(&built.pack).into_iter().map(|f| {
             let at = if f.line == 0 { "its title".to_string() } else { format!("line {}", f.line) };
             Shown {
@@ -246,13 +603,14 @@ fn check_now(lib: &Library, root: DocId, meta: Meta) -> Result<Checked, String> 
         }))
         .collect();
     let mut links_out = Vec::new();
-    let (mut recordings, mut files) = (0, 0);
+    let (mut recordings, mut files, mut web) = (0, 0, 0);
     for l in &built.left_out {
         for to in &l.links_out {
             links_out.push(format!("{} \u{2192} {to}", title_at(&l.key)));
         }
         recordings += l.recordings;
         files += l.files + l.columns + l.missing_pictures;
+        web += l.web_pictures.len();
     }
     let mut left = Vec::new();
     if recordings > 0 {
@@ -261,14 +619,25 @@ fn check_now(lib: &Library, root: DocId, meta: Meta) -> Result<Checked, String> 
     if files > 0 {
         left.push(plural(files, "attached file"));
     }
-    Ok(Checked {
+    if web > 0 {
+        left.push(format!("{} from the web (only {})", plural(web, "picture"), if web == 1 { "its link" } else { "their links" }));
+    }
+    let not_included = match left.as_slice() {
+        [] => None,
+        [one] => Some(one.clone()),
+        [first @ .., last] => Some(format!("{} and {last}", first.join(", "))),
+    };
+    let checked = Checked {
         hash: m.sha256.clone(),
         notes: m.notes.iter().map(|n| n.title.clone()).collect(),
         pictures: m.pictures.len(),
         links_out,
-        not_included: (!left.is_empty()).then(|| left.join(" and ")),
+        not_included,
         findings,
-    })
+        locked_links,
+        locked: ids.iter().copied().filter(|id| locked.notes.contains(id)).collect(),
+    };
+    Ok((checked, built))
 }
 
 /// A refusal or a failure, as the sheet says it.
@@ -343,12 +712,20 @@ fn notice_for(e: &PackError) -> Notice {
             "packs" => n("You have the most packs one account can have. Unpublish one to publish another.", false),
             _ => n("Your packs use all the space one account has. Unpublish one to make room.", false),
         },
+        // The server's own words: they name the word and where it is.
+        PackError::Word { message, .. } => n(message, false),
         PackError::PrivateData(m) => n(&format!("The server didn't publish this. {m}"), false),
         PackError::SignedOut => Notice { text: "Sign in to publish. Your sign-in on this Mac ended.".into(), retry: false, sign_in: true, details: None },
         PackError::DisplayName(_) => n("Your name on packs can't be empty or an email address.", false),
+        PackError::Refused { code, .. } if code == "stopped" => n("This account can't publish packs. My Packs says why.", false),
         PackError::TooBig(_) => n("This pack is too big to publish. Publish a smaller branch.", false),
         other => Notice { details: crate::packs_view::details(other), ..n(&crate::packs_view::message(other), false) },
     }
+}
+
+/// The same when it was sent and nothing says whether it was taken.
+fn unsure_notice(e: &PackError, what: &str) -> Notice {
+    Notice { text: format!("No clear answer came from the server, so {what} may or may not be published. Try again in a minute."), retry: true, ..notice_for(e) }
 }
 
 impl Workspace {
@@ -362,13 +739,18 @@ impl Workspace {
             d.step = Step::Details;
             d.check = None;
             d.notice = None;
-            d.busy = false;
+            // Put aside while it was being sent: it may still be.
+            d.sending = d.sending.filter(|n| cx.try_global::<Uploads>().is_some_and(|u| u.now.contains_key(n)));
+            d.busy = d.sending.is_some();
             window.focus(&d.focus, cx);
             self.packs.publish = Some(d);
             cx.notify();
             return;
         }
         let root_title = title_of(self.lib(cx), root);
+        // The pack's title starts from the note's, without the locked notes
+        // it names; empty if the locks can't be read.
+        let first_title = locked_now(self.lib(cx)).map(|h| learning_skills_packs::shown_title_hiding(self.lib(cx), root, &h)).unwrap_or_default();
         let field = |cx: &mut Context<Self>, text: &str, lines: Option<usize>| {
             cx.new(|cx| {
                 let mut f = TextField::new(cx);
@@ -380,7 +762,7 @@ impl Workspace {
             })
         };
         let f = Fields {
-            title: field(cx, &root_title, None),
+            title: field(cx, &first_title, None),
             description: field(cx, "", Some(4)),
             exam: field(cx, "", None),
             tags: field(cx, "", None),
@@ -388,15 +770,7 @@ impl Workspace {
         };
         let mut events = Vec::new();
         for e in [&f.title, &f.description, &f.exam, &f.tags].into_iter().chain(f.author.as_ref()) {
-            events.push(cx.subscribe_in(e, window, |ws, _, ev: &TextFieldEvent, window, cx| {
-                if let Some(p) = ws.packs.publish.as_mut() {
-                    p.notice = None;
-                }
-                if *ev == TextFieldEvent::Cancel {
-                    ws.close_publish(false, window, cx);
-                }
-                cx.notify();
-            }));
+            events.push(cx.subscribe_in(e, window, Self::publish_typed));
         }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -411,12 +785,46 @@ impl Workspace {
             check: None,
             into: None,
             kept: HashSet::new(),
+            titles_shown: HashSet::new(),
             permission: false,
             busy: false,
+            sending: None,
             notice: None,
+            bad_field: None,
             focus,
             _events: events,
         });
+        cx.notify();
+    }
+
+    /// One of the sheet's fields changed.
+    fn publish_typed(&mut self, _: &Entity<TextField>, ev: &TextFieldEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.packs.publish.as_mut() {
+            p.notice = None;
+        }
+        if *ev == TextFieldEvent::Cancel {
+            self.close_publish(false, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Ask for the name on packs in the open sheet, with the saved one in
+    /// it: once saved it isn't asked, and it may have to change.
+    pub(crate) fn publish_ask_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.packs.publish.as_ref().is_none_or(|p| p.f.author.is_some()) {
+            return;
+        }
+        let name = crate::persistence::read_meta(AUTHOR_KEY).unwrap_or_default();
+        let f = cx.new(|cx| {
+            let mut f = TextField::new(cx);
+            f.set_text(&name, cx);
+            f
+        });
+        let typed = cx.subscribe_in(&f, window, Self::publish_typed);
+        if let Some(p) = self.packs.publish.as_mut() {
+            p.f.author = Some(f);
+            p._events.push(typed);
+        }
         cx.notify();
     }
 
@@ -434,7 +842,9 @@ impl Workspace {
         if !resumed {
             let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
             let tags = v.get("tags").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|t| t.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            for (f, text) in [(&p.f.title, s("title")), (&p.f.description, s("description")), (&p.f.exam, s("exam")), (&p.f.tags, tags)] {
+            // The note's own title, sent as it was: as it starts today.
+            let title = if s("title") == p.root_title { p.f.title.read(cx).text().to_string() } else { s("title") };
+            for (f, text) in [(&p.f.title, title), (&p.f.description, s("description")), (&p.f.exam, s("exam")), (&p.f.tags, tags)] {
                 f.update(cx, |f, cx| f.set_text(&text, cx));
             }
             if learning_skills_packs::SUBJECTS.contains(&s("subject").as_str()) {
@@ -464,38 +874,47 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The check on the notes and the locks as they are now.
+    fn publish_check(&mut self, cx: &mut Context<Self>) -> Option<Result<(Checked, Built), Notice>> {
+        self.save_current(cx);
+        let p = self.packs.publish.as_ref()?;
+        Some(p.meta(cx).map_err(Notice::plain).and_then(|meta| check_now(self.lib(cx), p.root, meta, &p.titles_shown)))
+    }
+
     /// Details → the check: built and scanned, nothing sent.
     fn publish_continue(&mut self, cx: &mut Context<Self>) {
-        self.save_current(cx);
-        let Some(p) = self.packs.publish.as_ref() else { return };
-        let r = p.meta(cx).and_then(|meta| check_now(self.lib(cx), p.root, meta));
-        let Some(p) = self.packs.publish.as_mut() else { return };
-        match r {
-            Ok(c) => {
-                p.check = Some(c);
-                p.step = Step::Check;
-                p.notice = None;
+        self.publish_recheck(cx);
+        if let Some(p) = self.packs.publish.as_mut().filter(|p| p.notice.is_none()) {
+            p.step = Step::Check;
+        }
+    }
+
+    /// Check again, after taking something out or an answer changed.
+    fn publish_recheck(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.publish_check(cx) else { return };
+        if let Some(p) = self.packs.publish.as_mut() {
+            match r {
+                Ok((c, _)) => {
+                    p.check = Some(c);
+                    p.notice = None;
+                    p.bad_field = None;
+                }
+                Err(n) => p.notice = Some(n),
             }
-            Err(e) => p.notice = Some(Notice { text: e, retry: false, sign_in: false, details: None }),
         }
         cx.notify();
     }
 
-    /// Check again, after taking something out.
-    fn publish_recheck(&mut self, cx: &mut Context<Self>) {
-        self.save_current(cx);
-        let Some(p) = self.packs.publish.as_ref() else { return };
-        let r = p.meta(cx).and_then(|meta| check_now(self.lib(cx), p.root, meta));
-        if let Some(p) = self.packs.publish.as_mut() {
-            match r {
-                Ok(c) => {
-                    p.check = Some(c);
-                    p.notice = None;
-                }
-                Err(e) => p.notice = Some(Notice { text: e, retry: false, sign_in: false, details: None }),
-            }
+    /// The title of `doc`, locked from AI and outside the pack, may show
+    /// in the links to it, or not after all: the pack is built again.
+    fn publish_show_title(&mut self, doc: DocId, show: bool, cx: &mut Context<Self>) {
+        let Some(p) = self.packs.publish.as_mut().filter(|p| !p.busy) else { return };
+        if show {
+            p.titles_shown.insert(doc);
+        } else {
+            p.titles_shown.remove(&doc);
         }
-        cx.notify();
+        self.publish_recheck(cx);
     }
 
     /// Show: the note, the sheet put aside with what was typed.
@@ -515,51 +934,64 @@ impl Workspace {
         if !ready {
             return;
         }
-        self.save_current(cx);
-        let Some(p) = self.packs.publish.as_ref() else { return };
-        let built = p.meta(cx).and_then(|meta| {
-            let notes = subtree(self.lib(cx), p.root).len();
-            learning_skills_packs::build(self.lib(cx), p.root, &crate::persistence::assets_dir(), meta).map_err(|e| build_failed(&e, notes))
-        });
-        let built = match built {
-            Ok(b) => b,
-            Err(e) => {
-                if let Some(p) = self.packs.publish.as_mut() {
-                    p.notice = Some(Notice { text: e, retry: false, sign_in: false, details: None });
+        let Some(r) = self.publish_check(cx) else { return };
+        let Some(p) = self.packs.publish.as_mut() else { return };
+        // Its sheet was closed while it was sent, and opened again: a
+        // second one would be another pack, or race the first.
+        if sending(p.root, cx) {
+            p.notice = Some(Notice { retry: true, ..Notice::plain("These notes are still being published. Wait for that to finish, then try again.") });
+            cx.notify();
+            return;
+        }
+        let (built, locked) = match r {
+            Ok((now, built)) => {
+                let same = p.check.as_ref().is_some_and(|c| c.same_as(&now));
+                let locked = now.locked.clone();
+                p.check = Some(now);
+                if !same {
+                    p.notice = Some(Notice::plain("Your notes changed since the check. Look again, then publish."));
+                    cx.notify();
+                    return;
                 }
+                (built, locked)
+            }
+            Err(n) => {
+                p.notice = Some(n);
                 cx.notify();
                 return;
             }
         };
-        let checked = p.check.as_ref().map(|c| c.hash.clone());
-        if checked.as_deref() != Some(built.pack.manifest.sha256.as_str()) {
-            self.publish_recheck(cx);
-            if let Some(p) = self.packs.publish.as_mut() {
-                p.notice = Some(Notice { text: "Your notes changed since the check. Look again, then publish.".into(), retry: false, sign_in: false, details: None });
-            }
-            cx.notify();
-            return;
-        }
         let zip = match built.pack.to_zip() {
             Ok(z) => z,
             Err(e) => {
-                if let Some(p) = self.packs.publish.as_mut() {
-                    p.notice = Some(Notice { text: format!("That can't be published: {e}."), retry: false, sign_in: false, details: None });
-                }
+                p.notice = Some(Notice::plain(format!("That can't be published: {e}.")));
                 cx.notify();
                 return;
             }
         };
         let sha = built.pack.manifest.sha256.clone();
-        let notes = built.pack.manifest.notes.len();
+        // Which notes went: they may move, or be locked, while it's sent.
+        let root = p.root;
         let into = p.into.clone();
-        if let Some(p) = self.packs.publish.as_mut() {
-            p.busy = true;
-            p.notice = None;
-        }
+        let named = p.f.author.is_some();
+        let uploads = cx.default_global::<Uploads>();
+        uploads.count += 1;
+        let n = uploads.count;
+        p.sending = Some(n);
+        p.busy = true;
+        p.notice = None;
         cx.notify();
         // Its SVGs by the helper (2c), here off the main thread, before
         // anything is sent; the server checks them again.
+        let lib = self.lib(cx);
+        let notes = subtree(lib, root);
+        let slugs: Vec<String> = notes.iter().filter_map(|&id| lib.slug(id).map(str::to_string)).collect();
+        let meta = built.pack.manifest.meta.clone();
+        // Before it goes: the app may quit first, with the pack online all
+        // the same.
+        let key = remember_unsure(root, &slugs, &meta.title, &sha, into.as_deref());
+        let update = into.is_some();
+        cx.default_global::<Uploads>().now.insert(n, Sending { key: key.clone(), root, notes, locked, meta: meta.clone(), update });
         let (pack, svgs) = (built.pack, crate::svg::PackSvgs(crate::svg::pictures()));
         cx.spawn_in(window, async move |this, cx| {
             let r = cx
@@ -570,48 +1002,166 @@ impl Workspace {
                     b.packs.publish(&token, into.as_deref(), &zip, &sha)
                 })
                 .await;
-            let _ = this.update_in(cx, |ws, window, cx| ws.publish_done(r, notes, window, cx));
+            let unsure = matches!(r, Err(PackError::NoAnswer | PackError::BadAnswer(_)));
+            if !unsure {
+                // Taken, every try at the same pack was this one, and an
+                // earlier update of it isn't its latest version.
+                forget_unsure(|k, v| {
+                    let is = |field: &str, what: &str| v.get(field).and_then(|s| s.as_str()) == Some(what);
+                    k == key || r.as_ref().is_ok_and(|p| is("sha256", &p.sha256) || is("into", &p.id))
+                });
+            }
+            // Which notes it came from, and what was sent, whether or not
+            // its sheet, or the window, is still open: for the notice after
+            // a lock, and My packs' Publish an update….
+            if let Ok(published) = &r {
+                let notes = if update { slugs } else { with_recorded(&published.id, slugs) };
+                remember_published(&published.id, root, &notes, &meta);
+                if named {
+                    crate::persistence::write_meta(AUTHOR_KEY, &meta.author);
+                }
+            }
+            let mut r = Some(r);
+            let here = this.update_in(cx, |ws, window, cx| {
+                if let Some(r) = r.take() {
+                    ws.publish_done(n, r, unsure, window, cx);
+                }
+            });
+            // Its window was closed: another one says it.
+            if here.is_err() {
+                AsyncApp::update(cx, |cx| {
+                    crate::shared::for_other_windows(cx, this.entity_id(), |ws, window, cx| {
+                        if let Some(r) = r.take() {
+                            ws.publish_done(n, r, unsure, window, cx);
+                        }
+                    });
+                    cx.default_global::<Uploads>().now.remove(&n);
+                });
+            }
         })
         .detach();
     }
 
-    fn publish_done(&mut self, r: Result<Published, PackError>, notes: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.packs.publish.as_mut() else { return };
-        p.busy = false;
+    /// Upload `n` is over. Its own sheet closes, or says why not; closed
+    /// by then, or put aside, it's said without it. `unsure`: sent, and
+    /// nothing says whether it was taken.
+    fn publish_done(&mut self, n: u64, r: Result<Published, PackError>, unsure: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sent) = cx.default_global::<Uploads>().now.remove(&n) else { return };
+        let its = |p: &Option<PublishSheet>| p.as_ref().is_some_and(|p| p.sending == Some(n));
+        let title = sent.meta.title.trim().to_string();
         match r {
             Ok(published) => {
-                if let Some(a) = &p.f.author {
-                    let name = read(a, cx);
-                    crate::persistence::write_meta(AUTHOR_KEY, &name);
+                // Said on the card in its sheet's place; the counts as the
+                // sheet had them.
+                let card = self.packs.publish.as_ref().filter(|p| published.held && p.sending == Some(n)).map(|p| {
+                    p.check.as_ref().map(|c| format!("{} \u{b7} {}", plural(c.notes.len(), "note"), plural(c.pictures, "picture"))).unwrap_or_default()
+                });
+                if its(&self.packs.publish_draft) {
+                    self.packs.publish_draft = None;
                 }
-                // Which notes it came from, and what was sent: My packs'
-                // Publish an update… starts from them.
-                if let Ok(meta) = p.meta(cx) {
-                    remember_published(&published.id, p.root, &meta);
+                if its(&self.packs.publish) {
+                    self.close_publish(false, window, cx);
                 }
-                let title = p.f.title.read(cx).text().trim().to_string();
-                let update = p.into.is_some();
-                self.packs.publish_draft = None;
-                self.close_publish(false, window, cx);
-                if update {
+                if let Some(counts) = card {
+                    self.open_held(title.clone(), counts, published.up, published.mailed, window, cx);
+                } else if published.held {
+                    show_toast(self, String::new(), format!("\u{201C}{title}\u{201D}"), " is waiting for a check.".into(), cx);
+                } else if sent.update {
                     show_toast(self, format!("Published version {} of ", published.version), format!("\u{201C}{title}\u{201D}"), ".".into(), cx);
                 } else {
-                    show_toast(self, "Published ".into(), format!("\u{201C}{title}\u{201D}"), format!(". {}.", plural(notes, "note")), cx);
+                    show_toast(self, "Published ".into(), format!("\u{201C}{title}\u{201D}"), format!(". {}.", plural(sent.notes.len(), "note")), cx);
+                }
+                if !sent.update {
+                    // Another sheet for the same notes, in any window, would
+                    // make them a second pack.
+                    let (root, id) = (sent.root, published.id.clone());
+                    self.publish_becomes_update(root, &id, &title, cx);
+                    let me = cx.entity_id();
+                    crate::shared::for_other_windows(cx, me, |ws, _, cx| ws.publish_becomes_update(root, &id, &title, cx));
+                }
+                if let Some(words) = locked_meanwhile(self.lib(cx), &sent, &title, false) {
+                    let page = backend(cx).and_then(|b| b.server).map(|s| crate::packs_mine::page_url(&s, &published.id));
+                    self.editor.update(cx, |ed, cx| ed.queue_notice_with_page(words, page, cx));
                 }
             }
             Err(e) => {
                 if e == PackError::SignedOut {
                     // The token was refused: forget it here, so Sign in… works.
-                    if let Some(b) = backend(cx) {
-                        let _ = b.tokens.clear();
-                    }
-                    crate::packs_ui::set_account(AccountState::SignedOut, cx);
+                    crate::account_sync::forget_sign_in(cx);
                 }
-                p.notice = Some(notice_for(&e));
+                let notice = if unsure { unsure_notice(&e, "this") } else { notice_for(&e) };
+                let word = match &e {
+                    PackError::Word { field, .. } => Some(field.clone()),
+                    _ => None,
+                };
+                if let Some(d) = self.packs.publish_draft.as_mut().filter(|d| d.sending == Some(n)) {
+                    d.sending = None;
+                    d.busy = false;
+                    d.back_to(word.clone());
+                }
+                if word.as_deref() == Some("author") && its(&self.packs.publish) {
+                    self.publish_ask_name(window, cx);
+                }
+                match self.packs.publish.as_mut().filter(|p| p.sending == Some(n)) {
+                    Some(p) => {
+                        p.sending = None;
+                        p.busy = false;
+                        p.back_to(word);
+                        p.notice = Some(notice);
+                    }
+                    None => {
+                        let words = if unsure {
+                            unsure_notice(&e, &format!("\u{201C}{title}\u{201D}")).text
+                        } else {
+                            format!("\u{201C}{title}\u{201D} wasn\u{2019}t published. {}", notice.text)
+                        };
+                        self.editor.update(cx, |ed, cx| match notice.details {
+                            Some(d) => ed.show_notice_with_details(words, d, cx),
+                            None => ed.queue_notice_with_page(words, None, cx),
+                        });
+                    }
+                }
+                if let Some(words) = locked_meanwhile(self.lib(cx), &sent, &title, true).filter(|_| unsure) {
+                    self.editor.update(cx, |ed, cx| ed.queue_notice_with_page(words, None, cx));
+                }
                 cx.notify();
             }
         }
     }
+}
+
+impl Workspace {
+    /// A sheet for the notes under `root`, open or put aside, as a new
+    /// pack: they were just published as pack `id`, so it updates that.
+    pub(crate) fn publish_becomes_update(&mut self, root: DocId, id: &str, title: &str, cx: &mut Context<Self>) {
+        for p in [&mut self.packs.publish, &mut self.packs.publish_draft].into_iter().flatten().filter(|p| p.root == root && p.into.is_none()) {
+            p.into = Some(id.to_string());
+            p.notice = Some(Notice::plain(format!("These notes were just published as \u{201C}{title}\u{201D}. Publishing now updates that pack.")));
+        }
+        cx.notify();
+    }
+}
+
+/// What to say of the notes in `sent` that were locked from AI, here or
+/// by a sync, while it was being sent: too late to keep them out.
+/// `unsure`: it may not be online.
+fn locked_meanwhile(lib: &Library, sent: &Sending, title: &str, unsure: bool) -> Option<String> {
+    let Ok(locked) = locked_now(lib) else {
+        return Some(format!("Couldn\u{2019}t check whether a note in \u{201C}{title}\u{201D} was locked from AI while it was being published."));
+    };
+    let late: Vec<DocId> = sent.notes.iter().copied().filter(|id| locked.notes.contains(id) && !sent.locked.contains(id) && lib.contains(*id)).collect();
+    let first = title_of(lib, *late.first()?);
+    let (who, them) = match late.len() - 1 {
+        0 => (format!("\u{201C}{first}\u{201D} was locked"), "it"),
+        n => (format!("\u{201C}{first}\u{201D} and {} were locked", if n == 1 { "another note".into() } else { format!("{n} more notes") }), "them"),
+    };
+    if unsure && sent.update {
+        return Some(format!("{who} while \u{201C}{title}\u{201D} was being updated. The new version may be online with {them} in it."));
+    }
+    if unsure {
+        return Some(format!("{who} while \u{201C}{title}\u{201D} was being published. The pack may be online with {them} in it: My Packs shows whether it is."));
+    }
+    Some(format!("{who} while \u{201C}{title}\u{201D} was being published; locking doesn\u{2019}t take {them} out of the pack."))
 }
 
 impl crate::packs_ui::PacksState {
@@ -647,6 +1197,9 @@ impl crate::packs_ui::PacksState {
     pub fn publish_update_of(&self) -> Option<String> {
         self.publish.as_ref()?.into.clone()
     }
+    pub fn publish_bad_field(&self) -> Option<String> {
+        self.publish.as_ref()?.bad_field.clone()
+    }
     pub fn publish_notice(&self) -> Option<String> {
         self.publish.as_ref()?.notice.as_ref().map(|n| n.text.clone())
     }
@@ -656,16 +1209,29 @@ impl crate::packs_ui::PacksState {
         let pick = |b: bool| c.findings.iter().filter(|f| f.block == b).map(|f| f.label.clone()).collect();
         (pick(true), pick(false))
     }
+    /// The links to locked notes asked about, and whether each shows.
+    pub fn publish_locked_links(&self) -> Vec<(String, bool)> {
+        self.publish.as_ref().and_then(|p| p.check.as_ref()).map(|c| c.locked_links.iter().map(|l| (locked_link_words(l), l.shown)).collect()).unwrap_or_default()
+    }
+    pub fn publish_links_out(&self) -> Vec<String> {
+        self.publish.as_ref().and_then(|p| p.check.as_ref()).map(|c| c.links_out.clone()).unwrap_or_default()
+    }
+    pub fn publish_not_included(&self) -> Option<String> {
+        self.publish.as_ref()?.check.as_ref()?.not_included.clone()
+    }
+    pub fn publish_details(&self) -> Option<String> {
+        self.publish.as_ref()?.notice.as_ref()?.details.clone()
+    }
 }
 
 /// The row menu's Publish…: off, with the reason, until packs are online.
 pub fn row_menu_item(id: DocId, close: fn(&mut Workspace, &mut Window, &mut Context<Workspace>), cx: &mut Context<Workspace>) -> AnyElement {
     use crate::design::menu::MenuItem;
     if !backend(cx).is_some_and(|b| b.server.is_some()) {
-        return MenuItem::new("row-menu-publish", "Publish\u{2026}").icon("upload").hint("Packs aren\u{2019}t online yet").disabled(true).into_any_element();
+        return MenuItem::new("row-menu-publish", "Publish\u{2026}").icon("cloud-upload").hint("Packs aren\u{2019}t online yet").disabled(true).into_any_element();
     }
     MenuItem::new("row-menu-publish", "Publish\u{2026}")
-        .icon("upload")
+        .icon("cloud-upload")
         .on_click(cx.listener(move |ws, _, window, cx| {
             close(ws, window, cx);
             ws.open_publish(id, window, cx);
@@ -683,7 +1249,8 @@ fn heading(s: impl Into<SharedString>) -> Div {
     div().text_size(px(shape::ui_text())).font_weight(FontWeight::SEMIBOLD).child(s.into())
 }
 
-fn boxed(id: &'static str, f: &Entity<TextField>) -> Stateful<Div> {
+/// `bad`: marked, with the notice saying why.
+fn boxed(id: &'static str, f: &Entity<TextField>, bad: bool) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -692,7 +1259,7 @@ fn boxed(id: &'static str, f: &Entity<TextField>) -> Stateful<Div> {
         .rounded(px(shape::radius()))
         .bg(color::field())
         .border_1()
-        .border_color(color::field_edge(color::border()))
+        .border_color(if bad { color::destructive() } else { color::field_edge(color::border()) })
         .text_size(px(shape::ui_text()))
         .flex()
         .child(f.clone())
@@ -736,19 +1303,20 @@ fn subject_name(s: &str) -> String {
 fn render_details(p: &PublishSheet, cx: &mut Context<Workspace>) -> Div {
     let subjects = learning_skills_engine::pack_subjects();
     let licences = learning_skills_engine::pack_licences();
+    let bad = |field: &str| p.bad_field.as_deref() == Some(field);
     let count = p.f.description.read(cx).text().chars().count();
     div()
         .flex()
         .flex_col()
         .gap(px(12.))
-        .child(div().flex().flex_col().gap(px(4.)).child(label("Title")).child(boxed("publish-title", &p.f.title)))
+        .child(div().flex().flex_col().gap(px(4.)).child(label("Title")).child(boxed("publish-title", &p.f.title, bad("title"))))
         .child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .child(label("Description"))
-                .child(boxed("publish-description", &p.f.description))
+                .child(boxed("publish-description", &p.f.description, bad("description")))
                 .child(label(format!("{count} / {}", learning_skills_packs::MAX_DESCRIPTION)).text_right()),
         )
         .child(
@@ -767,8 +1335,8 @@ fn render_details(p: &PublishSheet, cx: &mut Context<Workspace>) -> Div {
             div()
                 .flex()
                 .gap(px(12.))
-                .child(div().flex_1().flex().flex_col().gap(px(4.)).child(label("Exam (if any)")).child(boxed("publish-exam", &p.f.exam)))
-                .child(div().flex_1().flex().flex_col().gap(px(4.)).child(label("Tags, with commas (up to 5)")).child(boxed("publish-tags", &p.f.tags))),
+                .child(div().flex_1().flex().flex_col().gap(px(4.)).child(label("Exam (if any)")).child(boxed("publish-exam", &p.f.exam, bad("exam"))))
+                .child(div().flex_1().flex().flex_col().gap(px(4.)).child(label("Tags, with commas (up to 5)")).child(boxed("publish-tags", &p.f.tags, bad("tags")))),
         )
         .child(
             div().flex().flex_col().gap(px(4.)).child(label("Language")).child(div().flex().flex_wrap().gap(px(6.)).children(LANGUAGES.iter().map(|&(code, name)| {
@@ -822,10 +1390,38 @@ fn render_details(p: &PublishSheet, cx: &mut Context<Workspace>) -> Div {
                     .border_color(color::border())
                     .flex()
                     .gap(px(12.))
-                    .child(div().w(px(240.)).flex().flex_col().gap(px(4.)).child(label("Your name on packs (first time only)")).child(boxed("publish-author", a)))
+                    .child(div().w(px(240.)).flex().flex_col().gap(px(4.)).child(label(if p.into.is_some() { "Your name on packs" } else { "Your name on packs (first time only)" })).child(boxed("publish-author", a, bad("author"))))
                     .child(label("Shown on every pack you publish. Your email never is.").pt(px(18.))),
             )
         })
+        .child(label("People can see which packs come from the same author.").debug_selector(|| "publish-same-author".into()))
+}
+
+/// What the check asks about a link to a locked note outside the pack.
+fn locked_link_words(l: &LockedLink) -> String {
+    format!("A link to \u{201C}{}\u{201D}, a note locked from AI. Show its title in the pack?", l.title)
+}
+
+/// A locked note linked to from the pack: hidden until the author says
+/// its title may show, and hidden again with Undo.
+fn render_locked_link(i: usize, l: &LockedLink, cx: &mut Context<Workspace>) -> Div {
+    let doc = l.doc;
+    let row = div().flex().items_start().gap(px(8.)).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().text_size(px(shape::ui_text())).when(l.shown, |d| d.text_color(color::muted_foreground())).child(locked_link_words(l)))
+            .when(!l.shown, |d| d.child(label(format!("It shows as \u{201C}{}\u{201D}.", learning_skills_packs::HIDDEN_LINK)))),
+    );
+    if l.shown {
+        row.child(div().text_size(px(shape::ui_caption())).child("\u{2713} Shown"))
+            .child(link(format!("publish-hide-title-{i}"), "Undo").on_click(cx.listener(move |ws, _, _, cx| ws.publish_show_title(doc, false, cx))))
+    } else {
+        row.child(small_button(format!("publish-show-title-{i}"), "Show title").on_click(cx.listener(move |ws, _, _, cx| ws.publish_show_title(doc, true, cx))))
+    }
 }
 
 fn render_check(p: &PublishSheet, c: &Checked, cx: &mut Context<Workspace>) -> Div {
@@ -878,6 +1474,7 @@ fn render_check(p: &PublishSheet, c: &Checked, cx: &mut Context<Workspace>) -> D
     let warns: Vec<(usize, &Shown)> = c.findings.iter().filter(|f| !f.block).enumerate().collect();
     let block_els: Vec<Stateful<Div>> = blocks.iter().map(|(i, f)| finding(*i, f, false, cx)).collect();
     let warn_els: Vec<Stateful<Div>> = warns.iter().map(|(i, f)| finding(*i, f, p.kept.contains(&f.id), cx)).collect();
+    let locked_links: Vec<Div> = c.locked_links.iter().enumerate().map(|(i, l)| render_locked_link(i, l, cx)).collect();
     div()
         .flex()
         .flex_col()
@@ -911,6 +1508,9 @@ fn render_check(p: &PublishSheet, c: &Checked, cx: &mut Context<Workspace>) -> D
                     .child(heading(format!("{} point outside this pack. They\u{2019}ll show as plain text.", plural(c.links_out.len(), "link"))))
                     .child(div().text_size(px(shape::ui_text())).child(c.links_out.join(" \u{b7} "))),
             )
+        })
+        .when(!locked_links.is_empty(), |d| {
+            d.child(div().p(px(10.)).rounded(px(shape::radius())).bg(color::muted()).flex().flex_col().gap(px(8.)).children(locked_links))
         })
         .when(!block_els.is_empty(), |d| {
             d.child(
@@ -1014,7 +1614,8 @@ pub fn render_sheet(ws: &Workspace, window: &mut Window, cx: &mut Context<Worksp
     let counts = p.check.as_ref().map(|c| format!("{} \u{b7} {}", plural(c.notes.len(), "note"), plural(c.pictures, "picture")));
     let fingerprint = p.check.as_ref().map(|c| format!("Fingerprint  {}", c.hash.chars().take(16).collect::<Vec<_>>().chunks(4).map(|g| g.iter().collect::<String>()).collect::<Vec<_>>().join(" ")));
     let notice = p.notice.as_ref().map(|n| (n.text.clone(), n.retry, n.sign_in, n.details.clone())).or_else(|| {
-        (p.step == Step::Check && !signed_in).then(|| ("Sign in to publish. Finding and downloading packs works without an account.".to_string(), false, true, None))
+        let more = if crate::packs_ui::find_packs_on(cx) { " Finding and downloading packs works without an account." } else { "" };
+        (p.step == Step::Check && !signed_in).then(|| (format!("Sign in to publish.{more}"), false, true, None))
     });
     let go_label = match (&p.check, p.busy) {
         (_, true) => "Publishing\u{2026}".to_string(),

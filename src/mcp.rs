@@ -16,6 +16,14 @@ use learning_skills_engine::keep_ids;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
+#[path = "mcp_known.rs"]
+pub(crate) mod known;
+#[path = "mcp_reads.rs"]
+mod reads;
+#[path = "mcp_same.rs"]
+mod same;
+pub(crate) use reads::{KEPT_NEW_RECORDING, NEW_RECORDING_STAYS};
+
 pub fn run() -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
@@ -91,7 +99,7 @@ fn initialize_result() -> Value {
         "serverInfo": {
             // The visible name; the server's key in mcp.json stays
             // "learning-skills-app" (Claude Code's tool names start with it).
-            "name": "Robora",
+            "name": "Limaci",
             "version": env!("CARGO_PKG_VERSION"),
         }
     })
@@ -101,14 +109,18 @@ fn initialize_result() -> Value {
 /// `view_image`. `read_attachment` is there: its text reaches the model,
 /// and a picture in its answer is said in words (`dispatch_pub`).
 pub fn tool_specs_pub() -> Vec<Value> {
-    tool_specs().into_iter().filter(|t| t["name"] != "view_image").collect()
+    crate::ai_tools::offered(tool_specs()).into_iter().filter(|t| t["name"] != "view_image").collect()
 }
 
 /// A tool call for a text-only model: the reply's text parts.
 /// Called on Ollama's own thread, never the app's main thread: in the
 /// app it waits for the app to apply the call.
 pub fn dispatch_pub(name: &str, args: &Value) -> Result<String, String> {
-    let parts = crate::mcp_bridge::in_app(name, args).unwrap_or_else(|| crate::mcp_bridge::route(name, args))?;
+    let mut parts = crate::mcp_bridge::in_app(name, args).unwrap_or_else(|| crate::mcp_bridge::route(name, args))?;
+    // It chose this one by its words; that it can't see it needs no saying.
+    if name == crate::web_finds::ADD {
+        parts.retain(|p| p["type"] != "image");
+    }
     Ok(text_only(&parts))
 }
 
@@ -144,7 +156,7 @@ pub(crate) fn answer(name: &str, args: &Value) -> Value {
 /// permission question while web search is on (`web_pages`; Claude Code
 /// keeps that one from the model).
 pub(crate) fn listed() -> Vec<Value> {
-    let mut tools = tool_specs();
+    let mut tools = crate::ai_tools::offered(tool_specs());
     if crate::web_pages::on_in_file() {
         tools.push(json!({
             "name": crate::web_pages::TOOL,
@@ -163,13 +175,13 @@ fn tool_specs() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "parent": { "type": "string", "description": "id (numeric string) or slug" }
+                    "parent": { "type": "string", "description": "id (numeric string) or slug; id:5 or slug:5 when a number could be either" }
                 }
             }
         }),
         json!({
             "name": "read_note",
-            "description": "Read a note's title + body as markdown. Accepts id or slug. Pictures in it are listed under `images`; to look at them, call view_image. With `blocks: true`, the body comes as its blocks, each with its id and markdown, for a small edit with insert_after_block or replace_block.",
+            "description": "Read a note's title + body as markdown. Accepts id or slug. A slug can be a number that is another note's id: a tool then does nothing and says which notes it could be; say id:5 or slug:5 (a link [[5]] means slug:5). Pictures in it are listed under `images`; to look at them, call view_image. With `blocks: true`, the body comes as its blocks, each with its id and markdown, for a small edit with insert_after_block or replace_block.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -210,7 +222,7 @@ fn tool_specs() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "id_or_slug": { "type": "string" },
-                    "block": { "type": "integer", "description": "the id of the block to insert after" },
+                    "block": { "type": "string", "description": "the id of the block to insert after" },
                     "markdown": { "type": "string" }
                 },
                 "required": ["id_or_slug", "block", "markdown"]
@@ -223,7 +235,7 @@ fn tool_specs() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "id_or_slug": { "type": "string" },
-                    "block": { "type": "integer", "description": "the id of the block to replace" },
+                    "block": { "type": "string", "description": "the id of the block to replace" },
                     "markdown": { "type": "string" }
                 },
                 "required": ["id_or_slug", "block", "markdown"]
@@ -237,7 +249,7 @@ fn tool_specs() -> Vec<Value> {
                 "properties": {
                     "title": { "type": "string" },
                     "parent": { "type": "string", "description": "parent id or slug; omit for top-level" },
-                    "markdown": { "type": "string", "description": "optional initial body" }
+                    "markdown": { "type": "string", "description": "the note's text; without it the note has only its title" }
                 },
                 "required": ["title"]
             }
@@ -288,7 +300,7 @@ fn tool_specs() -> Vec<Value> {
                 "properties": {
                     "note": { "type": "string", "description": "id or slug of the note" },
                     "svg": { "type": "string", "description": "the SVG document, <svg ...>...</svg>, at most 2 MB" },
-                    "after_block": { "type": "integer", "description": "put it after this block id; omit for the end of the note" },
+                    "after_block": { "type": "string", "description": "put it after this block id; omit for the end of the note" },
                     "width": { "type": "number", "description": "shown width in points; omit for the drawing's own width (at most the column)" },
                     "caption": { "type": "string", "description": "a line of text under the picture" }
                 },
@@ -296,8 +308,32 @@ fn tool_specs() -> Vec<Value> {
             }
         }),
         json!({
+            "name": crate::web_finds::FIND,
+            "description": "Look for free pictures on Wikimedia Commons (maps, paintings, photos, diagrams) for a note. Use it when the user asks for a picture, or when a real picture explains what a note is about better than words or a drawing. Gives titles, descriptions, makers and licences, not the pictures themselves; then put the one that fits in the note with add_web_picture. Search with two to five plain words for what the picture shows, in English for the most results; never a sentence, and nothing private from the notes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "what the picture shows, in a few words, at most 100 characters" }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": crate::web_finds::ADD,
+            "description": "Put a picture that find_pictures found into a note. The app downloads it, saves it in the note and writes a line under it with its maker, its licence and a link to the source; leave that line there, and don't write one yourself. Only a `picture` that find_pictures gave works, never an address.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note": { "type": "string", "description": "id or slug of the note" },
+                    "picture": { "type": "string", "description": "the `picture` of one find_pictures gave" },
+                    "after_block": { "type": "string", "description": "put it after this block id; omit for the end of the note" }
+                },
+                "required": ["note", "picture"]
+            }
+        }),
+        json!({
             "name": "add_page",
-            "description": "Make a small interactive web page and put a link to it in a note; the user clicks the link and it opens in a window of the app. Use it when seeing or trying something explains an idea better than words (an animation, a simulation, something to drag or to practise with); for a still picture use add_svg, for text the note itself. The page is one complete HTML document with its CSS and JavaScript inline. It has no internet: no outside scripts, libraries, images or requests (only Google Fonts; pictures as inline SVG, canvas or data: URLs), and no alert, confirm, prompt, eval or form submission: show answers in the page. It can't see the notes or this chat, so put what it needs in it. Keep what the user types with localStorage: it's there the next time. It can ask Claude one thing at a time, after the app has asked the user: `const s = await window.claude.use('sample'); const v = await s.json('a question that says which JSON to answer with');` (plain text only; it throws {code}, 'not_granted' when the user says no, so the page must still work without). Keep it to one idea, readable in a window from 420 to 1160 points wide. A page can't be changed afterwards: make a new one.",
+            "description": "Make an interactive web page and put a link to it in a note; the user clicks the link and it opens in a window of the app. Use it when seeing or trying something explains an idea better than words (an animation, a simulation, something to drag or to practise with); for a still picture use add_svg, for text the note itself. The page is one complete HTML document with its CSS and JavaScript inline. It has no internet: no outside scripts, libraries, images or requests (pictures as inline SVG, canvas or data: URLs), and no alert, confirm, prompt, eval or form submission: show answers in the page. Six fonts are there by name, with no link or @import: Inter (plain), Lora (serif), Playfair Display (serif titles), Nunito (rounded), Caveat (handwritten) and JetBrains Mono (code); end every font-family with a generic one. It can't see the notes or this chat, so put what it needs in it. Keep what the user types with localStorage: it's there the next time. It can ask Claude one thing at a time, after the app has asked the user: `const s = await window.claude.use('sample'); const v = await s.json('a question that says which JSON to answer with');` (plain text only; it throws {code}, 'not_granted' when the user says no, so the page must still work without). Keep it to one idea, readable in a window from 420 to 1160 points wide. A page can't be changed afterwards: make a new one.\n\nMake the page look made for this one topic, by a careful designer.\n- Picture first: the thing to see or try is large and fills about half of the first view, with its controls right beside or under it. A short title that says what to learn, one line of text, no more before the picture.\n- Draw the real subject (a clock with hands, a leaf, a street), with labels in place. Don't use plain boxes to stand for it.\n- Colours: two or three that belong to the subject, in large areas, and one strong one only for what to look at or press. No purple gradients, no page of white bordered cards, no emoji as icons.\n- Letters: a title font that fits the subject, 32 to 48 px; text 16 to 18 px, nothing under 13 px.\n- Light and dark: keep every colour in a CSS variable on :root and give a second set in @media (prefers-color-scheme: dark). Text must be easy to read in both.\n- Something to do: every press or drag changes the picture at once, and a wrong answer says why. Start with a real example already showing, never an empty page.\n- Movement only when it explains something, started by the user, and off with prefers-reduced-motion.\n- Buttons at least 44 px high, usable with the keyboard, with a visible focus ring.\n- No large empty areas at 1160 by 820, and nothing cut off or overlapping at 420 wide.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -311,7 +347,7 @@ fn tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "search",
-            "description": "Grep over note titles and bodies. Case-insensitive substring match. Each hit brings up to 3 of its matching blocks, with their ids, for a small edit with insert_after_block or replace_block (a long block comes cut: read it with read_note).",
+            "description": "Grep over note titles and bodies. Case-insensitive substring match, best match first. Each hit brings up to 3 of its matching blocks, with their ids, for a small edit with insert_after_block or replace_block (a long block comes cut: read it with read_note).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -319,6 +355,32 @@ fn tool_specs() -> Vec<Value> {
                     "limit": { "type": "integer", "default": 20 }
                 },
                 "required": ["query"]
+            }
+        }),
+        json!({
+            "name": crate::practice_history::TOOL,
+            "description": crate::practice_history::DESCRIPTION,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "note": { "type": "string", "description": "id or slug of the note the problems are for, usually the open one" },
+                    "links": { "type": "boolean", "description": "also the notes it links to and the ones that link to it (default false)" },
+                    "under": { "type": "boolean", "description": "only what's still open, in this note and every note under it at any depth; `links` is then ignored (default false)" }
+                },
+                "required": ["note"]
+            }
+        }),
+        json!({
+            "name": crate::past_chats::TOOL,
+            "description": crate::past_chats::DESCRIPTION,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "the words to look for; leave it out to read a chat" },
+                    "limit": { "type": "integer", "description": "chats at most (default 8, at most 20)" },
+                    "chat": { "type": "integer", "description": "read this chat: its number from a search" },
+                    "from": { "type": "integer", "description": "with `chat`: the place `n` to read from (default 1, its start)" }
+                }
             }
         }),
         json!({
@@ -349,7 +411,7 @@ fn tool_specs() -> Vec<Value> {
 /// A tool call's reply content: text for every tool, text and pictures
 /// for `view_image`.
 /// The tools there are (`tool_specs`): the bridge takes no other name.
-pub(crate) const TOOLS: &[&str] = &["list_notes", "read_note", "write_note", "append_to_note", "insert_after_block", "replace_block", "create_note", "delete_note", "search", "view_image", "add_svg", "add_page", "get_context", "list_commands", "run_command", crate::attachments::TOOL];
+pub(crate) const TOOLS: &[&str] = &["list_notes", "read_note", "write_note", "append_to_note", "insert_after_block", "replace_block", "create_note", "delete_note", "search", crate::practice_history::TOOL, "view_image", "add_svg", crate::web_finds::FIND, crate::web_finds::ADD, "add_page", crate::past_chats::TOOL, "get_context", "list_commands", "run_command", crate::attachments::TOOL];
 
 /// The tools that act on what a window shows: the app applies them with
 /// that window (`Workspace::apply_call`).
@@ -357,6 +419,9 @@ pub(crate) const WINDOW_TOOLS: &[&str] = &["get_context", "run_command"];
 
 /// `get_context` and `run_command` when the app isn't running.
 pub(crate) const NOT_OPEN: &str = "The app isn't open, so there's nothing on screen to act on.";
+
+/// `search_chats` where only the notes are at hand.
+const NOT_HERE: &str = "the past chats can't be read here";
 
 /// What a call may use besides the library: the pictures' folder, and
 /// whether web pictures not downloaded yet may be ("Load pictures from
@@ -368,7 +433,7 @@ pub(crate) struct Ctx<'a> {
 
 /// "Load pictures from the web", as it is now.
 pub(crate) fn web_ok() -> bool {
-    persistence::read_meta(crate::settings::WEB_PICTURES_KEY).as_deref() != Some("0")
+    crate::settings::web_pictures_on(persistence::read_meta(crate::settings::WEB_PICTURES_KEY).as_deref())
 }
 
 /// One tool call on `lib`, in memory: the reply's parts. Nothing is read
@@ -383,7 +448,12 @@ pub(crate) fn apply(lib: &mut Library, cx: &Ctx, access: &AiAccess, name: &str, 
         // Read in the app, off its main thread (`mcp_bridge::route_call`):
         // the files' list is the open chat's.
         crate::attachments::TOOL => Err(crate::attachments::ONLY_IN_APP.into()),
+        // Read from the file, before a call gets here (`route_call`, `direct_in`).
+        crate::past_chats::TOOL => Err(NOT_HERE.into()),
         "add_svg" => add_svg_in(lib, access, cx.assets, args),
+        crate::web_finds::ADD => add_web_picture_in(lib, access, cx.assets, args),
+        // Let through in the app only (`mcp_bridge::find_pictures`).
+        crate::web_finds::FIND => Err(crate::web_finds::ONLY_IN_APP.into()),
         "add_page" => text(add_page_in(lib, access, &pages_beside(cx.assets), args)),
         "list_notes" => text(list_notes(lib, access, args)),
         "read_note" => text(read_note(lib, access, args)),
@@ -392,6 +462,7 @@ pub(crate) fn apply(lib: &mut Library, cx: &Ctx, access: &AiAccess, name: &str, 
         "create_note" => text(create_note(lib, access, args)),
         "delete_note" => text(delete_note_in(lib, access, args)),
         "search" => text(search(lib, access, args)),
+        crate::practice_history::TOOL => text(crate::practice_history::answer(lib, access, args, crate::sidebar::local_day(persistence::now()))),
         "list_commands" => text(Ok(list_commands())),
         // Here only when no window is there to act in (the direct path).
         "get_context" | "run_command" => Err(NOT_OPEN.into()),
@@ -429,10 +500,50 @@ pub(crate) struct Plan {
 pub(crate) const WAITING: &str = "Waiting for the user to answer an earlier question; nothing was changed.";
 pub(crate) const OPEN_THE_APP: &str = "Open the app to confirm this; nothing was changed.";
 
+/// The tools that change notes, or run what may.
+const WRITING: &[&str] = &["write_note", "append_to_note", "insert_after_block", "replace_block", "create_note", "delete_note", "add_svg", crate::web_finds::ADD, "add_page", "run_command"];
+
+/// A writing tool's fields, against its own spec: one it doesn't have, or
+/// text in another shape, is refused with the right name. Else the words
+/// in it would be dropped while the answer says it worked. The value
+/// itself isn't repeated; `null` is a field left out.
+fn check_fields(name: &str, args: &Value) -> Result<(), String> {
+    if !WRITING.contains(&name) {
+        return Ok(());
+    }
+    let specs = tool_specs();
+    let Some(fields) = specs.iter().find(|t| t["name"] == name).and_then(|t| t["inputSchema"]["properties"].as_object()) else { return Ok(()) };
+    let given = match args {
+        Value::Null => return Ok(()),
+        Value::Object(m) => m,
+        _ => return Err(format!("{name}: the arguments must be an object; nothing was changed")),
+    };
+    for (key, value) in given.iter().filter(|(_, v)| !v.is_null()) {
+        let Some(field) = fields.get(key) else {
+            let its: Vec<String> = fields.keys().map(|k| format!("\u{201C}{k}\u{201D}")).collect();
+            let text = if fields.contains_key("markdown") { " The note\u{2019}s text goes in \u{201C}markdown\u{201D}." } else { "" };
+            let key: String = key.chars().take(40).collect();
+            return Err(format!("{name}: no field \u{201C}{key}\u{201D}; nothing was changed. Its fields are {}.{text} Send the call again with those.", its.join(", ")));
+        };
+        // An id may come as a number where the tool reads one.
+        let id = matches!(key.as_str(), "id_or_slug" | "note" | "block" | "after_block" | "picture") && value.is_number();
+        if field["type"] == "string" && !(value.is_string() || id) {
+            return Err(format!("{name}: \u{201C}{key}\u{201D} must be text (one string); nothing was changed. Send the call again."));
+        }
+    }
+    Ok(())
+}
+
 /// What the call `name` would do. Its own checks first (the note is
 /// there and not locked, the `recursive` rule), so no one is asked about
 /// a call that would fail.
 pub(crate) fn plan(lib: &Library, access: &AiAccess, name: &str, args: &Value) -> Result<Plan, String> {
+    check_fields(name, args)?;
+    if let Some(md) = args["markdown"].as_str().filter(|md| WRITING.contains(&name) && !md.trim().is_empty())
+        && no_text(&markdown::from_markdown(md))
+    {
+        return Err(NOTHING_IN_IT.into());
+    }
     use learning_skills_core::ai_access::{Effect, with_descendants};
     let title = |id: DocId| learning_skills_core::links::shown_title(&lib.get(id).map(|d| d.title.text.clone()).unwrap_or_default());
     let note = |key: &str| -> Result<(String, DocId), String> {
@@ -441,18 +552,26 @@ pub(crate) fn plan(lib: &Library, access: &AiAccess, name: &str, args: &Value) -
             Value::Number(n) => n.to_string(),
             _ => return Err(format!("{key} required")),
         };
-        let id = resolve_seen(lib, access, &s).ok_or_else(|| format!("no such note: {s}"))?;
+        let id = note_named(lib, access, "note", &s)?;
         Ok((s, id))
     };
     let read = Plan { effect: Effect::Read, notes: Vec::new(), question: String::new() };
     Ok(match name {
         "write_note" | "append_to_note" | "insert_after_block" | "replace_block" => {
             let (_, id) = note("id_or_slug")?;
+            if name != "write_note" && comes_to_nothing(lib, id, args["markdown"].as_str().unwrap_or_default()) {
+                return Err(NOTHING_IN_IT.into());
+            }
             Plan { effect: Effect::Edit, notes: vec![id], question: format!("Let the assistant change \u{201C}{}\u{201D}?", title(id)) }
         }
         "add_svg" => {
             let (_, id) = note("note")?;
             Plan { effect: Effect::Edit, notes: vec![id], question: format!("Let the assistant add a drawing to \u{201C}{}\u{201D}?", title(id)) }
+        }
+        crate::web_finds::ADD => {
+            let (_, id) = note("note")?;
+            let picture = crate::web_finds::ready(args)?.0.title;
+            Plan { effect: Effect::Edit, notes: vec![id], question: format!("Let the assistant add the picture \u{201C}{picture}\u{201D} from Wikimedia Commons to \u{201C}{}\u{201D}?", title(id)) }
         }
         "add_page" => {
             let (_, id) = note("note")?;
@@ -460,10 +579,10 @@ pub(crate) fn plan(lib: &Library, access: &AiAccess, name: &str, args: &Value) -
             Plan { effect: Effect::Edit, notes: vec![id], question: format!("Let the assistant add the page \u{201C}{page}\u{201D} to \u{201C}{}\u{201D}?", title(id)) }
         }
         "create_note" => {
-            let new = args["title"].as_str().unwrap_or("Untitled");
+            let new = args["title"].as_str().filter(|t| !t.trim().is_empty()).ok_or(TITLE_FIRST)?;
             match args.get("parent").and_then(Value::as_str) {
                 Some(s) => {
-                    let p = resolve_seen(lib, access, s).ok_or_else(|| format!("no such parent: {s}"))?;
+                    let p = note_named(lib, access, "parent", s)?;
                     Plan {
                         effect: Effect::Edit,
                         notes: vec![p],
@@ -502,7 +621,7 @@ pub(crate) fn plan(lib: &Library, access: &AiAccess, name: &str, args: &Value) -
             let mut notes = Vec::new();
             for a in c.args.iter().filter(|a| matches!(a.kind, crate::app::commands::Kind::Note)) {
                 if let Some(s) = cargs[a.name].as_str() {
-                    notes.push(resolve_seen(lib, access, s).ok_or_else(|| format!("no such note: {s}"))?);
+                    notes.push(note_named(lib, access, "note", s)?);
                 }
             }
             let named = |i: usize| notes.get(i).map(|&id| title(id)).unwrap_or_default();
@@ -523,7 +642,7 @@ pub(crate) fn plan(lib: &Library, access: &AiAccess, name: &str, args: &Value) -
 /// `write_note` reads it. One line keeps its outer spaces (the parser
 /// trims them), so "big " goes in mid-sentence as typed.
 pub(crate) fn ai_blocks(lib: &Library, access: &AiAccess, note: Option<DocId>, md: &str) -> Result<Vec<learning_skills_core::Block>, String> {
-    let md = restored(md)?;
+    let md = restored(lib, access, md)?;
     let mut blocks = linked_blocks(lib, access, note, &md);
     if !md.contains('\n')
         && let [b] = blocks.as_mut_slice()
@@ -565,17 +684,43 @@ pub(crate) fn real_index(lib: &Library, access: &AiAccess, parent: Option<DocId>
 
 /// `list_commands`: the commands the AI may run.
 fn list_commands() -> String {
-    let out: Vec<Value> = crate::app::commands::COMMANDS.iter().filter(|c| c.ai).map(crate::app::commands::describe).collect();
+    let off = crate::ai_tools::off().unwrap_or_default();
+    let out: Vec<Value> = crate::app::commands::COMMANDS.iter().filter(|c| c.ai && crate::ai_tools::command_offered(&off, c.id)).map(crate::app::commands::describe).collect();
     serde_json::to_string_pretty(&out).unwrap_or_default()
 }
 
 /// `apply`, checked first against the trust level and the per-note marks.
 pub(crate) fn apply_checked(lib: &mut Library, cx: &Ctx, access: &AiAccess, name: &str, args: &Value, asked: Asked) -> Result<Outcome, String> {
     let plan = plan(lib, access, name, args)?;
-    if let Some(q) = allowed(lib, access, &plan, asked)? {
+    let ask = allowed(lib, access, &plan, asked)?;
+    // Before the user is asked about it: changed since the AI read it.
+    if let Some(&id) = plan.notes.first()
+        && let Some(block) = match name {
+            "write_note" => Some(None),
+            "replace_block" => block_named(args).ok().map(Some),
+            _ => None,
+        }
+        && let Some(why) = known::refusal(id, block, &known::state(lib, access, id))
+    {
+        return Err(why.into());
+    }
+    // One that would leave the note empty, or nearly, asks as a delete does.
+    let empties = match (plan.notes.first(), args["markdown"].as_str()) {
+        (Some(&id), Some(md)) if asked != Asked::Yes => crate::emptying::after(lib, id, name, block_named(args).ok(), md).and_then(|left| crate::emptying::question(lib, id, left)),
+        _ => None,
+    };
+    if let Some(q) = empties.or(ask) {
         return Ok(Outcome::Ask(q));
     }
-    apply(lib, cx, access, name, args).map(Outcome::Done)
+    let edits = plan.effect == learning_skills_core::ai_access::Effect::Edit;
+    let was: Vec<_> = plan.notes.iter().filter(|_| edits).map(|&id| (id, known::state(lib, access, id))).collect();
+    was.iter().for_each(|(id, _)| crate::emptying::began(lib, *id));
+    let out = apply(lib, cx, access, name, args)?;
+    for (id, was) in was {
+        known::changed_by_ai(id, &was, &known::state(lib, access, id));
+        crate::emptying::changed(lib, id, asked == Asked::Yes);
+    }
+    Ok(Outcome::Done(out))
 }
 
 /// May the call planned as `plan` go ahead: yes (`None`), after asking
@@ -585,11 +730,20 @@ pub(crate) fn apply_checked(lib: &mut Library, cx: &Ctx, access: &AiAccess, name
 const HANDS_OFF: &str = " is hands-off: the assistant can read it but not change it. Ask the user to allow edits first; nothing was changed.";
 const READ_ONLY: &str = "The assistant may only read notes (Settings \u{203A} AI); nothing was changed.";
 
-/// A refusal of `allowed`, as the activity list says it; `None` for any
+/// A refusal of `allowed` (or `RECORDING_STAYS`, `NEW_RECORDING_STAYS`), as the activity list says it; `None` for any
 /// other error (a wrong argument, a missing note: not listed).
 pub(crate) fn refusal_line(error: &str) -> Option<String> {
     if error == READ_ONLY {
         return Some("Wasn\u{2019}t allowed to change notes: it may only read them".into());
+    }
+    if let Some(tool) = crate::ai_tools::refused(error) {
+        return Some(format!("Wasn\u{2019}t allowed to use {tool}: it\u{2019}s switched off"));
+    }
+    if error == RECORDING_STAYS {
+        return Some("Wasn\u{2019}t allowed to take out a recording that isn\u{2019}t finished".into());
+    }
+    if error == NEW_RECORDING_STAYS {
+        return Some("Wasn\u{2019}t allowed to take out a recording it hadn\u{2019}t read yet".into());
     }
     let title = error.strip_suffix(HANDS_OFF)?;
     Some(format!("Wasn\u{2019}t allowed to change {title}: it\u{2019}s hands-off"))
@@ -617,14 +771,18 @@ pub(crate) fn allowed(lib: &Library, access: &AiAccess, plan: &Plan, asked: Aske
 
 /// The app isn't running: the call applied to the library on disk, while
 /// this holds the database's lock exclusively (the app, starting, waits
-/// for it). If the app holds it, the app is starting and its bridge isn't
-/// up yet: nothing is done.
+/// for it), but for the pictures of `view_image`, which come after it. If
+/// the app holds it, the app is starting and its bridge isn't up yet:
+/// nothing is done.
 pub(crate) fn direct(name: &str, args: &Value) -> Result<Vec<Value>, String> {
     if name == crate::web_pages::TOOL {
         return Err(NOT_OPEN.into());
     }
     if name == crate::attachments::TOOL {
         return Err(crate::attachments::ONLY_IN_APP.into());
+    }
+    if [crate::web_finds::FIND, crate::web_finds::ADD].contains(&name) {
+        return Err(crate::web_finds::ONLY_IN_APP.into());
     }
     // Before the library's lock: the helper may take its time.
     svg_taken(name, args)?;
@@ -633,7 +791,22 @@ pub(crate) fn direct(name: &str, args: &Value) -> Result<Vec<Value>, String> {
         return Err(crate::mcp_bridge::STARTING.into());
     };
     let conn = persistence::open_at(&db).map_err(|e| format!("the library couldn't be opened: {e}; nothing was changed"))?;
-    let parts = direct_in(&conn, &Ctx { assets: &persistence::assets_dir(), web_ok: web_ok() }, name, args, persistence::now())?;
+    let assets = persistence::assets_dir();
+    let cx = Ctx { assets: &assets, web_ok: web_ok() };
+    if name == "view_image" {
+        crate::ai_tools::check_in(&conn, name)?;
+        let mut lib = persistence::read_library(&conn).map_err(|e| format!("the library couldn't be read: {e}"))?;
+        let access = crate::ai_lock::access_in(&conn)?;
+        // Its web pictures can take a minute and more to come, and the app
+        // can't open meanwhile: only the reading needs the lock.
+        drop(conn);
+        drop(_lock);
+        return match apply_checked(&mut lib, &cx, &access, name, args, Asked::No)? {
+            Outcome::Done(parts) => Ok(draw_svgs(parts)),
+            Outcome::Ask(_) => Err(OPEN_THE_APP.into()),
+        };
+    }
+    let parts = direct_in(&conn, &cx, name, args, persistence::now())?;
     // After the library's lock: the helper may take its time.
     drop(conn);
     drop(_lock);
@@ -645,6 +818,10 @@ pub(crate) fn direct(name: &str, args: &Value) -> Result<Vec<Value>, String> {
 /// library: a note made in that would take id 1 and be saved over the
 /// real note 1.
 pub(crate) fn direct_in(conn: &rusqlite::Connection, cx: &Ctx, name: &str, args: &Value, now_ts: i64) -> Result<Vec<Value>, String> {
+    crate::ai_tools::check_in(conn, name)?;
+    if name == crate::past_chats::TOOL {
+        return crate::past_chats::answer_in(conn, args).map(|t| vec![json!({ "type": "text", "text": t })]);
+    }
     let mut lib = persistence::read_library(conn).map_err(|e| format!("the library couldn't be read: {e}; nothing was changed"))?;
     let access = crate::ai_lock::access_in(conn)?;
     // One undoable action, as in the app (`ai_journal`).
@@ -688,30 +865,104 @@ pub(crate) fn direct_in(conn: &rusqlite::Connection, cx: &Ctx, name: &str, args:
     Ok(out)
 }
 
-pub(crate) fn resolve(lib: &Library, s: &str) -> Option<DocId> {
-    if let Ok(n) = s.parse::<u64>() {
-        let id = DocId(n);
-        if lib.contains(id) {
-            return Some(id);
-        }
+/// The notes `s` could name to the AI. `id:5` and `slug:5` each say which
+/// is meant. A plain `5` is an id, but old slugs are numbers too, and a
+/// link's words may be a title that is one: every note it could be, the id
+/// first. A locked note is passed over, as if it weren't there.
+fn named(lib: &Library, access: &AiAccess, s: &str) -> Vec<DocId> {
+    let seen = |id: &DocId| lib.contains(*id) && access.visible(*id);
+    // An id as the tools write it: "007" and "+7" aren't 7.
+    let by_id = |s: &str| s.parse::<u64>().ok().filter(|n| n.to_string() == s).map(DocId).filter(seen);
+    let by_slug = |s: &str| lib.id_for_slug(s).filter(seen);
+    if let Some(s) = s.strip_prefix("id:") {
+        return by_id(s.trim()).into_iter().collect();
     }
-    lib.id_for_slug(s)
+    if let Some(s) = s.strip_prefix("slug:") {
+        return by_slug(s.trim()).into_iter().collect();
+    }
+    let mut out: Vec<DocId> = by_id(s).into_iter().collect();
+    match by_slug(s) {
+        Some(id) => out.push(id),
+        // A title alone never names a note to a tool; it only makes a
+        // number unsure.
+        None if !out.is_empty() => {
+            let mut stack: Vec<DocId> = lib.roots().to_vec();
+            while let Some(id) = stack.pop() {
+                stack.extend(lib.children(id).iter().copied());
+                if seen(&id) && lib.get(id).is_some_and(|d| d.title.text.contains(s) && learning_skills_core::links::shown_title(&d.title.text) == s) {
+                    out.push(id);
+                }
+            }
+        }
+        None => {}
+    }
+    let mut once = Vec::new();
+    out.retain(|id| !once.contains(id) && { once.push(*id); true });
+    out
 }
 
-/// `resolve`, but a locked note isn't found.
-fn resolve_seen(lib: &Library, access: &AiAccess, s: &str) -> Option<DocId> {
-    resolve(lib, s).filter(|&id| access.visible(id))
+/// The one note `s` names to the AI; `None` if there's none, or `s` could
+/// be more than one.
+pub(crate) fn resolve_seen(lib: &Library, access: &AiAccess, s: &str) -> Option<DocId> {
+    match named(lib, access, s)[..] {
+        [id] => Some(id),
+        _ => None,
+    }
+}
+
+/// How many notes a refusal of `note_named` lists.
+const WHICH_SHOWN: usize = 5;
+
+/// `resolve_seen`, or what to tell the AI: there's no such `what` ("note",
+/// "parent"), or `s` could be several, each with the words that name it
+/// alone. Nothing is done on a guess.
+pub(crate) fn note_named(lib: &Library, access: &AiAccess, what: &str, s: &str) -> Result<DocId, String> {
+    let found = named(lib, access, s);
+    match found[..] {
+        [] => Err(format!("no such {what}: {s}")),
+        [id] => Ok(id),
+        _ => {
+            let each: Vec<String> = found
+                .iter()
+                .take(WHICH_SHOWN)
+                .map(|&id| {
+                    let title = lib.get(id).map(|d| d.title.text.clone()).unwrap_or_default();
+                    format!("id:{} is \u{201C}{}\u{201D}", id.0, learning_skills_core::links::shown_title(&redacted(lib, access, &title)))
+                })
+                .collect();
+            let more = if found.len() > WHICH_SHOWN { ", and there are more (use search)" } else { "" };
+            Err(format!("\u{201C}{s}\u{201D} could be more than one note; nothing was done. {}{more}. Call again with the one meant (a link [[{s}]] means slug:{s}, if there is one).", each.join(", ")))
+        }
+    }
+}
+
+/// The note a call of `name` is about, by its arguments: the one it reads,
+/// changes or shows. `None`: none, or one the AI may not see.
+pub(crate) fn named_note(lib: &Library, access: &AiAccess, name: &str, args: &Value) -> Option<DocId> {
+    let key = match name {
+        "read_note" | "view_image" | "write_note" | "append_to_note" | "insert_after_block" | "replace_block" => "id_or_slug",
+        "add_svg" | crate::web_finds::ADD | "add_page" => "note",
+        // A move's or a rename's note is the command's first.
+        "run_command" => return plan(lib, access, name, args).ok()?.notes.first().copied(),
+        _ => return None,
+    };
+    match &args[key] {
+        Value::String(s) => resolve_seen(lib, access, s),
+        Value::Number(n) => resolve_seen(lib, access, &n.to_string()),
+        _ => None,
+    }
 }
 
 /// `md` as the AI may see it: links to locked notes, and to notes that
 /// aren't there, as `[[link not shown N]]`.
-fn redacted(lib: &Library, access: &AiAccess, md: &str) -> String {
+pub(crate) fn redacted(lib: &Library, access: &AiAccess, md: &str) -> String {
     crate::ai_lock::LINKS.lock().unwrap_or_else(|e| e.into_inner()).redact(md, &|t| access.unseen(lib, t))
 }
 
-/// `md` from the AI with its `[[link not shown N]]` put back.
-fn restored(md: &str) -> Result<String, String> {
-    crate::ai_lock::LINKS.lock().unwrap_or_else(|e| e.into_inner()).restore(md)
+/// `md` from the AI with its `[[link not shown N]]` put back, each where it
+/// still isn't shown.
+fn restored(lib: &Library, access: &AiAccess, md: &str) -> Result<String, String> {
+    access.restore(lib, &crate::ai_lock::LINKS.lock().unwrap_or_else(|e| e.into_inner()), md)
 }
 
 fn summary(lib: &Library, access: &AiAccess, id: DocId) -> Value {
@@ -727,7 +978,7 @@ fn summary(lib: &Library, access: &AiAccess, id: DocId) -> Value {
 fn list_notes(lib: &Library, access: &AiAccess, args: &Value) -> Result<String, String> {
     let ids: Vec<DocId> = match args.get("parent").and_then(|v| v.as_str()) {
         Some(s) => {
-            let p = resolve_seen(lib, access, s).ok_or_else(|| format!("no such note: {s}"))?;
+            let p = note_named(lib, access, "note", s)?;
             lib.children(p).to_vec()
         }
         None => lib.roots().to_vec(),
@@ -738,7 +989,7 @@ fn list_notes(lib: &Library, access: &AiAccess, args: &Value) -> Result<String, 
 
 fn read_note(lib: &Library, access: &AiAccess, args: &Value) -> Result<String, String> {
     let s = args["id_or_slug"].as_str().ok_or("id_or_slug required")?;
-    let id = resolve_seen(lib, access, s).ok_or_else(|| format!("no such note: {s}"))?;
+    let id = note_named(lib, access, "note", s)?;
     let doc = lib.get(id).ok_or("doc gone")?;
     // The body alone: the title is its own field, and given back in a
     // write it would become a heading.
@@ -754,8 +1005,10 @@ fn read_note(lib: &Library, access: &AiAccess, args: &Value) -> Result<String, S
         "title": doc.title.text,
     });
     if args["blocks"].as_bool() == Some(true) {
+        // Ids as text: they're 63-bit, and Claude Code rounds a JSON number
+        // past 2^53.
         let shown = access.for_ai(lib, &doc.blocks, &mut crate::ai_lock::LINKS.lock().unwrap_or_else(|e| e.into_inner()));
-        out["blocks"] = Value::Array(each_block(&shown).into_iter().map(|(bid, md)| json!({ "id": bid, "markdown": redacted(lib, access, &md) })).collect());
+        out["blocks"] = Value::Array(each_block(&shown).into_iter().map(|(bid, md)| json!({ "id": bid.to_string(), "markdown": redacted(lib, access, &md) })).collect());
     } else {
         out["markdown"] = json!(md);
     }
@@ -763,6 +1016,8 @@ fn read_note(lib: &Library, access: &AiAccess, args: &Value) -> Result<String, S
         out["images"] = Value::Array(images);
         out["images_hint"] = json!("call view_image with this note to look at the pictures");
     }
+    reads::read(id, &doc.blocks);
+    known::read(id, known::state(lib, access, id));
     Ok(serde_json::to_string_pretty(&out).unwrap_or_default())
 }
 
@@ -836,6 +1091,9 @@ fn picture_file(src: &str, web_ok: bool) -> Result<std::path::PathBuf, String> {
     use crate::editor::image;
     if image::is_remote(src) {
         let dir = image::remote_dir();
+        if web_ok {
+            image::keep_once(src);
+        }
         return match image::cached_in(&dir, src) {
             Some(p) => Ok(p),
             None if !web_ok => Err("not downloaded: \"Load pictures from the web\" is off in Settings › Privacy".into()),
@@ -848,7 +1106,7 @@ fn picture_file(src: &str, web_ok: bool) -> Result<std::path::PathBuf, String> {
 /// A picture to send: the encoded bytes, their MIME type, the size sent
 /// and the picture's own size.
 pub(crate) struct Sent {
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
     mime: &'static str,
     w: u32,
     h: u32,
@@ -999,7 +1257,7 @@ fn scaled(img: ::image::DynamicImage) -> Result<(Vec<u8>, u32, u32, u32, u32), S
 /// `web_ok`: web pictures not downloaded yet may be.
 fn view_image_in(lib: &Library, access: &AiAccess, args: &Value, web_ok: bool) -> Result<Vec<Value>, String> {
     let s = args["id_or_slug"].as_str().ok_or("id_or_slug required")?;
-    let id = resolve_seen(lib, access, s).ok_or_else(|| format!("no such note: {s}"))?;
+    let id = note_named(lib, access, "note", s)?;
     let doc = lib.get(id).ok_or("doc gone")?;
     let all = pictures(&doc.blocks);
     if all.is_empty() {
@@ -1030,7 +1288,24 @@ fn view_image_in(lib: &Library, access: &AiAccess, args: &Value, web_ok: bool) -
 /// links showing their note's title. All of the AI's Markdown becomes
 /// blocks here, so this is where its pictures and recordings are checked.
 fn linked_blocks(lib: &Library, access: &AiAccess, note: Option<DocId>, md: &str) -> Vec<learning_skills_core::Block> {
+    checked_blocks(lib, access, note, markdown::from_markdown(md))
+}
+
+/// `linked_blocks` for the AI's text in place of what it read in note
+/// `id` (`only`: in place of that one block): the line of a recording that
+/// has ended since is the recording as it is now (`reads::as_now`).
+fn rewritten_blocks(lib: &Library, access: &AiAccess, id: DocId, md: &str, only: Option<u64>) -> Vec<learning_skills_core::Block> {
     let mut blocks = markdown::from_markdown(md);
+    if let Some(d) = lib.get(id) {
+        reads::as_now(id, &d.blocks, &mut blocks, only);
+        if only.is_none() {
+            reads::without_old_lines(&d.blocks, &mut blocks);
+        }
+    }
+    checked_blocks(lib, access, Some(id), blocks)
+}
+
+fn checked_blocks(lib: &Library, access: &AiAccess, note: Option<DocId>, mut blocks: Vec<learning_skills_core::Block>) -> Vec<learning_skills_core::Block> {
     let mine: Vec<String> = note.and_then(|id| lib.get(id)).map(|d| pictures(&d.blocks).into_iter().map(|(s, _)| s).collect()).unwrap_or_default();
     only_our_pictures(&mut blocks, &mine, &|src| in_a_locked_note(lib, access, src));
     only_recordings_in(note.and_then(|id| lib.get(id)).map_or(&[], |d| &d.blocks), &mut blocks);
@@ -1134,6 +1409,95 @@ pub(crate) fn only_recordings_in(note: &[learning_skills_core::Block], blocks: &
 /// What `write_note` answers for a note Markdown can't hold whole.
 pub(crate) const NOT_WHOLE: &str = "This note has blocks that Markdown can't hold (nested under another block, or in columns), so its whole body can't be replaced: what read_note showed you isn't all of it, and writing it back would remove the rest. Change it with replace_block, insert_after_block or append_to_note, which leave everything else as it is.";
 
+/// What the AI is told, after a change that left a recording out.
+pub(crate) const KEPT_RECORDING: &str = "A recording in the note isn't finished yet, so its block was kept as it was.";
+
+/// The refusal when a recording that isn't finished would have to go.
+pub(crate) const RECORDING_STAYS: &str = "A recording there isn't finished yet, so it can't be changed or taken out of the note; nothing was changed. The user can stop it on the device it runs on, or take it out of the note themselves.";
+
+thread_local! {
+    static RECORDING: std::cell::Cell<Option<(DocId, learning_skills_core::BlockId)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f`, with the recording that runs in the app: Record Again keeps the
+/// old take in its block meanwhile, so the block itself looks finished.
+pub(crate) fn while_recording<T>(runs: Option<(DocId, learning_skills_core::BlockId)>, f: impl FnOnce() -> T) -> T {
+    let was = RECORDING.replace(runs);
+    let out = f();
+    RECORDING.set(was);
+    out
+}
+
+/// A recording of note `id` that isn't finished: it runs here or on
+/// another device, or was cut off. It ends when its block goes, so no edit
+/// of the AI's takes the block out.
+fn unfinished(id: DocId, b: &learning_skills_core::Block) -> bool {
+    b.kind.is_recording() || (matches!(b.kind, learning_skills_core::BlockKind::Audio { .. }) && RECORDING.get() == Some((id, b.id)))
+}
+
+/// Where `new` has the line the recording `r` was read as.
+fn line_of(new: &[learning_skills_core::Block], r: &learning_skills_core::Block) -> Option<usize> {
+    use learning_skills_core::BlockKind::Audio;
+    let Audio { src, .. } = &r.kind else { return None };
+    new.iter().position(|b| matches!(&b.kind, Audio { src: s, .. } if s == src))
+}
+
+/// Whether `new` has the line of the recording `r`, inside another block too.
+fn has_line(new: &[learning_skills_core::Block], r: &learning_skills_core::Block) -> bool {
+    line_of(new, r).is_some() || new.iter().any(|b| has_line(&b.children, r))
+}
+
+/// `new` as note `id`'s body in place of `old`: the blocks that stay keep
+/// their ids and what Markdown can't hold (`same::keep`), and every recording that isn't finished stays
+/// as it is: where `new` has its line, else after the block it came after.
+/// So does one that `new` leaves out though the AI was never shown it
+/// finished (`reads::unseen`). What the AI is told of those `new` had left
+/// out or renamed; an error for one inside another block.
+fn new_body(id: DocId, old: &[learning_skills_core::Block], new: &mut Vec<learning_skills_core::Block>, read: impl Fn(&learning_skills_core::Block) -> Vec<learning_skills_core::Block>) -> Result<Vec<&'static str>, String> {
+    use learning_skills_core::Block;
+    fn inside(bs: &[Block], is: &impl Fn(&Block) -> bool) -> bool {
+        bs.iter().any(|b| is(b) || inside(&b.children, is))
+    }
+    if old.iter().any(|b| inside(&b.children, &|b| unfinished(id, b))) {
+        return Err(RECORDING_STAYS.into());
+    }
+    let missed = |b: &Block| !unfinished(id, b) && reads::unseen(id, b, true) && !has_line(new, b);
+    if old.iter().any(|b| inside(&b.children, &missed)) {
+        return Err(NEW_RECORDING_STAYS.into());
+    }
+    let missed: Vec<learning_skills_core::BlockId> = old.iter().filter(|b| missed(b)).map(|b| b.id).collect();
+    let stays = |b: &Block| unfinished(id, b) || missed.contains(&b.id);
+    let stay: Vec<&Block> = old.iter().filter(|b| stays(b)).collect();
+    // An empty line reads as nothing, so no text of the AI's is one; and
+    // each has the depth it's read with, to be found by its words.
+    let empty: Vec<bool> = old.iter().map(|b| read(b).is_empty()).collect();
+    let shown = old.iter().zip(&empty).zip(same::read_depths(old)).filter(|((b, empty), _)| !**empty && !stays(b));
+    let shown: Vec<Block> = shown.map(|((b, _), depth)| Block { depth, ..b.clone() }).collect();
+    // Their lines out, so no other block is taken for one of them.
+    let mut lines: Vec<Option<(usize, u8)>> = Vec::new();
+    let mut told = false;
+    for r in &stay {
+        let line = line_of(new, r).map(|i| (i, new.remove(i)));
+        told |= !missed.contains(&r.id) && line.as_ref().is_none_or(|(_, l)| l.clip_name() != r.clip_name());
+        lines.push(line.map(|(i, l)| (i, l.depth)));
+    }
+    same::keep(&shown, new, read);
+    // Back, the last one taken out first: each place is right again.
+    for (r, line) in stay.iter().zip(&lines).rev() {
+        if let Some((i, depth)) = *line {
+            new.insert(i, Block { depth, ..(*r).clone() });
+        }
+    }
+    for (r, _) in stay.iter().zip(&lines).filter(|(_, line)| line.is_none()) {
+        let was = old.iter().position(|b| b.id == r.id).unwrap_or(0);
+        let place = |b: &Block| new.iter().position(|n| n.id == b.id);
+        let at = old[..was].iter().rev().find_map(place).map(|i| i + 1).or_else(|| old[was + 1..].iter().find_map(place)).unwrap_or(0);
+        new.insert(at, (*r).clone());
+    }
+    same::spacing(old, &empty, new);
+    Ok(told.then_some(KEPT_RECORDING).into_iter().chain((!missed.is_empty()).then_some(KEPT_NEW_RECORDING)).collect())
+}
+
 /// The note's body becomes `md`. Its blocks keep their ids where they're
 /// the same block (`keep_ids`, as every editor's save does), so an edit
 /// of one paragraph syncs as an edit of that paragraph. Never a note with
@@ -1142,16 +1506,26 @@ pub(crate) const NOT_WHOLE: &str = "This note has blocks that Markdown can't hol
 fn write_note(lib: &mut Library, access: &AiAccess, args: &Value) -> Result<String, String> {
     let s = args["id_or_slug"].as_str().ok_or("id_or_slug required")?;
     let md = args["markdown"].as_str().ok_or("markdown required")?;
-    let id = resolve_seen(lib, access, s).ok_or_else(|| format!("no such note: {s}"))?;
+    let id = note_named(lib, access, "note", s)?;
     if markdown::leaves_blocks_out(&lib.get(id).ok_or("doc gone")?.blocks) {
         return Err(NOT_WHOLE.into());
     }
-    let md = restored(md)?;
-    let mut blocks = linked_blocks(lib, access, Some(id), &md);
+    let md = restored(lib, access, md)?;
+    let mut blocks = rewritten_blocks(lib, access, id, &md, None);
     without_title(&mut blocks, &lib.get(id).ok_or("doc gone")?.title.text);
-    keep_ids(&lib.get(id).ok_or("doc gone")?.blocks, &mut blocks);
+    // With what's under it: a quote's lines are blocks of their own.
+    let read = |b: &learning_skills_core::Block| {
+        let alone = learning_skills_core::Document { blocks: vec![learning_skills_core::Block { depth: 0, ..b.clone() }], ..Default::default() };
+        linked_blocks(lib, access, Some(id), &markdown::to_markdown(&alone))
+    };
+    let kept = new_body(id, &lib.get(id).ok_or("doc gone")?.blocks, &mut blocks, read)?;
     lib.get_mut(id).ok_or("doc gone")?.blocks = blocks;
-    Ok(format!("wrote {s}"))
+    let titled = title_if_none(lib, access, id);
+    Ok(match (kept.is_empty(), titled.is_empty()) {
+        (true, true) => format!("wrote {s}"),
+        (true, false) => format!("wrote {s}.{titled}"),
+        _ => format!("wrote {s}. {}{titled}", kept.join(" ")),
+    })
 }
 
 /// `append_to_note`, `insert_after_block`, `replace_block`: one place in
@@ -1161,27 +1535,45 @@ fn write_note(lib: &mut Library, access: &AiAccess, args: &Value) -> Result<Stri
 fn edit_blocks(lib: &mut Library, access: &AiAccess, tool: &str, args: &Value) -> Result<String, String> {
     let s = args["id_or_slug"].as_str().ok_or("id_or_slug required")?;
     let md = args["markdown"].as_str().ok_or("markdown required")?;
-    let id = resolve_seen(lib, access, s).ok_or_else(|| format!("no such note: {s}"))?;
+    let id = note_named(lib, access, "note", s)?;
     let target = match tool {
         "append_to_note" => None,
-        _ => Some(match &args["block"] {
-            Value::Number(n) => n.as_u64().ok_or("block must be a block id")?,
-            Value::String(b) => b.trim().parse::<u64>().map_err(|_| "block must be a block id")?,
-            _ => return Err("block required: a block id (read_note with `blocks: true` gives them)".into()),
-        }),
+        _ => Some(block_named(args)?),
     };
-    let md = restored(md)?;
-    let mut new = if md.trim().is_empty() { Vec::new() } else { linked_blocks(lib, access, Some(id), &md) };
+    let md = restored(lib, access, md)?;
+    let mut new = match target.filter(|_| tool == "replace_block") {
+        _ if md.trim().is_empty() => Vec::new(),
+        Some(t) => rewritten_blocks(lib, access, id, &md, Some(t)),
+        None => linked_blocks(lib, access, Some(id), &md),
+    };
     without_title(&mut new, &lib.get(id).ok_or("doc gone")?.title.text);
+    // Again here: a link to the note itself is its title only by now.
+    if !md.trim().is_empty() && no_text(&new) {
+        return Err(NOTHING_IN_IT.into());
+    }
     if new.is_empty() && tool != "replace_block" {
         return Err("markdown required: nothing to add".into());
     }
     let doc = lib.get(id).ok_or("doc gone")?;
     let old = target.map(|t| find_block(&doc.blocks, t).cloned().ok_or_else(|| format!("no block {t} in {s}: nothing was changed"))).transpose()?;
+    // One that isn't finished stays, and what would replace it goes in
+    // after it. So does one the AI wasn't shown finished, unless its line
+    // is in what replaces it.
+    let runs = old.as_ref().is_some_and(|b| unfinished(id, b));
+    let stays = tool == "replace_block" && old.as_ref().is_some_and(|b| runs || (reads::unseen(id, b, false) && !has_line(&new, b)));
+    let (kept_so, refused) = if runs { (KEPT_RECORDING, RECORDING_STAYS) } else { (KEPT_NEW_RECORDING, NEW_RECORDING_STAYS) };
+    if let Some(r) = old.as_ref().filter(|_| stays) {
+        if let Some(i) = line_of(&new, r) {
+            new.remove(i);
+        }
+        if new.is_empty() {
+            return Err(refused.into());
+        }
+    }
     // The replaced block's id to what takes its place (when it's the same
     // kind, as an edit in place); every other new one fresh, and unlike
     // any id in the note.
-    let kept: Vec<_> = old.iter().filter(|_| tool == "replace_block").cloned().collect();
+    let kept: Vec<_> = old.iter().filter(|_| tool == "replace_block" && !stays).cloned().collect();
     keep_ids(&kept, &mut new);
     fn refresh(bs: &mut [learning_skills_core::Block], note: &[learning_skills_core::Block], kept: Option<u64>) {
         for b in bs {
@@ -1199,19 +1591,31 @@ fn edit_blocks(lib: &mut Library, access: &AiAccess, tool: &str, args: &Value) -
             splice_at(&mut d.blocks, t, new, false);
         }
         (_, Some(t)) => {
-            splice_at(&mut d.blocks, t, new, true);
+            splice_at(&mut d.blocks, t, new, !stays);
         }
         _ => unreachable!(),
     }
+    let titled = title_if_none(lib, access, id);
+    let dot = if titled.is_empty() { "" } else { "." };
     Ok(match tool {
-        "append_to_note" => format!("added to {s}"),
-        "insert_after_block" => format!("inserted in {s}"),
-        _ => format!("replaced in {s}"),
+        "append_to_note" => format!("added to {s}{dot}{titled}"),
+        "insert_after_block" => format!("inserted in {s}{dot}{titled}"),
+        _ if stays => format!("inserted in {s}, after the block. {kept_so}{titled}"),
+        _ => format!("replaced in {s}{dot}{titled}"),
     })
 }
 
+/// The block a call names.
+fn block_named(args: &Value) -> Result<u64, String> {
+    match &args["block"] {
+        Value::Number(n) => n.as_u64().ok_or("block must be a block id".into()),
+        Value::String(b) => b.trim().parse::<u64>().map_err(|_| "block must be a block id".into()),
+        _ => Err("block required: a block id (read_note with `blocks: true` gives them)".into()),
+    }
+}
+
 /// Block `id` anywhere in `blocks` (nested lists too).
-fn find_block(blocks: &[learning_skills_core::Block], id: u64) -> Option<&learning_skills_core::Block> {
+pub(crate) fn find_block(blocks: &[learning_skills_core::Block], id: u64) -> Option<&learning_skills_core::Block> {
     blocks.iter().find_map(|b| if b.id.0 == id { Some(b) } else { find_block(&b.children, id) })
 }
 
@@ -1257,7 +1661,7 @@ fn splice_at(blocks: &mut Vec<learning_skills_core::Block>, at: u64, new: Vec<le
 /// heading: that's the title (as `to_markdown` writes a whole note), not
 /// a heading of the body. One is dropped; a heading with other words, or
 /// further down, is the writer's own.
-fn without_title(blocks: &mut Vec<learning_skills_core::Block>, title: &str) {
+pub(crate) fn without_title(blocks: &mut Vec<learning_skills_core::Block>, title: &str) {
     if let Some(b) = blocks.first()
         && matches!(b.kind, learning_skills_core::BlockKind::Heading { level: 1 })
         && b.text.text.trim() == title.trim()
@@ -1267,16 +1671,71 @@ fn without_title(blocks: &mut Vec<learning_skills_core::Block>, title: &str) {
     }
 }
 
+/// `create_note` without a title: a note nobody finds again.
+const TITLE_FIRST: &str = "title required: it's empty or missing, so no note was made and nothing was changed. Send the call again with a short title and the same text.";
+
+/// In `create_note`'s answer when the note it's under has no title. (One
+/// the AI may not see or change is refused as a parent before.)
+const PARENT_UNTITLED: &str = "The note it's under has no title, so it's hard to find. Name it with run_command note.rename.";
+
+thread_local! {
+    /// The notes whose titles a person is typing while the call runs.
+    static NAMED_NOW: std::cell::RefCell<Vec<DocId>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// `f`, a call that runs while a person types the titles of `notes`: it
+/// makes none for those (`title_if_none`).
+pub(crate) fn while_named<T>(notes: Vec<DocId>, f: impl FnOnce() -> T) -> T {
+    NAMED_NOW.set(notes);
+    let out = f();
+    NAMED_NOW.set(vec![]);
+    out
+}
+
+/// Note `id` without a title gets one from its first words, as the editor
+/// gives one, in the change that wrote them; what to tell the AI of it.
+fn title_if_none(lib: &mut Library, access: &AiAccess, id: DocId) -> String {
+    if NAMED_NOW.with_borrow(|n| n.contains(&id)) {
+        return String::new();
+    }
+    let title = lib.get(id).filter(|d| d.title.text.trim().is_empty()).and_then(|d| crate::first_words::title_from(lib, access, &d.blocks));
+    let Some(title) = title else { return String::new() };
+    let said = format!(" It had no title, so it's now \u{201C}{}\u{201D}, from its first words. Rename it with run_command note.rename if another fits better.", redacted(lib, access, &title));
+    lib.set_automatic_title(id, title.as_str());
+    lib.set_title(id, title);
+    said
+}
+
+/// Markdown with something in it that no block comes from. Taken as empty,
+/// it would remove what it was to replace.
+pub(crate) const NOTHING_IN_IT: &str = "\u{201C}markdown\u{201D} has nothing that shows as text, or only the note\u{2019}s own title, which already stands above its text; nothing was changed. Send the text itself, or empty markdown to remove what\u{2019}s there.";
+
+/// No block, or only empty paragraphs.
+pub(crate) fn no_text(blocks: &[learning_skills_core::Block]) -> bool {
+    blocks.iter().all(|b| b.kind == learning_skills_core::BlockKind::Text && b.text.text.trim().is_empty() && b.children.is_empty())
+}
+
+/// Would `md`, which isn't empty, put nothing in note `id`? (Its title as
+/// a heading is taken out: `without_title`.)
+fn comes_to_nothing(lib: &Library, id: DocId, md: &str) -> bool {
+    let mut blocks = markdown::from_markdown(md);
+    without_title(&mut blocks, &lib.get(id).map(|d| d.title.text.clone()).unwrap_or_default());
+    !md.trim().is_empty() && no_text(&blocks)
+}
+
+/// In `create_note`'s answer when the note has no text.
+const ONLY_A_TITLE: &str = "The note has only its title. If it should have text, add it with append_to_note.";
+
 /// A note made by `Library::create_note` (a UUID slug), its blocks with
 /// new random ids.
 fn create_note(lib: &mut Library, access: &AiAccess, args: &Value) -> Result<String, String> {
-    let title = args["title"].as_str().ok_or("title required")?;
+    let title = args["title"].as_str().filter(|t| !t.trim().is_empty()).ok_or(TITLE_FIRST)?;
     let parent = args
         .get("parent")
         .and_then(|v| v.as_str())
-        .map(|s| resolve_seen(lib, access, s).ok_or_else(|| format!("no such parent: {s}")))
+        .map(|s| note_named(lib, access, "parent", s))
         .transpose()?;
-    let md = args.get("markdown").and_then(|v| v.as_str()).map(restored).transpose()?;
+    let md = args.get("markdown").and_then(|v| v.as_str()).map(|md| restored(lib, access, md)).transpose()?;
     let id = lib.create_note(title, parent).ok_or("no such parent")?;
     if let Some(md) = md {
         let mut blocks = linked_blocks(lib, access, None, &md);
@@ -1286,15 +1745,24 @@ fn create_note(lib: &mut Library, access: &AiAccess, args: &Value) -> Result<Str
             d.blocks = blocks;
         }
     }
-    let slug = lib.slug(id).unwrap_or_default();
-    Ok(serde_json::to_string_pretty(&json!({ "id": id.0, "slug": slug })).unwrap_or_default())
+    // The AI made it, so it knows it.
+    known::read(id, known::state(lib, access, id));
+    crate::emptying::made(lib, id);
+    let mut made = json!({ "id": id.0, "slug": lib.slug(id).unwrap_or_default() });
+    if lib.get(id).is_some_and(|d| no_text(&d.blocks)) {
+        made["empty"] = json!(ONLY_A_TITLE);
+    }
+    if parent.and_then(|p| lib.get(p)).is_some_and(|d| d.title.text.trim().is_empty()) {
+        made["parent"] = json!(PARENT_UNTITLED);
+    }
+    Ok(serde_json::to_string_pretty(&made).unwrap_or_default())
 }
 
 /// The app asks before deleting a note and the notes under it; a tool
 /// can't, so it deletes notes under one only when the call says so.
 fn delete_note_in(lib: &mut Library, access: &AiAccess, args: &Value) -> Result<String, String> {
     let s = args["id_or_slug"].as_str().ok_or("id_or_slug required")?;
-    let id = resolve_seen(lib, access, s).ok_or_else(|| format!("no such note: {s}"))?;
+    let id = note_named(lib, access, "note", s)?;
     let under = crate::subtree::flat_descendants(lib, &Default::default(), id).len();
     if under > 0 && args["recursive"].as_bool() != Some(true) {
         return Err(recursive_refusal(s, under));
@@ -1313,7 +1781,8 @@ fn recursive_refusal(s: &str, under: usize) -> String {
 /// locked note (a link's title) is searched as "locked note".
 /// A note matches when it has every word of the query, in its title or
 /// its text, as in the app's own search (words in any order; quotes
-/// around them don't count).
+/// around them don't count). The best match comes first, ranked as the
+/// app's search ranks (`rank_by`), on the text the AI may see.
 fn search(lib: &Library, access: &AiAccess, args: &Value) -> Result<String, String> {
     let words: Vec<String> = learning_skills_core::search::query_words(&normalize(args["query"].as_str().ok_or("query required")?))
         .into_iter()
@@ -1324,48 +1793,77 @@ fn search(lib: &Library, access: &AiAccess, args: &Value) -> Result<String, Stri
         return Err("the query has no words".into());
     }
     let limit = args["limit"].as_u64().unwrap_or(20) as usize;
-    let mut out = Vec::new();
-    let mut shown = 0;
-    for id in walk_all(lib) {
-        if out.len() >= limit {
-            break;
-        }
+    let phrase = words.join(" ");
+    // Every note that matches, with its rank and its place in the tree.
+    let mut found = Vec::new();
+    for (at, id) in walk_all(lib).into_iter().enumerate() {
         let Some(doc) = lib.get(id).filter(|_| access.visible(id)) else { continue };
         let title = normalize(&doc.title.text);
         // Block by block, each word in the title or any block: no word has
         // a space in it, so none matches across two blocks. Most notes
         // miss, so a miss must be cheap (agent-speed.md).
-        let blocks: Vec<std::borrow::Cow<str>> = doc.blocks.iter().map(|b| plain_text(lib, access, &b.text)).collect();
-        if words.iter().all(|w| title.contains(w.as_str()) || blocks.iter().any(|b| folded_contains(b, w))) {
-            // A hit: its text as one, for the snippet, without markdown's
-            // `#` / `-` / `>` so they don't split words apart.
-            let body = normalize(&blocks.join(" "));
-            let q = words.iter().find(|w| body.contains(w.as_str())).unwrap_or(&words[0]);
-            let snippet = snippet_from(&body, q, 80);
-            let mut hit = json!({
-                "id": id.0,
-                "slug": lib.slug(id),
-                "title": doc.title.text,
-                "snippet": snippet,
-            });
-            // The blocks that match, so a small edit can name one: those
-            // with the most of the words, shown in reading order.
-            let room = SEARCH_BLOCKS.saturating_sub(shown).min(SEARCH_BLOCKS_PER_HIT);
-            let mut best: Vec<(usize, usize)> = blocks
-                .iter()
-                .enumerate()
-                .map(|(i, b)| (words.iter().filter(|w| folded_contains(b, w)).count(), i))
-                .filter(|&(n, _)| n > 0)
-                .collect();
-            best.sort_by_key(|&(n, i)| (std::cmp::Reverse(n), i));
-            let mut picked: Vec<usize> = best.into_iter().take(room).map(|(_, i)| i).collect();
-            picked.sort_unstable();
-            if !picked.is_empty() {
-                shown += picked.len();
-                hit["blocks"] = Value::Array(picked.into_iter().map(|i| search_block(lib, access, &doc.blocks[i])).collect());
-            }
-            out.push(hit);
+        let blocks = folded_texts(lib, access, doc);
+        let in_body = |w: &str| blocks.iter().any(|b| folded_contains(b, w));
+        if !words.iter().all(|w| title.contains(w.as_str()) || in_body(w)) {
+            continue;
         }
+        // Ranked by the title as it's shown. Each word is in it or the
+        // text, as just checked (or in the title's markdown).
+        let shown = markdown::strip_markdown(&doc.title.text);
+        let rank = learning_skills_core::search::rank_by(
+            &normalize(&shown),
+            shown.chars().count(),
+            doc.modified_at,
+            &words,
+            &phrase,
+            |_| true,
+            |w| blocks.iter().map(|b| folded_count(b, w)).sum(),
+        );
+        found.extend(rank.map(|r| (r, at, id)));
+    }
+    found.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    found.truncate(limit);
+    let mut out = Vec::new();
+    let mut shown = 0;
+    for (_, _, id) in found {
+        let Some(doc) = lib.get(id) else { continue };
+        let blocks = folded_texts(lib, access, doc);
+        // A hit: its text as one, for the snippet, without markdown's
+        // `#` / `-` / `>` so they don't split words apart.
+        let body = normalize(&blocks.join(" "));
+        let q = words.iter().find(|w| body.contains(w.as_str())).unwrap_or(&words[0]);
+        let snippet = snippet_from(&body, q, 80);
+        let mut hit = json!({
+            "id": id.0,
+            "slug": lib.slug(id),
+            "title": doc.title.text,
+            "snippet": snippet,
+        });
+        // The blocks that match, so a small edit can name one: those
+        // with the most of the words, shown in reading order.
+        let room = SEARCH_BLOCKS.saturating_sub(shown).min(SEARCH_BLOCKS_PER_HIT);
+        let mut best: Vec<(usize, usize)> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (words.iter().filter(|w| folded_contains(b, w)).count(), i))
+            .filter(|&(n, _)| n > 0)
+            .collect();
+        best.sort_by_key(|&(n, i)| (std::cmp::Reverse(n), i));
+        let mut picked: Vec<usize> = best.into_iter().take(room).map(|(_, i)| i).collect();
+        picked.sort_unstable();
+        if !picked.is_empty() {
+            shown += picked.len();
+            hit["blocks"] = Value::Array(picked.into_iter().map(|i| {
+                reads::read_one(id, &doc.blocks[i]);
+                let hit = search_block(lib, access, &doc.blocks[i]);
+                // Cut, its end wasn't shown.
+                if hit["cut"].is_null() {
+                    known::read_one(id, &doc.blocks[i]);
+                }
+                hit
+            }).collect());
+        }
+        out.push(hit);
     }
     Ok(serde_json::to_string_pretty(&out).unwrap_or_default())
 }
@@ -1377,13 +1875,13 @@ pub(crate) const SEARCH_BLOCKS: usize = 30;
 pub(crate) const SEARCH_BLOCK_CHARS: usize = 300;
 
 /// One block for a search reply: its id and Markdown as read_note gives
-/// it (locked links redacted), cut when long.
+/// it (as text; locked links redacted), cut when long.
 fn search_block(lib: &Library, access: &AiAccess, b: &learning_skills_core::Block) -> Value {
     let b = &access.for_ai(lib, std::slice::from_ref(b), &mut crate::ai_lock::LINKS.lock().unwrap_or_else(|e| e.into_inner()))[0];
     let md = redacted(lib, access, &block_markdown(b));
     match md.char_indices().nth(SEARCH_BLOCK_CHARS) {
-        Some((at, _)) => json!({ "id": b.id.0, "markdown": format!("{}\u{2026}", &md[..at]), "cut": true }),
-        None => json!({ "id": b.id.0, "markdown": md }),
+        Some((at, _)) => json!({ "id": b.id.0.to_string(), "markdown": format!("{}\u{2026}", &md[..at]), "cut": true }),
+        None => json!({ "id": b.id.0.to_string(), "markdown": md }),
     }
 }
 
@@ -1397,21 +1895,58 @@ fn plain_text<'a>(lib: &Library, access: &AiAccess, text: &'a learning_skills_co
     }
 }
 
-/// Whether `normalize(hay)` contains `word` (already normalized), without
-/// making the normalized copy when `hay` is ASCII: then it's ASCII
-/// lowercasing alone, and a word with anything else can't be in it.
+/// Each block's text as the AI may see it, `folded`.
+fn folded_texts<'a>(lib: &Library, access: &AiAccess, doc: &'a learning_skills_core::Document) -> Vec<std::borrow::Cow<'a, str>> {
+    doc.blocks.iter().map(|b| folded(plain_text(lib, access, &b.text))).collect()
+}
+
+/// `text` for `folded_contains` and `folded_count`: ASCII as it is (they
+/// ignore its case, with no copy), anything else normalized, once.
+fn folded(text: std::borrow::Cow<str>) -> std::borrow::Cow<str> {
+    if text.is_ascii() { text } else { std::borrow::Cow::Owned(normalize(&text)) }
+}
+
+/// Whether the `folded` text `hay` contains `word` (already normalized).
+/// An ASCII `hay` only needs its case ignored, and a word with anything
+/// else can't be in it.
 fn folded_contains(hay: &str, word: &str) -> bool {
     if !hay.is_ascii() {
-        return normalize(hay).contains(word);
+        return hay.contains(word);
     }
     if !word.is_ascii() {
         return false;
     }
-    let (h, w) = (hay.as_bytes(), word.as_bytes());
-    let Some(&first) = w.first() else { return true };
-    // Each place its first letter is, in either case, then the rest.
-    memchr::memchr2_iter(first.to_ascii_lowercase(), first.to_ascii_uppercase(), h)
-        .any(|i| h.len() - i >= w.len() && h[i + 1..i + w.len()].eq_ignore_ascii_case(&w[1..]))
+    word.is_empty() || folded_places(hay.as_bytes(), word.as_bytes()).next().is_some()
+}
+
+/// How many times `word` is in the `folded` text `hay`, not overlapping.
+fn folded_count(hay: &str, word: &str) -> usize {
+    if word.is_empty() {
+        return 0;
+    }
+    if !hay.is_ascii() {
+        return hay.matches(word).count();
+    }
+    if !word.is_ascii() {
+        return 0;
+    }
+    let mut free = 0;
+    folded_places(hay.as_bytes(), word.as_bytes())
+        .filter(|&i| {
+            let new = i >= free;
+            if new {
+                free = i + word.len();
+            }
+            new
+        })
+        .count()
+}
+
+/// Each place in `h` where `w` (ASCII, not empty) is, in either case: each
+/// place its first letter is, then the rest.
+fn folded_places<'a>(h: &'a [u8], w: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    memchr::memchr2_iter(w[0].to_ascii_lowercase(), w[0].to_ascii_uppercase(), h)
+        .filter(move |&i| h.len() - i >= w.len() && h[i + 1..i + w.len()].eq_ignore_ascii_case(&w[1..]))
 }
 
 /// Casefold + straighten smart quotes so a query typed with a plain `'`
@@ -1524,7 +2059,7 @@ fn add_svg_in(lib: &mut Library, access: &AiAccess, assets: &std::path::Path, ar
     let width = args["width"].as_f64().map(|w| w as f32).filter(|w| *w >= 16.);
     let caption = args["caption"].as_str().map(str::trim).filter(|c| !c.is_empty());
 
-    let id = resolve_seen(lib, access, &note).ok_or_else(|| format!("no such note: {note}"))?;
+    let id = note_named(lib, access, "note", &note)?;
     let file = crate::editor::image::store_svg_in(assets, svg.as_bytes()).map_err(|e| format!("the SVG wasn't taken: {e}"))?;
     let doc = lib.get_mut(id).ok_or("doc gone")?;
     let pic_id = fresh_block_id(&doc.blocks);
@@ -1559,6 +2094,50 @@ fn add_svg_in(lib: &mut Library, access: &AiAccess, assets: &std::path::Path, ar
     // Drawn by whoever asked, from the stored file (`draw_svgs`).
     out.push(to_draw(&assets.join(&file), None));
     Ok(out)
+}
+
+/// `add_web_picture` on `lib`: a picture the AI found, downloaded and
+/// checked before this (`web_finds::fetch_first`), stored in `assets`, and
+/// the line that says whose it is. One change to one note, like `add_svg`.
+fn add_web_picture_in(lib: &mut Library, access: &AiAccess, assets: &std::path::Path, args: &Value) -> Result<Vec<Value>, String> {
+    use learning_skills_core::{Block, BlockId, BlockKind};
+    let note = match &args["note"] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return Err("note required (id or slug)".into()),
+    };
+    let after = match &args["after_block"] {
+        Value::Null => None,
+        Value::Number(n) => Some(n.as_u64().ok_or("after_block must be a block id")?),
+        Value::String(s) => Some(s.trim().parse::<u64>().map_err(|_| "after_block must be a block id")?),
+        _ => return Err("after_block must be a block id".into()),
+    };
+    let id = note_named(lib, access, "note", &note)?;
+    let (found, file) = crate::web_finds::ready(args)?;
+    let doc = lib.get(id).ok_or("doc gone")?;
+    // Before anything is written.
+    if let Some(a) = after.filter(|&a| !each_block(&doc.blocks).iter().any(|(b, _)| *b == a)) {
+        return Err(format!("there's no block {a} in this note"));
+    }
+    let pic_id = fresh_block_id(&doc.blocks);
+    let line_id = loop {
+        let c = fresh_block_id(&doc.blocks);
+        if c != pic_id {
+            break c;
+        }
+    };
+    let src = learning_skills_store::assets::store_image_in(assets, &file.bytes, file.ext, Some(&crate::web_finds::file_name(&found.title))).map_err(|e| format!("the picture couldn't be saved: {e}; nothing was changed"))?;
+    let mut line = Block::new(BlockId(line_id), BlockKind::Text);
+    line.text = crate::web_finds::credit(&found);
+    let mut new = vec![Block::new(BlockId(pic_id), BlockKind::Image { src: src.clone(), alt: Some(found.title.clone()), width: file.width }), line];
+    let doc = lib.get_mut(id).ok_or("doc gone")?;
+    match after {
+        None => doc.blocks.append(&mut new),
+        Some(a) => _ = insert_after(&mut doc.blocks, a, &mut new),
+    }
+    let place = if after.is_some() { "" } else { ", at the end of the note" };
+    let text = format!("Added \u{201C}{}\u{201D} as picture block {pic_id} ({src}){place}, with its maker and licence under it in block {line_id}. If it turns out to be the wrong picture, take out both blocks with replace_block.", found.title);
+    Ok(vec![json!({ "type": "text", "text": text }), file.seen.clone()])
 }
 
 /// The pages, beside `assets` in the data folder (`page_window`).
@@ -1606,7 +2185,7 @@ fn add_page_in(lib: &mut Library, access: &AiAccess, pages: &std::path::Path, ar
         _ => return Err("after_block must be a block id".into()),
     };
     let (title, html) = page_of(args)?;
-    let id = resolve_seen(lib, access, &note).ok_or_else(|| format!("no such note: {note}"))?;
+    let id = note_named(lib, access, "note", &note)?;
     let doc = lib.get(id).ok_or("doc gone")?;
     if let Some(a) = after.filter(|&a| find_block(&doc.blocks, a).is_none()) {
         return Err(format!("there's no block {a} in this note"));
@@ -1641,6 +2220,26 @@ mod search_tests;
 #[cfg(test)]
 #[path = "mcp_titles_tests.rs"]
 mod titles_tests;
+
+#[cfg(test)]
+#[path = "mcp_locked_names_tests.rs"]
+mod locked_names_tests;
+
+#[cfg(test)]
+#[path = "mcp_numbers_tests.rs"]
+mod numbers_tests;
+
+#[cfg(test)]
+#[path = "mcp_fields_tests.rs"]
+mod fields_tests;
+
+#[cfg(test)]
+#[path = "mcp_same_tests.rs"]
+mod same_tests;
+
+#[cfg(test)]
+#[path = "mcp_recording_tests.rs"]
+mod recording_tests;
 
 #[cfg(test)]
 #[path = "mcp_unseen_tests.rs"]

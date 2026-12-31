@@ -91,6 +91,7 @@ impl Editor {
                 self.slash_at = None;
             } else {
                 state.query.push_str(text);
+                state.followed.set(None);
                 state.cursor = 0;
             }
         } else if text == "/"
@@ -105,6 +106,7 @@ impl Editor {
                 max_h: super::slash::MAX_H,
                 at: None,
                 scroll: Default::default(),
+                followed: Default::default(),
             });
         }
         self.wiki_after_text(text);
@@ -171,6 +173,9 @@ impl EntityInputHandler for Editor {
             cx.notify();
             return;
         }
+        if self.keeps_unfinished(cx) {
+            return;
+        }
         let live = self.live_marked_range();
         let marked = self.marked.take();
         if let (Some(r), Some((b, _))) = (live, marked) {
@@ -217,7 +222,11 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::ai_waits::key(cx);
         let Some(sel) = self.core.sel else { return };
+        if self.keeps_unfinished(cx) {
+            return;
+        }
         if sel.anchor.block != sel.caret.block {
             self.core.delete_selection();
         }

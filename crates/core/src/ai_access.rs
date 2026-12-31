@@ -89,6 +89,17 @@ impl AiAccess {
         self.locked.contains(&id)
     }
 
+    /// Whether any note is locked.
+    pub fn locks_any(&self) -> bool {
+        !self.locked.is_empty()
+    }
+
+    /// The same, with `ids` locked too.
+    pub fn with_locked(mut self, ids: impl IntoIterator<Item = DocId>) -> Self {
+        self.locked.extend(ids);
+        self
+    }
+
     pub fn is_hands_off(&self, id: DocId) -> bool {
         self.hands_off.contains(&id)
     }
@@ -133,18 +144,41 @@ impl AiAccess {
     /// when it may not see it: a locked note, or no note at all. Both read
     /// the same (`[[link not shown N]]`, "a link not shown"), so a guessed
     /// old slug written and read back never tells a locked note from a
-    /// missing one (locked-slug-reads-as-missing.md). `None`: a note it
-    /// may see, or a file's name (a picture, an attachment), as before.
+    /// missing one (locked-slug-reads-as-missing.md). A locked note is
+    /// passed over, as if it weren't there: a visible one with the same
+    /// title is found, and nothing here says which target is a locked
+    /// note's. `None`: a note it may see, or a file's name (a picture, an
+    /// attachment).
     pub fn unseen(&self, lib: &Library, target: &str) -> Option<Unseen> {
         // In a table the writer escapes an alias's `|` (`[[slug\|words]]`),
         // so the Markdown's target ends in that `\`.
         let target = target.strip_suffix('\\').unwrap_or(target);
-        match links::resolve(lib, target) {
-            Some(id) if self.is_locked(id) => Some(Unseen::Note(id)),
-            Some(_) => None,
-            None if names_a_file(target) => None,
-            None => Some(Unseen::Missing(target.trim().to_lowercase())),
+        if self.visible_target(lib, target).is_some() || names_a_file(target) {
+            return None;
         }
+        Some(Unseen(target.trim().to_lowercase()))
+    }
+
+    /// The visible note a link's target means: `links::resolve`'s rules (a
+    /// slug, else a shown title, case ignored; the same tree walk), as if
+    /// the locked notes weren't there. Kept apart from it on purpose: that
+    /// one also decides which note opens when a person follows a link.
+    pub fn visible_target(&self, lib: &Library, target: &str) -> Option<DocId> {
+        if let Some(id) = lib.id_for_slug(target).filter(|&id| self.visible(id)) {
+            return Some(id);
+        }
+        let t = target.trim().to_lowercase();
+        if t.is_empty() {
+            return None;
+        }
+        let mut stack: Vec<DocId> = lib.roots().to_vec();
+        while let Some(id) = stack.pop() {
+            stack.extend(lib.children(id).iter().copied());
+            if self.visible(id) && lib.get(id).is_some_and(|d| links::shown_title(&d.title.text).to_lowercase() == t) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     /// Whether a link's target is one the AI may not see (`unseen`).
@@ -164,7 +198,7 @@ impl AiAccess {
             .iter()
             .map(|b| {
                 let mut b = b.clone();
-                let raw = matches!(b.kind, crate::BlockKind::Callout);
+                let raw = matches!(b.kind, crate::BlockKind::Callout | crate::BlockKind::Code { .. });
                 b.text = self.text_for_ai(lib, &b.text, if raw { Where::Raw } else { Where::Run }, map);
                 if let crate::BlockKind::Table(t) = &mut b.kind {
                     for c in t.rows.iter_mut().flatten() {
@@ -185,13 +219,54 @@ impl AiAccess {
         map.redact(&crate::format::markdown::to_markdown(&shown), &|t| self.unseen(lib, t))
     }
 
+    /// `md` from the AI with each `[[link not shown N]]` put back
+    /// ([`LockedLinks::restore`]), if none of what's hidden would show in
+    /// the next read. In code, in a picture's name or after a stray `[[`
+    /// a link's words would be plain text: refused.
+    ///
+    /// The test: the same Markdown with other words in the links put back
+    /// must read the same to the AI. Then nothing it reads can depend on
+    /// them, whatever else it wrote around them.
+    pub fn restore(&self, lib: &Library, map: &LockedLinks, md: &str) -> Result<String, String> {
+        // The targets still not to be seen, each once.
+        let mut hidden: Vec<String> = Vec::new();
+        let out = map.put_back(md, &mut |original| {
+            if let Some(t) = target_of(original).filter(|t| self.unseen_target(lib, t))
+                && !hidden.contains(&t)
+            {
+                hidden.push(t);
+            }
+            original.to_string()
+        })?;
+        if hidden.is_empty() {
+            return Ok(out);
+        }
+        let read = |md: &str| {
+            let doc = crate::Document { blocks: crate::format::markdown::from_markdown(md), ..Default::default() };
+            without_numbers(&self.body_for_ai(lib, &doc, &mut map.clone()))
+        };
+        let real = read(&out);
+        // Another letter for each target, so two of them stay two. Tried
+        // again with others: a note may happen to be called "aaaa".
+        for shift in 0..3 {
+            let twin = map.put_back(md, &mut |original| match target_of(original).and_then(|t| hidden.iter().position(|h| *h == t)) {
+                Some(i) => masked(original, (b'a' + ((i + shift * 9) % 26) as u8) as char),
+                None => original.to_string(),
+            })?;
+            if read(&twin) == real {
+                return Ok(out);
+            }
+        }
+        Err("a [[link not shown N]] can't go where it was put (code, HTML, a picture's name, or after an open [[): keep it in plain text, or change only the other blocks; nothing was changed".into())
+    }
+
     fn text_for_ai(&self, lib: &Library, t: &RichText, at: Where, map: &mut LockedLinks) -> RichText {
         // Neighbouring runs of one note link are one link, as the writer
-        // merges them.
+        // merges them (a web link's runs keep their own marks).
         let mut spans: Vec<(std::ops::Range<usize>, crate::Marks)> = Vec::new();
         for (r, m) in t.spans() {
             if let Some(last) = spans.last_mut()
-                && m.link.is_some()
+                && m.link.as_deref().and_then(links::NoteLink::from_url).is_some()
                 && last.1.link == m.link
             {
                 last.0.end = r.end;
@@ -224,10 +299,8 @@ impl AiAccess {
                         let mut plain = marks.clone();
                         plain.link = None;
                         out.push(lead, plain.clone());
-                        let original = match at {
-                            Where::Raw => core.to_string(),
-                            _ => in_cell(links::wiki_markdown(&link, &core.replace(']', ")"))),
-                        };
+                        let words = core.replace('[', "(").replace(']', ")").replace('\n', " ");
+                        let original = in_cell(links::wiki_markdown(&link, &words));
                         placeholder(&mut out, map.placeholder(id, &original), &marks);
                         out.push(tail, plain);
                     }
@@ -235,10 +308,13 @@ impl AiAccess {
                 }
                 continue;
             }
-            if marks.code || marks.link.is_some() {
+            if marks.code {
                 out.push(seg, marks);
                 continue;
             }
+            // Typed inside a web link's words: still hidden, the web link
+            // kept around it.
+            let in_web = marks.link.is_some();
             let mut last = 0;
             for (wr, inner) in wiki_spans(seg) {
                 let Some(id) = links::parse_wiki(inner).and_then(|(l, _)| (!l.note.is_empty()).then(|| self.unseen(lib, &l.note)).flatten()) else { continue };
@@ -246,9 +322,22 @@ impl AiAccess {
                 let typed = &seg[wr.clone()];
                 let original = match at {
                     Where::Raw => typed.to_string(),
-                    _ => in_cell(crate::format::markdown::plain_markdown(typed)),
+                    _ => {
+                        let md = crate::format::markdown::plain_markdown(typed);
+                        // As the writer has it there: a plain `]` would end
+                        // the web link early.
+                        in_cell(match md.strip_suffix("]]") {
+                            Some(m) if in_web => format!(r"{m}\]\]"),
+                            _ => md,
+                        })
+                    }
                 };
-                placeholder(&mut out, map.placeholder(id, &original), &marks);
+                let p = map.placeholder(id, &original);
+                if in_web {
+                    out.push(&format!("[[{p}]]"), marks.clone());
+                } else {
+                    placeholder(&mut out, p, &marks);
+                }
                 last = wr.end;
             }
             out.push(&seg[last..], marks);
@@ -257,8 +346,8 @@ impl AiAccess {
     }
 
     fn span_is_locked(&self, lib: &Library, seg: &str, m: &crate::Marks) -> bool {
-        match m.link.as_deref() {
-            Some(u) => links::NoteLink::from_url(u).is_some_and(|l| !l.note.is_empty() && self.unseen_target(lib, &l.note)),
+        match m.link.as_deref().and_then(links::NoteLink::from_url) {
+            Some(l) => !l.note.is_empty() && self.unseen_target(lib, &l.note),
             None if m.code => false,
             None => wiki_spans(seg).iter().any(|(_, i)| links::parse_wiki(i).is_some_and(|(l, _)| !l.note.is_empty() && self.unseen_target(lib, &l.note))),
         }
@@ -329,13 +418,11 @@ impl AiAccess {
     }
 }
 
-/// A link's target the AI may not see: a locked note, or none (its target
-/// as `resolve` compares it, trimmed and lower case).
+/// A link's target the AI may not see, a locked note's or no note's: the
+/// words only, as `resolve` compares them (trimmed, lower case). Never
+/// the note: a slug and a title counted as one would say it's there.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Unseen {
-    Note(DocId),
-    Missing(String),
-}
+pub struct Unseen(String);
 
 /// A target that names a file rather than a note (`![[photo.png]]`,
 /// `[[paper.pdf]]`): never a note, so never a link not shown.
@@ -370,8 +457,8 @@ pub fn with_descendants(lib: &Library, id: DocId) -> Vec<DocId> {
 /// One per chat, so the numbers hold while it lasts.
 #[derive(Clone, Debug, Default)]
 pub struct LockedLinks {
-    /// Per target: the locked note or the missing name, and each form of
-    /// link to it, as written, in the order shown.
+    /// Per target: its words, and each form of link to it, as written, in
+    /// the order shown.
     notes: Vec<(Unseen, Vec<String>)>,
 }
 
@@ -386,9 +473,10 @@ impl LockedLinks {
     }
 
     /// `md` with every `[[…]]` (embeds too) whose target is locked
-    /// replaced by `[[link not shown N]]`: the same note the same N, a second
+    /// replaced by `[[link not shown N]]`: the same target the same N, a second
     /// form of link to it `N-2`, and so on.
     pub fn redact(&mut self, md: &str, locked: &dyn Fn(&str) -> Option<Unseen>) -> String {
+        let md = &unescaped_placeholders(md);
         let mut out = String::with_capacity(md.len());
         let mut last = 0;
         for (r, inner) in wiki_spans(md) {
@@ -409,7 +497,14 @@ impl LockedLinks {
     /// `md` from the AI with each `[[link not shown N]]` put back as the link
     /// it stood for. One this chat wasn't shown is refused: the write would
     /// break or invent a link.
+    /// The AI's writes go through [`AiAccess::restore`], which also looks at
+    /// where each one lands.
     pub fn restore(&self, md: &str) -> Result<String, String> {
+        self.put_back(md, &mut |original| original.to_string())
+    }
+
+    /// `restore`, with `write` giving what to put for each link.
+    fn put_back(&self, md: &str, write: &mut dyn FnMut(&str) -> String) -> Result<String, String> {
         let mut out = String::with_capacity(md.len());
         let mut last = 0;
         for (r, inner) in wiki_spans(md) {
@@ -422,7 +517,7 @@ impl LockedLinks {
                 return Err(format!("[[{inner}]] isn't a link this chat was shown; nothing was changed"));
             };
             out.push_str(&md[last..r.start]);
-            out.push_str(original);
+            out.push_str(&write(original));
             last = r.end;
         }
         out.push_str(&md[last..]);
@@ -443,8 +538,50 @@ impl LockedLinks {
     }
 }
 
+/// The note a link as `LockedLinks` keeps it names (`[[slug|words]]`, or
+/// typed out with its brackets escaped).
+fn target_of(original: &str) -> Option<String> {
+    let inner = original.strip_prefix("[[").or_else(|| original.strip_prefix(r"\[\["))?;
+    let mut target = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek().is_some_and(char::is_ascii_punctuation) => {
+                // `\|` in a table cell is still the `|` before an alias.
+                match chars.next() {
+                    Some('|' | ']') | None => break,
+                    Some(e) => target.push(e),
+                }
+            }
+            '|' | ']' => break,
+            c => target.push(c),
+        }
+    }
+    Some(links::NoteLink::parse_target(&target).note).filter(|n| !n.is_empty())
+}
+
+/// `original` with every letter and digit as `with`: the same Markdown,
+/// other words.
+fn masked(original: &str, with: char) -> String {
+    original.chars().map(|c| if c.is_alphanumeric() || !c.is_ascii() { with } else { c }).collect()
+}
+
+/// `md` with every "link not shown N" as "link not shown ", to compare two
+/// reads that number their links differently.
+fn without_numbers(md: &str) -> String {
+    let mut parts = md.split(PLACEHOLDER);
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for p in parts {
+        out.push_str(PLACEHOLDER);
+        out.push_str(p.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-'));
+    }
+    out
+}
+
 /// Where a text is written: a block's runs, a table cell (its `|`
-/// escaped), or a callout's raw text (no marks).
+/// escaped), or the raw text (no marks) of a callout or a code block. A
+/// link mark there is kept with its brackets: its bare words would show at
+/// the next read.
 #[derive(Clone, Copy)]
 enum Where {
     Run,
@@ -453,9 +590,9 @@ enum Where {
 }
 
 impl LockedLinks {
-    /// The placeholder (without brackets) for `original`, a link to the
-    /// locked note `note` as written: the note's number, and a second one
-    /// for each other form of link to it.
+    /// The placeholder (without brackets) for `original`, a link to `note`
+    /// as written: the target's number, and a second one for each other
+    /// form of link to it.
     fn placeholder(&mut self, note: Unseen, original: &str) -> String {
         let n = match self.notes.iter().position(|(k, _)| *k == note) {
             Some(i) => i,
@@ -498,14 +635,44 @@ pub fn placeholders_as_words(md: &str) -> String {
     out
 }
 
+/// `md` with a placeholder inside a web link's words, which the writer
+/// escapes (`\[\[link not shown 1\]\]`), as everywhere else, so it's put
+/// back when it's written back.
+fn unescaped_placeholders(md: &str) -> String {
+    let open = format!(r"\[\[{PLACEHOLDER}");
+    let mut out = String::with_capacity(md.len());
+    let mut rest = md;
+    while let Some(i) = rest.find(&open) {
+        let after = &rest[i + open.len()..];
+        let n = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit() || c == '-').len();
+        out.push_str(&rest[..i]);
+        match after[n..].strip_prefix(r"\]\]").filter(|_| n > 0) {
+            Some(tail) => {
+                out.push_str(&format!("[[{PLACEHOLDER}{}]]", &after[..n]));
+                rest = tail;
+            }
+            None => {
+                out.push_str(&open);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Every `[[…]]` in `s` (embeds' too, without their `!`): where it is,
-/// brackets included, and what's inside.
-fn wiki_spans(s: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+/// brackets included, and what's inside. Of `[[[a]]]`, the inner `[[a]]`.
+pub fn wiki_spans(s: &str) -> Vec<(std::ops::Range<usize>, &str)> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(i) = s[from..].find("[[").map(|i| i + from) {
         let Some(len) = s[i + 2..].find("]]") else { break };
         let inner = &s[i + 2..i + 2 + len];
+        if inner.starts_with('[') {
+            from = i + 1;
+            continue;
+        }
         if inner.contains("[[") || inner.contains('\n') {
             from = i + 2;
             continue;

@@ -54,6 +54,15 @@ fn the_licence_is_named_once_and_every_public_crate_takes_it() {
     }
 }
 
+/// The public copy leaves the account tests out with the server they need
+/// (`build.rs`). Here they must be in: never dropped without a word.
+#[test]
+fn the_account_tests_are_left_out_only_of_the_public_copy() {
+    let ours = std::path::Path::new(ROOT).join("scripts/export-public.sh").exists();
+    println!("the account tests are {}", if cfg!(accounts_server) { "in" } else { "left out (no crates/server)" });
+    assert_eq!(cfg!(accounts_server), ours, "the account tests need crates/server, which is in our repository and not in the public copy");
+}
+
 #[test]
 fn no_closed_crate_declares_a_licence() {
     // The public repository leaves the closed crates out: one that isn't

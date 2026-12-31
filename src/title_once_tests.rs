@@ -77,7 +77,7 @@ fn the_block_tools_add_no_title_heading_and_read_note_lists_no_title_block() {
     let blocks = reply(run(&mut lib, "read_note", json!({ "id_or_slug": s, "blocks": true })).unwrap());
     let listed: Vec<&str> = blocks["blocks"].as_array().unwrap().iter().map(|b| b["markdown"].as_str().unwrap()).collect();
     assert_eq!(listed, ["one", "two"], "no title block");
-    let first = blocks["blocks"][0]["id"].as_u64().unwrap();
+    let first = blocks["blocks"][0]["id"].as_str().unwrap();
     run(&mut lib, "append_to_note", json!({ "id_or_slug": s, "markdown": "# GPU basics\n\nthree" })).unwrap();
     run(&mut lib, "replace_block", json!({ "id_or_slug": s, "block": first, "markdown": "# GPU basics\n\nONE" })).unwrap();
     run(&mut lib, "insert_after_block", json!({ "id_or_slug": s, "block": first, "markdown": "# GPU basics\n\nhalf" })).unwrap();

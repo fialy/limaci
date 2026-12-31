@@ -12,12 +12,17 @@ mod format_bar;
 pub(crate) mod clip_block;
 pub(crate) mod tries_block;
 mod clip_menu;
-mod picture_menu;
+mod leader_list;
+mod floating_outline;
+pub(crate) mod picture_menu;
 mod picture_sizes;
 mod reading;
 mod alt_text;
 mod menu_key;
 mod message_menu;
+mod reply_picture_menu;
+#[cfg(all(target_os = "macos", not(test)))]
+pub(crate) use link_ask::page_question as page_link_question;
 #[cfg(test)]
 pub use message_menu::INSERT_NEEDS_NOTE;
 mod slash;
@@ -28,7 +33,12 @@ mod voice;
 pub mod text;
 pub mod wikilink;
 pub mod vim;
+pub(crate) mod kept;
 pub(crate) mod link_preview;
+#[cfg(test)]
+mod copy_blocks_tests;
+#[cfg(test)]
+mod copy_table_tests;
 #[cfg(test)]
 mod reading_width_tests;
 #[cfg(test)]
@@ -50,6 +60,9 @@ mod empty_hints_tests;
 #[cfg(test)]
 mod slash_menu_tests;
 mod file_block;
+mod link_ask;
+#[cfg(test)]
+mod link_ask_tests;
 mod link_open;
 #[cfg(test)]
 mod link_open_tests;
@@ -74,6 +87,8 @@ mod picture_menu_tests;
 #[cfg(test)]
 mod picture_drag_tests;
 #[cfg(test)]
+mod picture_handle_tests;
+#[cfg(test)]
 mod clip_menu_tests;
 #[cfg(test)]
 mod alt_text_tests;
@@ -95,6 +110,10 @@ mod reading_tests;
 mod table_hover_tests;
 #[cfg(test)]
 mod table_scroll_tests;
+#[cfg(test)]
+mod more_keys_tests;
+#[cfg(test)]
+mod reply_list_tests;
 
 pub use spell::TitleSpell;
 
@@ -109,9 +128,9 @@ use learning_skills_core::{Block, BlockId, BlockKind, Core, Document, Marks, Pos
 actions!(
     editor,
     [
-        Undo, Redo, Copy, Cut, Paste, PastePlain, Find, OpenContextMenu, AskAboutSelection,
+        Undo, Redo, Copy, Cut, Paste, PastePlain, Find, FindNext, FindPrevious, OpenContextMenu, AskAboutSelection,
         // Keys. Text itself arrives through the input method (`input.rs`).
-        Enter, ShiftEnter, Backspace, Delete, DeleteWordBack, DeleteWordForward, DeleteToLineStart, Tab, ShiftTab, MoveLeft, MoveRight, MoveUp, MoveDown, SelectLeft, SelectRight, SelectUp, SelectDown, WordLeft, WordRight, SelectWordLeft, SelectWordRight, LineStart, LineEnd, SelectLineStart, SelectLineEnd, DocStart, DocEnd, SelectToDocStart, SelectToDocEnd, SelectAll, Bold, Italic, Underline, Strike, InlineCode, TurnText, TurnH1, TurnH2, TurnH3, TurnNumbered, TurnBullet, ToggleTodo, Escape, MoveBlockUp, MoveBlockDown,
+        Enter, ShiftEnter, Backspace, Delete, DeleteWordBack, DeleteWordForward, DeleteToLineStart, DeleteToLineEnd, Tab, ShiftTab, MoveLeft, MoveRight, MoveUp, MoveDown, SelectLeft, SelectRight, SelectUp, SelectDown, WordLeft, WordRight, SelectWordLeft, SelectWordRight, LineStart, LineEnd, SelectLineStart, SelectLineEnd, DocStart, DocEnd, SelectToDocStart, SelectToDocEnd, SelectAll, Bold, Italic, Underline, Strike, InlineCode, TurnText, TurnH1, TurnH2, TurnH3, TurnNumbered, TurnBullet, TurnTodo, ToggleTodo, Escape, MoveBlockUp, MoveBlockDown,
     ]
 );
 
@@ -129,6 +148,7 @@ enum Key {
     DeleteWordBack,
     DeleteWordForward,
     DeleteToLineStart,
+    DeleteToLineEnd,
     Tab,
     ShiftTab,
     Left,
@@ -163,6 +183,7 @@ enum Key {
     TurnH3,
     TurnNumbered,
     TurnBullet,
+    TurnTodo,
     ToggleTodo,
     Escape,
     BlockUp,
@@ -198,6 +219,8 @@ pub enum Picked {
     Cells(learning_skills_core::Block),
     /// Each block's whole text and the part selected.
     Text(Vec<(learning_skills_core::RichText, std::ops::Range<usize>)>),
+    /// Whole blocks, dragged by their grip onto the AI panel.
+    Blocks(Vec<learning_skills_core::Block>),
 }
 
 /// Events the Editor emits to the Workspace. For now only wiki-link opens;
@@ -211,7 +234,8 @@ pub enum EditorEvent {
     /// The app's own pack link, valid (`robora://pack/<id>`): Find Packs
     /// at that pack, inside the app (link-schemes.md).
     OpenPack(String),
-    /// A link to a YouTube video, in `block`: played in the app's video
+    /// A link to a YouTube video, in `block`, its menu's Open in Shadowing
+    /// Window picked: played in the app's video
     /// window (`video_window`).
     PlayVideo { video: learning_skills_video::Video, block: Option<BlockId> },
     /// A backlink was clicked: that note, at that block.
@@ -252,18 +276,38 @@ pub enum EditorEvent {
     /// "Show Source" or "Hide Source" under an AI reply's drawn SVG (its
     /// hash, `reply_pictures::drawn_hash`).
     SvgSource(String),
+    /// A picture in an AI reply was used: a click, its menu or the button
+    /// under it.
+    Picture(PictureAct),
     /// A press in the search's preview: open the note, there if it's known.
     PreviewOpen(Option<Pos>),
     /// "Ask About Selection" (⌘L, or the right-click): the selection, with
     /// its links, taken now. The workspace makes the AI's text of it.
-    AskAboutSelection(Picked),
+    /// `write`: the keys go to the message field, to ask at once.
+    AskAboutSelection { picked: Picked, write: bool },
+    /// "Ask AI About This Picture": its file, and the name it's shown by.
+    AskAboutPicture { file: std::path::PathBuf, name: String },
     /// Picture files pasted, dropped or picked: the workspace stores them
     /// in the background and puts them in at `place` (`paste_pictures`).
     /// `rev` is this editor's revision then: unchanged when they arrive,
     /// the caret goes after them, as a paste's does.
     StorePictures { paths: Vec<std::path::PathBuf>, place: learning_skills_core::PastePlace, rev: u64 },
+    /// "/Image": the workspace opens the file picker and puts what's picked
+    /// in at `place`, in the note shown now, whatever is shown by then.
+    PickPictures { place: learning_skills_core::PastePlace, rev: u64 },
     /// A right-click (or Control-click) on a backlink: its menu, at `at`.
     BacklinkMenu { doc: learning_skills_core::DocId, block: BlockId, at: Point<Pixels> },
+}
+
+/// What's asked of a picture in an AI reply, by its `src` there.
+#[derive(Clone, Debug)]
+pub enum PictureAct {
+    /// Shown larger, over the window; the keys go back to `back` after.
+    Larger { src: String, back: Option<FocusHandle> },
+    /// Put in the open note, at the caret.
+    Add(String),
+    Copy(String),
+    SaveAs(String),
 }
 
 /// The editor's ⌘ and ⌥ keys for Settings › Shortcuts (`shortcuts`), as
@@ -279,6 +323,8 @@ pub(crate) const SHOWN_KEYS: &[crate::shortcuts::Shown] = {
     Shown { group: Group::Editor, name: "Paste as plain text", keys: &["cmd-shift-v"], action: "editor::PastePlain", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Select all", keys: &["cmd-a"], action: "editor::SelectAll", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Find in the note", keys: &["cmd-f"], action: "editor::Find", context: Some("Editor") },
+    Shown { group: Group::Editor, name: "Find the next one", keys: &["cmd-g"], action: "editor::FindNext", context: Some("Editor") },
+    Shown { group: Group::Editor, name: "Find the previous one", keys: &["cmd-shift-g"], action: "editor::FindPrevious", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Ask About Selection", keys: &["cmd-l"], action: "editor::AskAboutSelection", context: Some("Editor") },
     Shown { group: Group::Editor, name: "The right-click menu", keys: &["shift-f10"], action: "editor::OpenContextMenu", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Bold", keys: &["cmd-b"], action: "editor::Bold", context: Some("Editor") },
@@ -292,6 +338,7 @@ pub(crate) const SHOWN_KEYS: &[crate::shortcuts::Shown] = {
     Shown { group: Group::Editor, name: "Turn into heading 3", keys: &["cmd-alt-3"], action: "editor::TurnH3", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Turn into a numbered list", keys: &["cmd-shift-7", "cmd-&"], action: "editor::TurnNumbered", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Turn into a bullet list", keys: &["cmd-shift-8", "cmd-*"], action: "editor::TurnBullet", context: Some("Editor") },
+    Shown { group: Group::Editor, name: "Turn into a to-do", keys: &["cmd-alt-4"], action: "editor::TurnTodo", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Tick or untick a to-do", keys: &["cmd-enter"], action: "editor::ToggleTodo", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Move the block up", keys: &["alt-up"], action: "editor::MoveBlockUp", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Move the block down", keys: &["alt-down"], action: "editor::MoveBlockDown", context: Some("Editor") },
@@ -310,6 +357,7 @@ pub(crate) const SHOWN_KEYS: &[crate::shortcuts::Shown] = {
     Shown { group: Group::Editor, name: "Delete a word back", keys: &["alt-backspace"], action: "editor::DeleteWordBack", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Delete a word forward", keys: &["alt-delete"], action: "editor::DeleteWordForward", context: Some("Editor") },
     Shown { group: Group::Editor, name: "Delete to the line's start", keys: &["cmd-backspace"], action: "editor::DeleteToLineStart", context: Some("Editor") },
+    Shown { group: Group::Editor, name: "Delete to the line's end", keys: &["ctrl-k"], action: "editor::DeleteToLineEnd", context: Some("Editor") },
     ]
 };
 
@@ -324,10 +372,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-v", Paste, Some("Editor")),
         KeyBinding::new("cmd-shift-v", PastePlain, Some("Editor")),
         KeyBinding::new("cmd-f", Find, Some("Editor")),
+        KeyBinding::new("cmd-g", FindNext, Some("Editor")),
+        KeyBinding::new("cmd-shift-g", FindPrevious, Some("Editor")),
         KeyBinding::new("shift-f10", OpenContextMenu, Some("Editor")),
         KeyBinding::new("cmd-l", AskAboutSelection, Some("Editor")),
     ]);
-    // Emacs keys (⌃A ⌃E ⌃B ⌃F ⌃P ⌃N ⌃H ⌃D) as in any macOS text field.
+    // Emacs keys (⌃A ⌃E ⌃B ⌃F ⌃P ⌃N ⌃H ⌃D ⌃K) as in any macOS text field.
     // ⌘⇧7 / ⌘⇧8 come in as the digit with shift or as the symbol.
     let c = Some("Editor");
     cx.bind_keys([
@@ -343,6 +393,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("alt-backspace", DeleteWordBack, c),
         KeyBinding::new("alt-delete", DeleteWordForward, c),
         KeyBinding::new("cmd-backspace", DeleteToLineStart, c),
+        KeyBinding::new("ctrl-k", DeleteToLineEnd, c),
         KeyBinding::new("tab", Tab, c),
         KeyBinding::new("shift-tab", ShiftTab, c),
         KeyBinding::new("left", MoveLeft, c),
@@ -385,6 +436,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-alt-1", TurnH1, c),
         KeyBinding::new("cmd-alt-2", TurnH2, c),
         KeyBinding::new("cmd-alt-3", TurnH3, c),
+        KeyBinding::new("cmd-alt-4", TurnTodo, c),
         KeyBinding::new("cmd-shift-7", TurnNumbered, c),
         KeyBinding::new("cmd-&", TurnNumbered, c),
         KeyBinding::new("cmd-shift-8", TurnBullet, c),
@@ -407,6 +459,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-v", Paste, v),
         KeyBinding::new("cmd-shift-v", PastePlain, v),
         KeyBinding::new("cmd-f", Find, v),
+        KeyBinding::new("cmd-g", FindNext, v),
+        KeyBinding::new("cmd-shift-g", FindPrevious, v),
         // As outside Vim: they were only bound there (his report on 884).
         KeyBinding::new("cmd-l", AskAboutSelection, v),
         KeyBinding::new("shift-f10", OpenContextMenu, v),
@@ -423,6 +477,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-alt-1", TurnH1, v),
         KeyBinding::new("cmd-alt-2", TurnH2, v),
         KeyBinding::new("cmd-alt-3", TurnH3, v),
+        KeyBinding::new("cmd-alt-4", TurnTodo, v),
         KeyBinding::new("cmd-shift-7", TurnNumbered, v),
         KeyBinding::new("cmd-&", TurnNumbered, v),
         KeyBinding::new("cmd-shift-8", TurnBullet, v),
@@ -439,6 +494,13 @@ pub struct Editor {
     pub core: Core,
     pub focus: FocusHandle,
     pub text_cache: text::LayoutCache,
+    /// A reply's ```svg block that's still being written, drawn as a box
+    /// that says "Drawing…" (`render::drawing_row`).
+    pub(crate) drawing: Option<crate::reply_pictures::Drawing>,
+    /// This is a reply in the AI panel (`render::Look::reply`).
+    pub(crate) reply: bool,
+    /// What had the keys when a picture in it was pressed.
+    keys_before: Option<FocusHandle>,
     /// Code blocks' syntax colours, per block (`code_highlights`).
     highlights: std::cell::RefCell<crate::highlight::Cache>,
     pub slash: Option<SlashState>,
@@ -455,22 +517,33 @@ pub struct Editor {
     /// When a slash-menu Audio pick happens, this holds the block id so
     /// the Workspace can start a microphone session on the next render.
     pub pending_record: Option<BlockId>,
+    /// That one was started without a caret: it's no try of the recording
+    /// it happens to be put under.
+    pub(crate) record_apart: bool,
+    /// The recording that ended last, while nothing has happened in the
+    /// note since: the caret and the revision as they were then.
+    pub(crate) just_recorded: Option<(BlockId, Option<Sel>, u64)>,
     /// An import's notes, and the note's revision just after it: ⌘Z while
     /// it's still that revision takes the import back (`md_import`).
     pub(crate) import_undo: Option<(u64, Vec<learning_skills_core::DocId>)>,
+    /// The note shown, by slug: whose undo this is (`kept_undo`).
+    pub(crate) shows: Option<String>,
     /// The text's colour, if not the page's (`render::Look::text`).
     pub text_color: Option<fn() -> Hsla>,
     /// "Take photo" was picked: the Workspace opens the camera (it needs
     /// the window) and later calls `insert_photo`.
     pub pending_photo: bool,
     /// The block being recorded into now, if it's in this note (the
-    /// Workspace says so). Any other one without a file was cut off.
+    /// Workspace says so). Any other one without a file was cut off here
+    /// (`cut_off`), or is another device's.
     pub(crate) recording: Option<BlockId>,
-    /// How long that one has recorded, and where this note's other
+    /// The recordings cut off on this Mac, in any note.
+    pub(crate) cut_off: Vec<BlockId>,
+    /// What that one is, and how it sounds, and where this note's other
     /// recordings are (`clip`), as this frame draws them.
-    pub(crate) recorded_s: f32,
+    pub(crate) coming: Option<crate::recording::Coming>,
     pub(crate) clips: Vec<(BlockId, crate::clip::ClipView)>,
-    /// Which tries are shown (`tries_block`).
+    /// Which tries are shown, and what's done with Stop (`tries_block`).
     tries: tries_block::Shown,
     /// A recording's bar being held.
     scrub: Option<clip_block::Scrub>,
@@ -526,7 +599,7 @@ pub struct Editor {
     find_subs: Vec<Subscription>,
     /// Read-only (an agent reply): no caret, and nothing edits it; mouse
     /// selection, ⌘A and ⌘C still work. Compact text, no page margins.
-    read_only: bool,
+    pub(crate) read_only: bool,
     /// A finished AI reply: its menu offers Insert into Note.
     pub insertable: bool,
     /// A note is open to insert into (the app sets it): otherwise the
@@ -605,6 +678,8 @@ pub struct Editor {
     pub(crate) notice_details: Option<String>,
     /// A refused link's target, behind "Copy" (link-schemes.md).
     pub(crate) notice_copy: Option<String>,
+    /// The web page the notice's "Open Its Page" opens.
+    pub(crate) notice_page: Option<String>,
     /// A delete's Undo on the notice: the deleted note's uid.
     pub(crate) notice_undo: Option<String>,
     /// A move's Undo on the notice (note-menu-move-to.md, step 3).
@@ -638,6 +713,10 @@ pub struct Editor {
     /// Vim mode (off unless the setting is on): its mode, pending keys,
     /// register and `.`.
     pub vim: VimState,
+    /// The leader's next keys, shown after a pause.
+    leader: leader_list::LeaderList,
+    /// The headings in the right margin.
+    floating: floating_outline::State,
     /// The `[[` popup, while it's open.
     pub wiki: Option<wikilink::WikiPopup>,
     /// Other notes' headings and blocks, as the popup asked for them.
@@ -730,7 +809,7 @@ fn row_estimate(b: &Block, column: f32) -> f32 {
         BlockKind::Divider => 32.,
         BlockKind::Image { src, width, alt } => picture_sizes::row_height(src, *width, alt.as_deref(), column).unwrap_or(picture_sizes::UNKNOWN_ROW),
         BlockKind::Table(t) => t.rows.len() as f32 * 36. + 24.,
-        BlockKind::Code { .. } => b.text.text.lines().count().max(1) as f32 * 20. + 32.,
+        BlockKind::Code { .. } => b.text.text.lines().count().max(1) as f32 * text::CODE_LINE + render::CODE_TOOLS + render::CODE_PAD + pad,
         _ => b.text.text.split('\n').map(|l| lines(l.chars().count())).sum::<f32>() * body_line + pad,
     }
 }
@@ -843,6 +922,8 @@ struct Frame {
     span: Option<render::SelSpan>,
     row_end: bool,
     numbers: Vec<Option<u32>>,
+    /// Where a reply's blocks start (`reply_places`); none for a note.
+    places: Vec<render::Place>,
     look: Option<render::Look>,
     /// Vim's search matches, by block.
     search: std::collections::HashMap<BlockId, Vec<std::ops::Range<usize>>>,
@@ -878,6 +959,19 @@ pub struct SlashState {
     pub at: Option<slash::Place>,
     /// Its scroll, which follows the lit row.
     pub scroll: ScrollHandle,
+    /// The lit row it last followed to: the wheel and the scroll bar move
+    /// the list away from it, until another row is lit (`None`: follow
+    /// again, after a key or typing).
+    pub followed: std::cell::Cell<Option<usize>>,
+}
+
+impl SlashState {
+    /// The lit row in view, once each time it changes.
+    fn follow_lit(&self) {
+        if self.followed.replace(Some(self.cursor)) != Some(self.cursor) {
+            self.scroll.scroll_to_item(self.cursor);
+        }
+    }
 }
 
 impl Editor {
@@ -899,17 +993,24 @@ impl Editor {
             core,
             focus: cx.focus_handle(),
             text_cache: text::new_cache(),
+            drawing: None,
+            reply: false,
+            keys_before: None,
             highlights: Default::default(),
             slash: None,
             slash_at: None,
             target_x: None,
             find: None,
             pending_record: None,
+            record_apart: false,
+            just_recorded: None,
             import_undo: None,
+            shows: None,
             text_color: None,
             pending_photo: false,
             recording: None,
-            recorded_s: 0.,
+            cut_off: Vec::new(),
+            coming: None,
             clips: Vec::new(),
             scrub: None,
             clip_edit: None,
@@ -963,6 +1064,7 @@ impl Editor {
             notice_open: None,
             notice_details: None,
             notice_copy: None,
+            notice_page: None,
             notice_undo: None,
             notice_undo_move: false,
             not_saved: None,
@@ -977,6 +1079,8 @@ impl Editor {
             title_spell: Default::default(),
             had_focus: false,
             vim: VimState::default(),
+            leader: Default::default(),
+            floating: Default::default(),
             wiki: None,
             outlines: Default::default(),
             outline_wanted: None,
@@ -1052,6 +1156,15 @@ impl Editor {
     /// The search's words marked wherever they're found, and the first
     /// block with one scrolled to the top. None found: the top.
     pub fn mark_words(&mut self, words: &[String]) {
+        let first = self.mark(words);
+        self.sync_list();
+        let to = first.map_or(ListOffset { item_ix: 0, offset_in_item: px(0.) }, |i| ListOffset { item_ix: i + 1, offset_in_item: px(-24.) });
+        self.list.scroll_to(to);
+    }
+
+    /// `words` marked wherever they're found (none: no marks), and nothing
+    /// scrolled: the first block with one.
+    pub(crate) fn mark(&mut self, words: &[String]) -> Option<usize> {
         self.marks.clear();
         let mut first = None;
         for (i, b) in self.core.doc.blocks.iter().enumerate() {
@@ -1068,9 +1181,29 @@ impl Editor {
                 }
             }
         }
-        self.sync_list();
-        let to = first.map_or(ListOffset { item_ix: 0, offset_in_item: px(0.) }, |i| ListOffset { item_ix: i + 1, offset_in_item: px(-24.) });
-        self.list.scroll_to(to);
+        first
+    }
+
+    /// Where the marked `words` were last drawn: the top of the first of
+    /// them in the first text that has them all, or else in the first
+    /// marked one; with none marked, the first text's top.
+    pub(crate) fn marked_top(&self, words: &[String]) -> Option<Pixels> {
+        let cache = self.text_cache.borrow();
+        let texts = self.core.doc.blocks.iter().flat_map(|b| match &b.kind {
+            BlockKind::Table(t) => t.rows.iter().flatten().map(|c| (c.id, c.text.text.as_str())).collect(),
+            _ => vec![(b.id, b.text.text.as_str())],
+        });
+        let marked: Vec<(BlockId, &str)> = texts.filter(|(id, _)| self.marks.contains_key(id)).collect();
+        let all = |t: &str| {
+            let t = t.to_lowercase();
+            words.iter().all(|w| t.contains(w.as_str()))
+        };
+        let Some((id, _)) = marked.iter().find(|(_, t)| all(t)).or(marked.first()) else {
+            return self.core.doc.blocks.iter().find_map(|b| cache.get(&b.id)).map(|l| l.bounds.top());
+        };
+        let l = cache.get(id)?;
+        let first = self.marks.get(id)?.first()?.clone();
+        Some(l.rects_for(first).first().map_or(l.bounds.top(), |r| r.top()))
     }
 
     /// Block or cell `id` was laid out in the last frame.
@@ -1279,13 +1412,25 @@ impl Editor {
         }
     }
 
+    /// Where the picture `id` was last drawn (tests).
+    #[cfg(test)]
+    pub(crate) fn images_for_tests(&self, id: BlockId) -> Option<Bounds<Pixels>> {
+        self.images.boxes.borrow().get(&id).copied()
+    }
+
     /// A read-only editor's blocks, replaced (a reply that grew). The
     /// selection goes, as its blocks may be gone.
     pub fn set_blocks(&mut self, blocks: Vec<Block>, cx: &mut Context<Self>) {
         // A menu open on a reply that streams stays open.
         let menu = self.read_only.then(|| self.spell.menu.take()).flatten();
+        // Its code keeps its colours until the new ones are there.
+        let colours = self.read_only.then(|| self.highlights.take());
         self.replace_doc(Document { blocks, ..Document::default() }, cx);
         if self.read_only {
+            if let Some(mut c) = colours {
+                c.retain(|id| self.core.doc.blocks.iter().any(|b| b.id.0 == id));
+                self.highlights.replace(c);
+            }
             self.core.sel = None;
             self.spell.menu = menu;
         }
@@ -1325,6 +1470,16 @@ impl Editor {
         cx.notify();
     }
 
+    /// After a link's words changed from outside: a caret now past its
+    /// block's text goes to the end.
+    pub(crate) fn caret_in_text(&mut self, cx: &mut Context<Self>) {
+        let past = |p: Pos| self.core.doc.blocks.iter().any(|b| b.id == p.block && !b.text.text.is_char_boundary(p.offset));
+        if self.core.caret_cell().is_none() && self.core.sel.is_some_and(|s| past(s.anchor) || past(s.caret)) {
+            let core = self.core.clone();
+            self.adopt(&core, cx);
+        }
+    }
+
     pub fn replace_doc(&mut self, doc: Document, cx: &mut Context<Self>) {
         // A note shown opens at its start, never its end (his report on
         // 932); the session's place or the search's match go over it.
@@ -1335,6 +1490,7 @@ impl Editor {
         // An import's ⌘Z is the note it was made in's only.
         self.import_undo = None;
         self.core = Core::new(doc);
+        self.just_recorded = None;
         self.core.sel = sel;
         image::forget_preloads();
         picture_sizes::forget(&cx.entity().downgrade());
@@ -1361,6 +1517,31 @@ impl Editor {
         self.hinted_width = None;
         self.end_hinted = None;
         self.reveal = None;
+        cx.notify();
+    }
+
+    /// A note with nothing in it has no line to draw the caret on: an empty
+    /// one, with the caret. It isn't an edit (no undo step, nothing saved):
+    /// it's kept with what's typed in it.
+    fn first_line(&mut self) {
+        if self.read_only || !self.core.doc.blocks.is_empty() {
+            return;
+        }
+        let id = self.core.fresh_id();
+        self.core.doc.blocks.push(Block::new(id, BlockKind::Text));
+        self.core.sel = Some(Sel::caret(Pos { block: id, offset: 0 }));
+    }
+
+    /// A new note's title is done (Return): the caret at the start of its
+    /// text, to type at once, in Insert with Vim keys on.
+    pub(crate) fn start_writing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.first_line();
+        if let Some(b) = self.core.doc.blocks.first() {
+            self.core.sel = Some(Sel::caret(Pos { block: b.id, offset: 0 }));
+        }
+        if self.vim_commands() {
+            self.run_vim(learning_skills_core::editor::vim::VimKey::ch('i'), window, cx);
+        }
         cx.notify();
     }
 
@@ -1398,6 +1579,13 @@ impl Editor {
         {
             let by = if key == Key::Left { -clip_block::SKIP } else { clip_block::SKIP };
             cx.emit(EditorEvent::Audio(render::AudioAction::Skip(id, by)));
+            return;
+        }
+        if matches!(
+            key,
+            Key::Enter | Key::ShiftEnter | Key::Backspace | Key::Delete | Key::DeleteWordBack | Key::DeleteWordForward | Key::DeleteToLineStart | Key::DeleteToLineEnd
+        ) && self.keeps_unfinished(cx)
+        {
             return;
         }
         self.marked = None;
@@ -1464,6 +1652,7 @@ impl Editor {
                 Some((start, _, _)) => self.core.delete_back_to(start),
                 None => self.core.delete_back_to(0),
             },
+            Key::DeleteToLineEnd => self.delete_to_line_end(row_end),
             // In a table: the next or previous cell.
             Key::Tab => {
                 if !self.core.cell_tab(false) {
@@ -1521,10 +1710,16 @@ impl Editor {
             Key::TurnH3 => self.core.set_kind(BlockKind::Heading { level: 3 }),
             Key::TurnNumbered => self.core.set_kind(BlockKind::Ordered),
             Key::TurnBullet => self.core.set_kind(BlockKind::Bullet),
+            Key::TurnTodo => self.turn_todo(),
             Key::ToggleTodo => self.core.toggle_todo(),
             // Vim: Insert back to Normal; outside Insert, what's pending
             // goes. Else nothing of ours to close: on to whoever's next.
             Key::Escape => {
+                // The leader's sequence first, and only that.
+                if self.vim.leader_typed().is_some() {
+                    self.run_vim(VimKey::named("escape"), window, cx);
+                    return;
+                }
                 // The format bar hides; the selection stays.
                 if self.format_bar_escape(true) {
                     cx.notify();
@@ -1591,6 +1786,49 @@ impl Editor {
         }
     }
 
+    /// ⌃K: from the caret to the end of its visual row, one undo step; a
+    /// selection goes, as with ⌫. At the row's end, or on a picture, a
+    /// recording or a divider: nothing.
+    fn delete_to_line_end(&mut self, row_end: bool) {
+        let Some(sel) = self.core.sel else { return };
+        if self.core.cells.is_some() || !sel.is_collapsed() {
+            self.core.delete_selection();
+            return;
+        }
+        let at = sel.caret;
+        if self.core.doc.blocks.iter().any(|b| b.id == at.block && b.kind.is_atomic()) {
+            return;
+        }
+        // Before the first paint there are no rows: the text's own line.
+        let line = self.block_text(at.block).map_or(0, |(_, t)| t.get(at.offset..).and_then(|rest| rest.find('\n')).map_or(t.len(), |n| at.offset + n));
+        let end = self.caret_row(row_end).map_or(line, |(_, end, _)| end);
+        if end > at.offset {
+            // As a selection, so ⌘Z shows the words, the caret where it was.
+            self.core.set_sel(Sel { anchor: Pos { block: at.block, offset: end }, caret: at });
+            self.core.delete_selection();
+        }
+    }
+
+    /// ⌥⌘4: the blocks the selection touches become to-dos. One that is a
+    /// to-do already keeps its tick (⌘↩ is the key that ticks).
+    fn turn_todo(&mut self) {
+        let Some(sel) = self.core.sel else { return };
+        let (from, to) = self.core.ordered(sel);
+        let blocks = &self.core.doc.blocks;
+        let at = |id: BlockId| blocks.iter().position(|b| b.id == id);
+        let (Some(from), Some(to)) = (at(from.block), at(to.block)) else { return };
+        // Nothing to turn: no undo step either.
+        let stays = |k: &BlockKind| k.is_atomic() || matches!(k, BlockKind::Todo { .. } | BlockKind::Table(_) | BlockKind::File { .. } | BlockKind::Columns);
+        if blocks[from..=to].iter().all(|b| stays(&b.kind)) {
+            return;
+        }
+        let ticked: Vec<usize> = (from..=to).filter(|&i| blocks[i].kind == BlockKind::Todo { done: true }).collect();
+        self.core.set_kind(BlockKind::Todo { done: false });
+        for i in ticked {
+            self.core.doc.blocks[i].kind = BlockKind::Todo { done: true };
+        }
+    }
+
     /// ⌘↑ / ⌘↓: scroll to the top or bottom, where the caret now is.
     fn scroll_to_doc_edge(&mut self, end: bool) {
         let item_ix = if end { self.list.item_count() } else { 0 };
@@ -1611,6 +1849,7 @@ impl Editor {
             Key::Up | Key::SelectUp => {
                 let items = slash::filter(&state.query);
                 if !items.is_empty() {
+                    state.followed.set(None);
                     state.cursor = state.cursor.saturating_sub(1);
                 }
                 true
@@ -1618,6 +1857,7 @@ impl Editor {
             Key::Down | Key::SelectDown => {
                 let items = slash::filter(&state.query);
                 if !items.is_empty() {
+                    state.followed.set(None);
                     state.cursor = (state.cursor + 1).min(items.len() - 1);
                 }
                 true
@@ -1634,6 +1874,7 @@ impl Editor {
                     self.core.backspace();
                 } else {
                     state.query.pop();
+                    state.followed.set(None);
                     state.cursor = 0;
                     self.core.backspace();
                 }
@@ -1705,6 +1946,45 @@ impl Editor {
         self.jump_to_current_hit();
     }
 
+    /// ⌘G / ⇧⌘G, from the note or the find field: the hit after (`back`:
+    /// before) the selection, round again at the ends. The hits are read
+    /// from the note as it is now, which may have been typed in since.
+    /// With the find box closed, it opens.
+    fn find_again(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let in_field = self.find_field.as_ref().is_some_and(|f| f.focus_handle(cx).is_focused(window));
+        if self.read_only || !(in_field || self.focus.is_focused(window)) {
+            cx.propagate();
+            return;
+        }
+        let Some(query) = self.find.as_ref().map(|f| f.query.clone()) else {
+            self.open_find(window, cx);
+            return;
+        };
+        let hits = self.find_hits(&query);
+        let cursor = self.hit_beside_selection(&hits, back);
+        if let Some(state) = self.find.as_mut() {
+            state.hits = hits;
+            state.cursor = cursor;
+        }
+        self.jump_to_current_hit();
+        cx.notify();
+    }
+
+    /// The index in `hits` of the one after (`back`: before) the
+    /// selection, or the first (last) when there is none.
+    fn hit_beside_selection(&self, hits: &[Hit], back: bool) -> usize {
+        let at = |id: BlockId| self.core.doc.blocks.iter().position(|b| b.id == id);
+        let place = |p: Pos| at(p.block).map(|i| (i, p.offset));
+        let sel = self.core.sel.map(|s| self.core.ordered(s)).and_then(|(a, b)| place(a).zip(place(b)));
+        let last = hits.len().saturating_sub(1);
+        let Some((start, end)) = sel else { return if back { last } else { 0 } };
+        if back {
+            hits.iter().rposition(|h| at(h.block).is_some_and(|i| (i, h.range.end) <= start)).unwrap_or(last)
+        } else {
+            hits.iter().position(|h| at(h.block).is_some_and(|i| (i, h.range.start) >= end)).unwrap_or(0)
+        }
+    }
+
     // ---- mouse selection ----
 
     /// Block `id`'s index and text.
@@ -1726,6 +2006,11 @@ impl Editor {
             && self.block_text(block).is_some()
         {
             return Some((Pos { block: self.seen_as(block), offset: 0 }, false));
+        }
+        // Anywhere on a code block is its text.
+        let code = self.images.codes.borrow().iter().find(|(_, b)| b.contains(&p)).map(|(&id, _)| id);
+        if let Some((block, offset, at_end)) = code.and_then(|id| text::hit_test(&self.text_cache, p, &[id])) {
+            return Some((Pos { block, offset }, at_end));
         }
         // A table's cells are laid out each on its own.
         let mut ids: Vec<BlockId> = Vec::with_capacity(self.core.doc.blocks.len());
@@ -2018,28 +2303,38 @@ impl Editor {
     /// the key was consumed and the normal `on_key` dispatch should stop.
     /// Recompute hits from the current query and jump to the first one.
     fn refresh_find(&mut self) {
-        let Some(state) = self.find.as_mut() else { return };
-        state.hits.clear();
-        state.cursor = 0;
-        if state.query.is_empty() {
-            return;
+        let Some(query) = self.find.as_ref().map(|f| f.query.clone()) else { return };
+        let hits = self.find_hits(&query);
+        let any = !hits.is_empty();
+        if let Some(state) = self.find.as_mut() {
+            state.hits = hits;
+            state.cursor = 0;
         }
-        let q = state.query.to_lowercase();
+        if any {
+            self.jump_to_current_hit();
+        }
+    }
+
+    /// Where `query` is in the note, in its order; any case.
+    fn find_hits(&self, query: &str) -> Vec<Hit> {
+        let mut hits = Vec::new();
+        if query.is_empty() {
+            return hits;
+        }
+        let q = query.to_lowercase();
         for b in &self.core.doc.blocks {
             let hay = b.text.text.to_lowercase();
             let mut start = 0usize;
             while let Some(i) = hay[start..].find(&q) {
                 let abs = start + i;
-                state.hits.push(Hit {
+                hits.push(Hit {
                     block: b.id,
                     range: abs..abs + q.len(),
                 });
                 start = abs + q.len().max(1);
             }
         }
-        if !state.hits.is_empty() {
-            self.jump_to_current_hit();
-        }
+        hits
     }
 
     fn jump_to_current_hit(&mut self) {
@@ -2085,6 +2380,19 @@ impl Editor {
         );
         let t = &b.text.text;
         texty && caret >= 1 && t.get(caret - 1..caret) == Some("/") && t[..caret - 1].chars().last().is_none_or(char::is_whitespace)
+    }
+
+    /// The input method composes here now: the block and the range.
+    pub(crate) fn composing(&self) -> Option<(BlockId, std::ops::Range<usize>)> {
+        self.marked.clone()
+    }
+
+    /// The `/query` or `[[title` typed for the menu that's open: the block
+    /// and the range.
+    pub(crate) fn typed_for_a_menu(&self) -> Option<(BlockId, std::ops::Range<usize>)> {
+        let slash = self.slash.as_ref().zip(self.slash_at).map(|(s, (b, at))| (b, at..at + 1 + s.query.len()));
+        let caret = self.core.sel.map(|s| s.caret);
+        slash.or_else(|| self.wiki.as_ref().zip(caret).filter(|(w, c)| c.block == w.block && c.offset >= w.start).map(|(w, c)| (w.block, w.start..c.offset)))
     }
 
     /// The menu opened by typing closes once the caret leaves its
@@ -2199,22 +2507,20 @@ impl Editor {
 // ---- adding pictures ----
 
 impl Editor {
-    /// The file picker (several at once); the picked ones go in after the
-    /// caret's block. GPUI's picker can't filter by extension, so it lists
-    /// every file: `insert_files` skips those that aren't pictures.
+    /// The file picker; the picked ones go in after the caret's block. The
+    /// workspace has it (`paste_pictures`): another note may be shown here
+    /// by the time they're picked.
     fn pick_images(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Insert".into()),
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |ed, cx| ed.insert_files(&paths, None, cx));
-            }
-        })
-        .detach();
+        cx.emit(EditorEvent::PickPictures { place: self.place_for_files(None), rev: self.core.revision() });
+    }
+
+    /// Where picture files go: at gap `at`, or after the caret's block.
+    fn place_for_files(&self, at: Option<usize>) -> learning_skills_core::PastePlace {
+        // Dropped below a note's only, empty line: in that line's place.
+        match self.core.doc.blocks.as_slice() {
+            [b] if matches!(b.kind, BlockKind::Text) && b.text.text.is_empty() && b.children.is_empty() && at != Some(0) => learning_skills_core::PastePlace::After(b.id),
+            _ => self.core.place_for(at),
+        }
     }
 
     /// Picture files stored and inserted, in order: at gap `at`, or after
@@ -2227,7 +2533,7 @@ impl Editor {
         }
         // Stored off the main thread (many large pictures took half a
         // second): the place is kept by block id meanwhile.
-        let place = self.core.place_for(at);
+        let place = self.place_for_files(at);
         cx.emit(EditorEvent::StorePictures { paths, place, rev: self.core.revision() });
     }
 
@@ -2318,10 +2624,11 @@ impl Editor {
     }
 
     /// The gap between blocks nearest `p` (by the middle of each block)
-    /// and a 2pt line across the column there.
+    /// and a 2pt line across the column there. A code block counts with
+    /// its box: the line never runs through its tools.
     fn drop_gap(&self, p: Point<Pixels>) -> Option<(usize, Bounds<Pixels>)> {
         let cache = self.text_cache.borrow();
-        let boxes = self.images.boxes.borrow();
+        let (boxes, codes) = (self.images.boxes.borrow(), self.images.codes.borrow());
         // Only the blocks on screen are laid out (dividers have no text):
         // each with its index, so the gap is between real neighbours.
         let spans: Vec<(usize, Pixels, Pixels, Pixels, Pixels)> = self
@@ -2331,7 +2638,7 @@ impl Editor {
             .iter()
             .enumerate()
             .filter_map(|(i, b)| {
-                let r = boxes.get(&b.id).copied().or_else(|| cache.get(&b.id).map(|l| l.bounds))?;
+                let r = boxes.get(&b.id).or_else(|| codes.get(&b.id)).copied().or_else(|| cache.get(&b.id).map(|l| l.bounds))?;
                 Some((i, r.top(), r.bottom(), r.left(), r.right()))
             })
             .collect();
@@ -2590,6 +2897,19 @@ impl Editor {
         parts.iter().any(|(t, r)| !t.text.get(r.clone()).unwrap_or("").trim().is_empty()).then_some(Picked::Text(parts))
     }
 
+    /// The blocks `ids` with what's under each, for the AI.
+    /// `None`: no words in them (a picture alone).
+    pub(crate) fn blocks_picked(&self, ids: &[BlockId]) -> Option<Picked> {
+        let all = self.core.with_what_is_under(ids);
+        let blocks: Vec<_> = self.core.doc.blocks.iter().filter(|b| all.contains(&b.id)).cloned().collect();
+        let says = |b: &learning_skills_core::Block| match &b.kind {
+            BlockKind::Image { .. } => false,
+            BlockKind::Table(t) => t.rows.iter().flatten().any(|c| !c.text.text.trim().is_empty()),
+            _ => !b.text.text.trim().is_empty(),
+        };
+        blocks.iter().any(says).then_some(Picked::Blocks(blocks))
+    }
+
     /// Show `msg` at the bottom of the view for a few seconds.
     /// The selection as Ask About Selection takes it: as Copy does
     /// (selected cells as their Markdown table). `None` with nothing
@@ -2602,14 +2922,25 @@ impl Editor {
         Some(self.core.selected_text(sel)).filter(|t| !t.trim().is_empty())
     }
 
-    /// ⌘L, or the right-click's item: the selection to the app, which puts
-    /// it on a chip in the AI panel. Nothing selected: nothing.
+    /// ⌘L: the selection to the app, which quotes it in the AI panel, the
+    /// keys left in the note. Nothing selected: nothing.
     pub(crate) fn ask_about_selection(&mut self, cx: &mut Context<Self>) {
+        self.ask_selection(false, cx);
+    }
+
+    /// The right-click's item and the format bar's AI button: ⌘L with the
+    /// mouse, and the keys go to the message field, so what he types next
+    /// never replaces the selection.
+    pub(crate) fn write_about_selection(&mut self, cx: &mut Context<Self>) {
+        self.ask_selection(true, cx);
+    }
+
+    fn ask_selection(&mut self, write: bool, cx: &mut Context<Self>) {
         if self.read_only {
             return;
         }
         if let Some(picked) = self.selection_picked() {
-            cx.emit(EditorEvent::AskAboutSelection(picked));
+            cx.emit(EditorEvent::AskAboutSelection { picked, write });
             self.selection_taken(cx);
         }
     }
@@ -2624,7 +2955,7 @@ impl Editor {
     }
 
     pub(crate) fn show_notice(&mut self, msg: String, cx: &mut Context<Self>) {
-        self.post(Notice { msg, how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.post(Notice { msg, how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// A notice that opens `doc` at `block` when clicked; it stays longer.
@@ -2637,35 +2968,35 @@ impl Editor {
         block: BlockId,
         cx: &mut Context<Self>,
     ) {
-        self.post(Notice { msg, how_long: std::time::Duration::from_secs(12), open: Some((doc, block)), details: None, copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.post(Notice { msg, how_long: std::time::Duration::from_secs(12), open: Some((doc, block)), details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// "Deleted “A”." with Undo (`trash_ui`), for `UNDO_FOR`. It takes the
     /// place at once, even from an earlier Undo.
     pub(crate) fn show_notice_with_undo(&mut self, msg: String, uid: String, cx: &mut Context<Self>) {
-        self.post(Notice { msg, how_long: crate::trash_ui::UNDO_FOR, open: None, details: None, copy: None, undo: Some(NoticeUndo::Delete(uid)), folded: Vec::new(), loss: false }, cx);
+        self.post(Notice { msg, how_long: crate::trash_ui::UNDO_FOR, open: None, details: None, copy: None, undo: Some(NoticeUndo::Delete(uid)), folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// "Moved “A” to “B”." with Undo, for 8 s; a new move's takes its
     /// place at once (note-menu-move-to.md, step 3).
     pub(crate) fn show_move_notice(&mut self, msg: String, cx: &mut Context<Self>) {
-        self.post(Notice { msg, how_long: std::time::Duration::from_secs(8), open: None, details: None, copy: None, undo: Some(NoticeUndo::Move), folded: Vec::new(), loss: false }, cx);
+        self.post(Notice { msg, how_long: std::time::Duration::from_secs(8), open: None, details: None, copy: None, undo: Some(NoticeUndo::Move), folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// An error in plain words, its technical text behind "Copy details";
     /// it stays longer.
     pub(crate) fn show_notice_with_details(&mut self, msg: String, details: String, cx: &mut Context<Self>) {
-        self.post(Notice { msg, how_long: std::time::Duration::from_secs(12), open: None, details: Some(details), copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.post(Notice { msg, how_long: std::time::Duration::from_secs(12), open: None, details: Some(details), copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// A refused link's notice, its target behind "Copy" (link-schemes.md).
     pub(super) fn show_notice_with_copy(&mut self, msg: String, copy: String, cx: &mut Context<Self>) {
-        self.post(Notice { msg, how_long: std::time::Duration::from_secs(8), open: None, details: None, copy: Some(copy), undo: None, folded: Vec::new(), loss: false }, cx);
+        self.post(Notice { msg, how_long: std::time::Duration::from_secs(8), open: None, details: None, copy: Some(copy), undo: None, folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// A plain notice for `how_long`.
     fn show_notice_for(&mut self, msg: String, how_long: std::time::Duration, cx: &mut Context<Self>) {
-        self.post(Notice { msg, how_long, open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.post(Notice { msg, how_long, open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// Show `n`; one without Undo waits, in order, while a delete's Undo
@@ -2689,7 +3020,7 @@ impl Editor {
             // The same plain words again (each sync round's) wait once; an
             // error with its details, or a refused link with its own
             // target, always waits.
-            let again = n.details.is_none() && self.notice_waiting.back().is_some_and(|w| w.details.is_none() && w.msg == n.msg && w.open == n.open && w.copy == n.copy);
+            let again = n.details.is_none() && self.notice_waiting.back().is_some_and(|w| w.details.is_none() && w.msg == n.msg && w.open == n.open && w.copy == n.copy && w.page == n.page);
             if !again {
                 self.notice_waiting.push_back(n);
             }
@@ -2716,7 +3047,7 @@ impl Editor {
             self.show_now(n, cx);
             return;
         }
-        let again = n.details.is_none() && self.notice_waiting.back().is_some_and(|w| w.details.is_none() && w.msg == n.msg && w.open == n.open && w.copy == n.copy);
+        let again = n.details.is_none() && self.notice_waiting.back().is_some_and(|w| w.details.is_none() && w.msg == n.msg && w.open == n.open && w.copy == n.copy && w.page == n.page);
         if again {
             return;
         }
@@ -2743,18 +3074,25 @@ impl Editor {
             undo: None,
             folded,
             loss: false,
+            page: None,
         });
     }
 
     /// A plain notice that waits its turn (`queue`): the launch's lines,
     /// so none replaces another unseen; the tests' filler.
     pub(crate) fn queue_notice(&mut self, msg: String, cx: &mut Context<Self>) {
-        self.queue(Notice { msg, how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.queue(Notice { msg, how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
+    }
+
+    /// A plain notice that waits its turn, with "Open Its Page" when
+    /// there's a web page to open.
+    pub(crate) fn queue_notice_with_page(&mut self, msg: String, page: Option<String>, cx: &mut Context<Self>) {
+        self.queue(Notice { msg, how_long: std::time::Duration::from_secs(12), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page }, cx);
     }
 
     /// A sync round's notice that opens `doc` at `block` (`queue`).
     pub(crate) fn queue_notice_opening(&mut self, msg: String, doc: learning_skills_core::DocId, block: BlockId, cx: &mut Context<Self>) {
-        self.queue(Notice { msg, how_long: std::time::Duration::from_secs(12), open: Some((doc, block)), details: None, copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.queue(Notice { msg, how_long: std::time::Duration::from_secs(12), open: Some((doc, block)), details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// A sync round's notice of something lost (a title that lost by
@@ -2765,26 +3103,13 @@ impl Editor {
         // Many lost titles: the only place they're said, so it stays until
         // he clicks it.
         let how_long = if list.is_empty() { std::time::Duration::from_secs(12) } else { std::time::Duration::MAX };
-        self.queue(Notice { msg, how_long, open, details: None, copy: None, undo: None, folded: list, loss: true }, cx);
-    }
-
-    /// A notice that says something was lost is showing or waiting: a
-    /// notice that can be left unsaid (a changed key's, `moved_keys`)
-    /// isn't shown then, so it never replaces or delays one.
-    pub(crate) fn loss_showing_or_waiting(&self) -> bool {
-        (self.notice.is_some() && self.notice_loss) || self.notice_waiting.iter().any(|w| w.loss)
+        self.queue(Notice { msg, how_long, open, details: None, copy: None, undo: None, folded: list, loss: true, page: None }, cx);
     }
 
     /// Tests: the waiting notices' words, in order.
     #[cfg(test)]
     pub(crate) fn waiting_texts(&self) -> Vec<String> {
         self.notice_waiting.iter().map(|n| n.msg.clone()).collect()
-    }
-
-    /// Tests: nothing waits any more.
-    #[cfg(test)]
-    pub(crate) fn forget_waiting(&mut self) {
-        self.notice_waiting.clear();
     }
 
     /// After an Undo's restore: the waiting notices, unless the restore
@@ -2809,7 +3134,7 @@ impl Editor {
         }
     }
 
-    fn show_now(&mut self, Notice { msg, how_long, open, details, copy, undo, folded, loss }: Notice, cx: &mut Context<Self>) {
+    fn show_now(&mut self, Notice { msg, how_long, open, details, copy, undo, folded, loss, page }: Notice, cx: &mut Context<Self>) {
         self.notice = Some(msg);
         self.notice_loss = loss;
         self.notice_between = false;
@@ -2817,6 +3142,7 @@ impl Editor {
         self.notice_open = open;
         self.notice_details = details;
         self.notice_copy = copy;
+        self.notice_page = page;
         self.notice_undo_move = matches!(undo, Some(NoticeUndo::Move));
         self.notice_undo = match undo {
             Some(NoticeUndo::Delete(uid)) => Some(uid),
@@ -2910,11 +3236,11 @@ impl Editor {
                     // it and the losses waiting with it, never folded.
                     if self.notice_loss {
                         let at = self.notice_waiting.iter().position(|w| !w.loss).unwrap_or(self.notice_waiting.len());
-                        self.notice_waiting.insert(at, Notice { msg: crate::save_health::SAVED.into(), how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false });
+                        self.notice_waiting.insert(at, Notice { msg: crate::save_health::SAVED.into(), how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page: None });
                         return;
                     }
                     self.show_now(
-                        Notice { msg: crate::save_health::SAVED.into(), how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false },
+                        Notice { msg: crate::save_health::SAVED.into(), how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page: None },
                         cx,
                     );
                 }
@@ -2927,14 +3253,14 @@ impl Editor {
     /// that notice comes back after it.
     pub(crate) fn show_notice_over_failure(&mut self, msg: String, cx: &mut Context<Self>) {
         self.notice_staying = false;
-        self.show_now(Notice { msg, how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.show_now(Notice { msg, how_long: std::time::Duration::from_secs(6), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// The failed save's words between two losses, for a while.
     fn show_not_saved_between(&mut self, cx: &mut Context<Self>) {
         let Some((msg, raw)) = self.not_saved.clone() else { return };
         self.notice_staying = false;
-        self.show_now(Notice { msg, how_long: std::time::Duration::from_secs(6), open: None, details: Some(raw), copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.show_now(Notice { msg, how_long: std::time::Duration::from_secs(6), open: None, details: Some(raw), copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
         self.notice_between = true;
     }
 
@@ -2942,7 +3268,7 @@ impl Editor {
     pub(crate) fn show_not_saved(&mut self, cx: &mut Context<Self>) {
         let Some((msg, raw)) = self.not_saved.clone() else { return };
         self.notice_staying = true;
-        self.show_now(Notice { msg, how_long: std::time::Duration::MAX, open: None, details: Some(raw), copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.show_now(Notice { msg, how_long: std::time::Duration::MAX, open: None, details: Some(raw), copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// The "Not saved" mark, top right of the note's visible part, while
@@ -2987,6 +3313,8 @@ struct Notice {
     folded: Vec<String>,
     /// It says something was lost: never folded.
     loss: bool,
+    /// A web page behind "Open Its Page" (a pack's).
+    page: Option<String>,
 }
 
 /// What a notice's Undo undoes.
@@ -3017,12 +3345,32 @@ fn cx_emit_record(ed: &mut Editor, block_id: BlockId) {
 }
 
 impl Editor {
+    /// The recording that has just ended, if nothing was typed, changed or
+    /// selected since. Asked at each frame too, so a caret that went away
+    /// and came back has moved.
+    fn just_recorded(&mut self) -> Option<BlockId> {
+        let still = (self.core.sel, self.core.revision());
+        self.just_recorded = self.just_recorded.filter(|(_, sel, rev)| (*sel, *rev) == still);
+        self.just_recorded.map(|(id, ..)| id)
+    }
+
     /// Start or Stop Recording's start (`Workspace::toggle_recording`): an
     /// empty recording at the caret, as "/" › Audio recording puts one (an
     /// empty paragraph becomes it, else it goes in after the caret's
-    /// block; at the end with no caret), the caret below it. The
-    /// Workspace's next frame starts the recorder (`pending_record`).
+    /// block, or after all the tries drawn with it; at the end with no
+    /// caret), the caret below it. Right after another recording, it goes
+    /// in after that one, wherever the caret was left. The Workspace's
+    /// next frame starts the recorder (`pending_record`).
     pub(crate) fn record_at_caret(&mut self, cx: &mut Context<Self>) {
+        // After a recording's tries, never between them: in the empty line
+        // right below, if there's one.
+        let on = self.just_recorded().or(self.core.sel.map(|s| s.caret.block));
+        let blocks = &self.core.doc.blocks;
+        if let Some(r) = on.and_then(|id| blocks.iter().position(|b| b.id == id)).and_then(|i| self.tries_at(i)) {
+            let below = blocks.get(r.end).filter(|b| matches!(b.kind, BlockKind::Text) && b.text.text.is_empty() && b.children.is_empty());
+            let block = below.unwrap_or(&blocks[r.end - 1]).id;
+            self.core.set_sel(Sel::caret(Pos { block, offset: 0 }));
+        }
         let caret = self.core.sel.map(|s| s.caret.block);
         let at = caret.and_then(|c| self.core.doc.blocks.iter().position(|b| b.id == c));
         // An empty paragraph becomes it, keeping its id, as "/" does.
@@ -3030,6 +3378,9 @@ impl Editor {
             let b = &self.core.doc.blocks[i];
             if matches!(b.kind, BlockKind::Text) && b.text.text.is_empty() && b.children.is_empty() {
                 let id = b.id;
+                // Undo takes this recording, and not what was before it.
+                self.core.reset_coalesce();
+                self.core.checkpoint();
                 self.apply_slash(id, slash::SlashAction::StartRecording);
                 cx.notify();
                 return;
@@ -3051,6 +3402,7 @@ impl Editor {
         self.core.insert_blocks(vec![BlockKind::Audio { src: String::new(), duration_s: 0.0 }]);
         let made = self.core.doc.blocks.get(place).filter(|b| matches!(b.kind, BlockKind::Audio { .. })).map(|b| b.id);
         if let Some(id) = made {
+            self.record_apart = top.is_none();
             cx_emit_record(self, id);
         }
         cx.notify();
@@ -3201,7 +3553,7 @@ impl Editor {
             let header = self.header.clone();
             self.update_title_marks();
             return reading_row(div()
-                .pb(px(24.))
+                .pb(px(8.))
                 .text_color(color::foreground())
                 // The title's own presses (renaming) don't place the caret.
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3212,7 +3564,7 @@ impl Editor {
         if ix > n {
             return self.backlinks_section(cx);
         }
-        let row = self.tries_at(ix - 1).filter(|r| r.start == ix - 1).unwrap_or(ix - 1..ix);
+        let row = self.row_of(ix - 1).filter(|r| r.start == ix - 1).unwrap_or(ix - 1..ix);
         let lit = self.core.doc.blocks.get(row).map_or(0., |b| b.iter().map(|b| self.flash_of(b.id)).fold(0., f32::max));
         let tag = if self.scrolls { "preview" } else { "editor" };
         let id = self.core.doc.blocks.get(ix - 1).map(|b| b.id);
@@ -3244,6 +3596,11 @@ impl Editor {
             .into_any_element()
     }
 
+    /// Where block `i` (`b`) starts, and its marker's column.
+    fn list_place(&self, i: usize, b: &Block) -> render::Place {
+        self.frame.places.get(i).copied().unwrap_or_else(|| render::Place::in_note(b.depth))
+    }
+
     /// Block `i`, drawn with this frame's state (`Frame`).
     fn block_element(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(b) = self.core.doc.blocks.get(i) else { return div().into_any_element() };
@@ -3252,13 +3609,17 @@ impl Editor {
         if let BlockKind::Table(t) = &b.kind {
             return self.table_element(i, b, t, look, cx);
         }
-        // Tries at one line: all in the first one's row.
-        if let Some(r) = self.tries_at(i) {
+        // Tries of one idea or session: all in the first one's row, and
+        // the one being recorded with them.
+        if let Some(r) = self.row_of(i) {
             return if r.start == i { self.tries_element(r, look, cx) } else { div().into_any_element() };
+        }
+        if let Some((id, shape)) = self.drawing.filter(|(id, _)| *id == b.id) {
+            return render::drawing_row(id, shape, self.list_place(i, b).indent, &self.images, cx);
         }
         let marked = self.marked.as_ref().filter(|(id, _)| *id == b.id).map(|(_, r)| r.clone());
         let row_end = f.row_end && f.sel.is_some_and(|s| s.caret.block == b.id);
-        let extra = render::Extra { number: f.numbers.get(i).copied().flatten(), copied: self.code_copied == Some(b.id), recording: (self.recording == Some(b.id)).then_some(self.recorded_s), clip: self.clips.iter().find(|(id, _)| *id == b.id).map(|(_, c)| *c).unwrap_or_default(), clip_field: self.clip_edit.as_ref().filter(|e| e.id == b.id).map(|e| e.field.clone()), code_scroll: matches!(b.kind, BlockKind::Code { .. }).then(|| self.tables.scroll_handle(b.id)) };
+        let extra = render::Extra { number: f.numbers.get(i).copied().flatten(), place: self.list_place(i, b), copied: self.code_copied == Some(b.id), cut_off: self.cut_off.contains(&b.id), clip: self.clips.iter().find(|(id, _)| *id == b.id).map(|(_, c)| *c).unwrap_or_default(), clip_field: self.clip_edit.as_ref().filter(|e| e.id == b.id).map(|e| e.field.clone()), code_scroll: matches!(b.kind, BlockKind::Code { .. }).then(|| self.tables.scroll_handle(b.id)) };
         let geom = self.images.clone();
         let hl = self.code_highlights(b, cx);
         let wavy = self.misspelled(b.id, Some(&b.kind), &b.text);
@@ -3268,8 +3629,8 @@ impl Editor {
 
     /// A code block's syntax colours, from the cache. Highlighted now if
     /// it's small; a big block (or the first one, before the grammars are
-    /// loaded) is highlighted in the background and drawn plain until
-    /// then. Only blocks drawn get here: the list lays out only those on
+    /// loaded) is highlighted in the background, and keeps the colours it
+    /// had until then (plain, if it had none). Only blocks drawn get here: the list lays out only those on
     /// screen.
     fn code_highlights(&self, b: &Block, cx: &mut Context<Self>) -> Option<crate::highlight::Highlights> {
         use crate::highlight::{self, Lookup};
@@ -3277,13 +3638,17 @@ impl Editor {
         // Plain text (no language, `text`, `mermaid`) costs nothing.
         highlight::lang_token(lang.as_deref())?;
         let dark = crate::theme::dark();
-        let bg = color::muted();
+        let bg = color::code_words_on();
         let text = &b.text.text;
-        let key = highlight::key(text, lang.as_deref(), dark);
+        let plain = color::page_text();
+        // Another set of colours has another ground, and its own words.
+        let look = highlight::look(dark, [bg, plain]) ^ crate::theme::palette() as u64;
+        let key = highlight::key(text, lang.as_deref(), look);
         let mut cache = self.highlights.borrow_mut();
+        let last = |cache: &highlight::Cache| cache.last(b.id.0, text, lang.as_deref(), look, plain);
         match cache.lookup(b.id.0, key) {
             Lookup::Ready(h) => return h,
-            Lookup::Pending => return None,
+            Lookup::Pending => return last(&cache),
             Lookup::Missing => {}
         }
         // Small blocks right away, once their grammar has been used: a
@@ -3292,23 +3657,25 @@ impl Editor {
         if text.len() <= highlight::INLINE_MAX && highlight::warm(lang.as_deref()) {
             let _t = crate::frame_log::span("highlight.sync");
             let h = highlight::highlight(text, lang.as_deref(), dark, bg).map(std::rc::Rc::new);
-            cache.store(b.id.0, key, h.clone());
+            let turn = cache.turn();
+            cache.store(b.id.0, turn, text, lang.as_deref(), look, h.clone());
             return h;
         }
-        cache.pending(b.id.0, key);
+        let meanwhile = last(&cache);
+        let turn = cache.pending(b.id.0, key);
         let (id, text, lang) = (b.id.0, text.clone(), lang.clone());
         cx.spawn(async move |this, cx| {
-            let h = cx
+            let (h, text, lang) = cx
                 .background_executor()
-                .spawn(async move { highlight::highlight(&text, lang.as_deref(), dark, bg) })
+                .spawn(async move { (highlight::highlight(&text, lang.as_deref(), dark, bg), text, lang) })
                 .await;
             let _ = this.update(cx, |ed, cx| {
-                ed.highlights.borrow_mut().store(id, key, h.map(std::rc::Rc::new));
+                ed.highlights.borrow_mut().store(id, turn, &text, lang.as_deref(), look, h.map(std::rc::Rc::new));
                 cx.notify();
             });
         })
         .detach();
-        None
+        meanwhile
     }
 
     /// Start decoding the pictures a screen above and below what's in view
@@ -3426,6 +3793,7 @@ impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _t = crate::frame_log::span("editor.render");
         self.slash_follow_caret();
+        self.just_recorded();
         // The pictures this frame shows and preloads, from here on.
         image::frame_begins(cx.entity_id());
         // A note and a preview (the link's, the search's) both pace.
@@ -3440,6 +3808,9 @@ impl Render for Editor {
             }
         }
         self.had_focus = self.focus.is_focused(window);
+        if self.note_view && self.had_focus {
+            self.first_line();
+        }
         let read_only = self.read_only;
         let inline = self.inline();
         // A reply's selection shows only while it has the focus (pressing
@@ -3469,21 +3840,29 @@ impl Render for Editor {
         // Where the format bar goes, from the same layouts.
         self.format_bar_settle();
         let bar_anchor = self.format_bar_anchor_now();
+        let leader_line = self.vim_cursor_box();
+        self.leader.line = leader_line;
         // Layouts are this frame's: a block scrolled away keeps none, so
         // clicks and the caret never use where it was drawn before.
         cache.borrow_mut().clear();
         self.vim_settle();
+        self.leader_settle(window);
         let vim_caret = (self.vim_commands() && self.focus.is_focused(window))
             .then(|| self.vim.cursor(&self.core))
             .flatten();
-        let look = render::Look { read_only, drag_blocks: !read_only && self.drag_blocks, compact: inline, scale: window.scale_factor(), vim_caret, focused: self.focus.is_focused(window), text: self.text_color };
+        let look = render::Look { read_only, drag_blocks: !read_only && self.drag_blocks, compact: inline, scale: window.scale_factor(), vim_caret, focused: self.focus.is_focused(window), text: self.text_color, reply: self.reply, note_open: self.insert_note_open };
         // Pictures record where they're drawn again this frame.
         self.images.boxes.borrow_mut().clear();
+        self.images.codes.borrow_mut().clear();
         // A block drag that ended elsewhere (let go outside the editor):
         // nothing moved, nothing faded.
         if self.block_drag.is_some() && !cx.has_active_drag() {
             self.block_drag = None;
             self.block_drop = None;
+        }
+        // Files that left the window over the note: no line stays.
+        if !cx.has_active_drag() {
+            self.file_drop = None;
         }
         let drop_line = self.file_drop.or(self.block_drop).map(|(_, b)| b);
         let notice = self.notice.clone();
@@ -3491,6 +3870,7 @@ impl Render for Editor {
         let notice_folded = (!self.notice_folded.is_empty()).then(|| self.notice_folded.join("\n"));
         let notice_details = self.notice_details.clone();
         let notice_copy = self.notice_copy.clone();
+        let notice_page = self.notice_page.clone();
         let notice_undo = self.notice_undo.clone();
         let notice_undo_move = self.notice_undo_move;
         let notice_leaving = self.notice_leaving;
@@ -3527,7 +3907,8 @@ impl Render for Editor {
         for (id, r) in &self.marks {
             search.entry(*id).or_default().extend(r.iter().cloned());
         }
-        self.frame = Frame { sel, span, row_end, numbers: numbers.clone(), look: Some(look), search };
+        let places = if inline { render::reply_places(&self.core.doc.blocks, &numbers, cx.text_system()) } else { Vec::new() };
+        self.frame = Frame { sel, span, row_end, numbers: numbers.clone(), places, look: Some(look), search };
         // Outer = scroll container (bounded by parent), no flex. Inner =
         // flex-col of content. gpui wants scroll and flex layout on
         // different divs to behave reliably.
@@ -3562,13 +3943,12 @@ impl Render for Editor {
                 if sel.is_collapsed() {
                     // A selected picture copies as its Markdown.
                     if let Some(md) = this.core.caret_block_source() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(crate::reply_pictures::for_copy(md)));
+                        let blocks: &[Block] = if this.read_only { &this.core.doc.blocks } else { &[] };
+                        cx.write_to_clipboard(ClipboardItem::new_string(crate::reply_pictures::copied(md, blocks)));
                     }
                     return;
                 }
-                // A reply's drawn SVG: its source, never its file's path.
-                let text = crate::reply_pictures::for_copy(this.core.selected_text(sel));
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                kept::copy(this.core.clip(sel), this.read_only.then_some(&this.core.doc.blocks[..]), cx);
             }))
             .on_action(cx.listener(|this, _: &Cut, _, cx| {
                 if this.read_only {
@@ -3580,11 +3960,11 @@ impl Render for Editor {
                     cx.notify();
                     return;
                 }
-                let Some(sel) = this.core.sel else { return };
-                if sel.is_collapsed() { return; }
-                let text = this.core.selected_text(sel);
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                this.core.delete_selection();
+                if this.keeps_unfinished(cx) {
+                    return;
+                }
+                let Some(clip) = this.core.cut_clip() else { return };
+                kept::copy(clip, None, cx);
                 this.reveal = Some(0);
                 cx.notify();
             }))
@@ -3593,7 +3973,15 @@ impl Render for Editor {
                     return;
                 }
                 let Some(item) = cx.read_from_clipboard() else { return };
-                if this.paste_pictures(&item, cx) {
+                // Pictures go in after the caret's block, over nothing.
+                if this.paste_pictures(&item, cx) || this.keeps_unfinished(cx) {
+                    return;
+                }
+                // Copied here: the blocks themselves.
+                if let Some(clip) = kept::of(&item) {
+                    this.core.paste_clip(&clip, 1);
+                    this.reveal = Some(0);
+                    cx.notify();
                     return;
                 }
                 let Some(mut text) = item.text() else { return };
@@ -3616,6 +4004,9 @@ impl Render for Editor {
                     return;
                 }
                 let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
+                if this.keeps_unfinished(cx) {
+                    return;
+                }
                 this.core.paste_plain(&text);
                 this.reveal = Some(0);
                 cx.notify();
@@ -3628,6 +4019,8 @@ impl Render for Editor {
                     this.open_find(window, cx);
                 }
             }))
+            .on_action(cx.listener(|ed, _: &FindNext, w, cx| ed.find_again(false, w, cx)))
+            .on_action(cx.listener(|ed, _: &FindPrevious, w, cx| ed.find_again(true, w, cx)))
             .on_action(cx.listener(|ed, _: &Enter, w, cx| ed.key(Key::Enter, w, cx)))
             .on_action(cx.listener(|ed, _: &ShiftEnter, w, cx| ed.key(Key::ShiftEnter, w, cx)))
             .on_action(cx.listener(|ed, _: &Backspace, w, cx| ed.key(Key::Backspace, w, cx)))
@@ -3635,6 +4028,7 @@ impl Render for Editor {
             .on_action(cx.listener(|ed, _: &DeleteWordBack, w, cx| ed.key(Key::DeleteWordBack, w, cx)))
             .on_action(cx.listener(|ed, _: &DeleteWordForward, w, cx| ed.key(Key::DeleteWordForward, w, cx)))
             .on_action(cx.listener(|ed, _: &DeleteToLineStart, w, cx| ed.key(Key::DeleteToLineStart, w, cx)))
+            .on_action(cx.listener(|ed, _: &DeleteToLineEnd, w, cx| ed.key(Key::DeleteToLineEnd, w, cx)))
             .on_action(cx.listener(|ed, _: &Tab, w, cx| ed.key(Key::Tab, w, cx)))
             .on_action(cx.listener(|ed, _: &ShiftTab, w, cx| ed.key(Key::ShiftTab, w, cx)))
             .on_action(cx.listener(|ed, _: &MoveLeft, w, cx| ed.key(Key::Left, w, cx)))
@@ -3669,6 +4063,7 @@ impl Render for Editor {
             .on_action(cx.listener(|ed, _: &TurnH3, w, cx| ed.key(Key::TurnH3, w, cx)))
             .on_action(cx.listener(|ed, _: &TurnNumbered, w, cx| ed.key(Key::TurnNumbered, w, cx)))
             .on_action(cx.listener(|ed, _: &TurnBullet, w, cx| ed.key(Key::TurnBullet, w, cx)))
+            .on_action(cx.listener(|ed, _: &TurnTodo, w, cx| ed.key(Key::TurnTodo, w, cx)))
             .on_action(cx.listener(|ed, _: &ToggleTodo, w, cx| ed.key(Key::ToggleTodo, w, cx)))
             .on_action(cx.listener(|ed, _: &Escape, w, cx| ed.key(Key::Escape, w, cx)))
             .on_action(cx.listener(|ed, _: &MoveBlockUp, w, cx| ed.key(Key::BlockUp, w, cx)))
@@ -3869,7 +4264,7 @@ impl Render for Editor {
                     // A note: only the rows on screen are laid out.
                     .when(!inline, |d| {
                         d.child(list(self.list.clone(), cx.processor(Self::list_row)).size_full())
-                            .child(crate::design::scroll::bar("note-bar", self.list.clone()))
+                            .child(crate::design::scroll::bar("note-bar", self.list.clone()).inset(gpui::Edges { bottom: crate::design::shape::sheet_r(), ..Default::default() }))
                     })
                     // A reply: every block (its panel scrolls it).
                     .when(inline, |d| {
@@ -3891,6 +4286,7 @@ impl Render for Editor {
                             entity.update(cx, |ed, cx| {
                                 ed.rehint_rows(window);
                                 ed.vim_after_scroll(window);
+                                ed.leader_after_frame(cx);
                                 // No picture shown anywhere: a timer, then fewer kept.
                                 image::frame_done(cx);
                                 ed.apply_reveal(window);
@@ -3938,11 +4334,14 @@ impl Render for Editor {
                         .child(div().debug_selector(|| "drop-line".into()).w(line.size.width).h(line.size.height).rounded(px(1.)).bg(color::ring())),
                 ))
             })
+            .children(self.floating_outline(viewport, cx))
             .when_some(context_menu, |d, m| d.child(m))
             .children(self.alt_text_dialog(window, cx))
             .children(format_bar)
             .children(wiki_popup)
             .children(self.vim_badge(viewport))
+            .children(self.leader_watch(cx))
+            .children(self.leader_list(viewport, leader_line))
             .children(self.not_saved_mark(viewport, cx))
             .when_some(notice, |d, msg| {
                 // Bottom left of the visible part of the note.
@@ -3974,6 +4373,18 @@ impl Render for Editor {
                                 .cursor_pointer()
                                 .child("Copy")
                                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(target.clone()))),
+                        )
+                    })
+                    .when_some(notice_page, |d, url| {
+                        d.flex().items_center().gap(px(12.)).child(
+                            div()
+                                .id("notice-page")
+                                .debug_selector(|| "notice-page".into())
+                                .flex_none()
+                                .text_color(color::link())
+                                .cursor_pointer()
+                                .child("Open Its Page")
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
                         )
                     })
                     .when_some(notice_undo, |d, uid| {
@@ -4015,7 +4426,7 @@ impl Render for Editor {
                     // "and n more": a click shows what it stands for.
                     .when_some(notice_folded, |d, list| {
                         d.cursor_pointer().on_click(cx.listener(move |ed, _, _, cx| {
-                            ed.show_now(Notice { msg: list.clone(), how_long: std::time::Duration::from_secs(12), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false }, cx);
+                            ed.show_now(Notice { msg: list.clone(), how_long: std::time::Duration::from_secs(12), open: None, details: None, copy: None, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
                         }))
                     })
                     .when_some(notice_open, |d, (doc, block)| {
@@ -4054,6 +4465,7 @@ fn find_box(state: &FindState, field: Entity<TextField>) -> AnyElement {
         format!("{} of {}", state.cursor + 1, count)
     };
     div()
+        .debug_selector(|| "find-box".into())
         .absolute()
         .top(px(8.))
         .right(px(16.))

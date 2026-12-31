@@ -272,3 +272,17 @@ fn an_undo_says_what_it_kept() {
         "Undone; both versions kept in \u{201C}A\u{201D}; except \u{201C}B\u{201D}, which you changed since"
     );
 }
+
+/// Undo of words that gave an untitled note its title takes that away as
+/// a title nobody gave: one given on another device since is kept.
+#[test]
+fn undoing_a_title_from_the_words_says_nobody_gave_it() {
+    for (before, marked) in [("", Some("Words")), ("Mine", None)] {
+        let (mut lib, a) = lib_with("one");
+        lib.title_given(a);
+        lib.set_title(a, before);
+        let e = ai(&mut lib, &[a], |lib| { lib.set_title(a, "Words"); });
+        undo_in(&mut lib, &e);
+        assert_eq!((lib.get(a).unwrap().title.text.as_str(), lib.automatic_title(a)), (before, marked));
+    }
+}

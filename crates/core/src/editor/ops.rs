@@ -3,6 +3,7 @@
 //! a range (non-collapsed sel) delete the range first as part of the
 //! same checkpoint.
 
+use super::clip::solid;
 use super::{Core, EditKind, PastePlace, Pos, Sel};
 use crate::block::{StartBackspace, remove_atomic};
 use crate::{Block, BlockId, BlockKind, RichText};
@@ -571,8 +572,8 @@ impl Core {
     /// end of the block before it (`back`) or the start of the one after,
     /// whichever there is; a note never ends up with no blocks.
     fn remove_divider(&mut self, idx: usize, back: bool) {
-        // No key ends a recording that runs; deleting it selected does.
-        if !self.doc.blocks[idx].kind.is_recording() {
+        // No key ends a recording that runs.
+        if !self.unfinished(&self.doc.blocks[idx]) {
             self.remove_solid(idx, back);
         }
     }
@@ -1058,7 +1059,9 @@ impl Core {
             // Text first — "undo the markdown shortcut"; a second Backspace
             // does the normal merge-into-previous (`backspace_at_start`,
             // the engine's rule too).
-            let previous = idx.checked_sub(1).map(|p| &self.doc.blocks[p].kind);
+            // One recorded into again counts as one that runs.
+            let running = BlockKind::Audio { src: String::new(), duration_s: 0. };
+            let previous = idx.checked_sub(1).map(|p| &self.doc.blocks[p]).map(|b| if self.unfinished(b) { &running } else { &b.kind });
             match crate::block::backspace_at_start(&self.doc.blocks[idx].kind, previous) {
                 StartBackspace::RemovePrevious => {
                     self.reset_coalesce();
@@ -1120,7 +1123,7 @@ impl Core {
                 return;
             }
             // Just before a divider or a picture: it goes.
-            if self.doc.blocks[idx + 1].kind.is_recording() {
+            if self.unfinished(&self.doc.blocks[idx + 1]) {
                 return;
             }
             if self.doc.blocks[idx + 1].kind.is_atomic() {
@@ -1457,23 +1460,33 @@ impl Core {
     /// last paragraph takes the right half on its end. The caret ends
     /// after the pasted content. No checkpoint (the caller's).
     pub(super) fn paste_markdown_blocks(&mut self, mut parsed: Vec<Block>) {
+        let Some(idx) = self.sel.and_then(|s| self.block_index(s.caret.block)) else { return };
+        let depth = self.doc.blocks[idx].depth;
+        for b in &mut parsed {
+            b.depth = (b.depth + depth).min(16);
+        }
+        self.splice_blocks(parsed, false);
+    }
+
+    /// `paste_markdown_blocks` with each block's depth as it is to be.
+    /// `open_end`: the right half joins the last block whatever it is.
+    pub(super) fn splice_blocks(&mut self, mut parsed: Vec<Block>, open_end: bool) {
         let Some(sel) = self.sel else { return };
         let Some(idx) = self.block_index(sel.caret.block) else { return };
         if parsed.is_empty() {
             return;
         }
-        fn restamp(c: &mut Core, b: &mut Block, depth: u8) {
+        fn restamp(c: &mut Core, b: &mut Block) {
             b.id = c.fresh_id();
             // A pasted block isn't the one links point at.
             b.anchor = None;
-            b.depth = (b.depth + depth).min(16);
             for ch in &mut b.children {
-                restamp(c, ch, 0);
+                restamp(c, ch);
             }
         }
         let depth = self.doc.blocks[idx].depth;
         for b in &mut parsed {
-            restamp(self, b, depth);
+            restamp(self, b);
         }
         let head = &mut self.doc.blocks[idx];
         let tail = head.text.split_off(sel.caret.offset);
@@ -1482,7 +1495,10 @@ impl Core {
         let first = rest.next().expect("not empty");
         let mut inserted = Vec::new();
         let mut replaced = false;
-        if first.kind == BlockKind::Text && first.depth == depth && first.children.is_empty() {
+        // An empty paragraph gives way to one with a colour or an alignment.
+        let plain = first.bg.is_none() && first.align == crate::Align::Left;
+        let joins = plain || !head.text.is_empty() || head.kind != BlockKind::Text;
+        if joins && first.kind == BlockKind::Text && first.depth == depth && first.children.is_empty() {
             head.text.append(&first.text);
         } else if head.text.is_empty() {
             // An empty left half gives way to the first block (an empty
@@ -1502,7 +1518,7 @@ impl Core {
         // The right half: on the end of a last paragraph (or of the
         // caret's own block, everything having joined it), else a block
         // of its own after the paste.
-        if last.kind == BlockKind::Text || (last_at == idx && !replaced) {
+        if open_end || last.kind == BlockKind::Text || (last_at == idx && !replaced) {
             last.text.append(&tail);
         } else if !tail.is_empty() {
             let id = self.fresh_id();
@@ -1775,16 +1791,19 @@ impl Core {
         }
         let Some(si) = self.block_index(start.block) else { return start };
         let Some(ei) = self.block_index(end.block) else { return start };
+        // Ended partway in a block with others nested in it: those are past
+        // the end, so what's left of it stays a block of its own.
+        let keep_end = !self.doc.blocks[ei].children.is_empty() && end.offset < self.doc.blocks[ei].text.len();
         if si == ei {
-            if !self.doc.blocks[si].kind.is_atomic() {
+            if !solid(&self.doc.blocks[si].kind) {
                 self.doc.blocks[si].text.delete(start.offset..end.offset);
             }
-        } else if self.doc.blocks[si].kind.is_atomic() || self.doc.blocks[ei].kind.is_atomic() {
-            // A picture or divider at either end goes whole: what's left
+        } else if solid(&self.doc.blocks[si].kind) || solid(&self.doc.blocks[ei].kind) || keep_end {
+            // A picture, table or file at either end goes whole: what's left
             // of the text block at the other end (if any) stays a block of
             // its own.
-            let start_atomic = self.doc.blocks[si].kind.is_atomic();
-            let end_atomic = self.doc.blocks[ei].kind.is_atomic();
+            let start_atomic = solid(&self.doc.blocks[si].kind);
+            let end_atomic = solid(&self.doc.blocks[ei].kind);
             if !start_atomic {
                 let len = self.doc.blocks[si].text.len();
                 self.doc.blocks[si].text.delete(start.offset..len);
@@ -3210,7 +3229,7 @@ fn is_text_kind(k: &BlockKind) -> bool {
 
 /// The start of a code block as Markdown writes it, three backticks and at
 /// most one word: that word, the language. `None` for any other text.
-fn fence(text: &str) -> Option<Option<String>> {
+pub fn fence(text: &str) -> Option<Option<String>> {
     let lang = text.strip_prefix("```")?.trim();
     if lang.contains(|c: char| c == '`' || c.is_whitespace()) {
         return None;

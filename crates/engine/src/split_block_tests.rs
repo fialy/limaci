@@ -310,3 +310,214 @@ fn a_kind_change_on_a_half_starting_with_a_space_keeps_its_runs() {
     assert_eq!(now.kind, BlockKind::Bullet);
     assert_eq!(now.text, runs, "runs kept, the space too");
 }
+
+/// A paste's lines typed one by one through the phone's calls: Return,
+/// open, type, save.
+fn typed_one_by_one(e: &Engine, uid: &str, id: u64, at: (u32, u32), lines: &[&str]) -> SplitDone {
+    let mut done = e.split_block(uid.into(), id, at.0, at.1).unwrap();
+    for (n, line) in lines.iter().enumerate() {
+        if !line.is_empty() {
+            let mut edit = e.open_block_edit(uid.into(), done.caret_block).unwrap();
+            edit.select(done.caret, done.caret);
+            edit.replace(done.caret, done.caret, line);
+            edit.after_typing();
+            e.save_block_edit(&mut edit).unwrap();
+            done.caret = edit.caret().1;
+        }
+        if n + 1 < lines.len() {
+            done = e.split_block(uid.into(), done.caret_block, done.caret, done.caret).unwrap();
+        }
+    }
+    done
+}
+
+fn owned(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|l| l.to_string()).collect()
+}
+
+/// Every kind of line, in one step and one by one: the same note, the
+/// caret at the same place in it.
+#[test]
+fn a_pastes_lines_are_the_lines_typed_one_by_one() {
+    let lines = [
+        "one", "", "two 😀 ends in spaces  ", "- a dash", "- ", "## ", "a **bold", "bold**", "**all bold**", "`code` in it", "see [x](https://example.com)",
+        "[[SYNC TEST split]]", "[ ] ", "> ", "1. ", "", "", "---", "عربي", "last",
+    ];
+    for (n, kind) in [BlockKind::Text, BlockKind::Bullet, BlockKind::Ordered, TODO, DONE, BlockKind::Quote, BlockKind::Heading { level: 2 }].iter().enumerate() {
+        let list_kind = matches!(kind, BlockKind::Bullet | BlockKind::Ordered | BlockKind::Todo { .. });
+        for depth in 0..=(if list_kind { 2 } else { 0 }) {
+            for at in [(0, 0), (3, 3), (2, 6), (9, 9)] {
+                let (a, b) = (engine(&format!("lines-a-{n}-{depth}-{}", at.0)), engine(&format!("lines-b-{n}-{depth}-{}", at.0)));
+                let (ua, ub) = (list(&a, kind, depth, "some text"), list(&b, kind, depth, "some text"));
+                let one = a.paste_lines(ua.clone(), 101, at.0, at.1, owned(&lines)).unwrap();
+                let each = typed_one_by_one(&b, &ub, 101, at, &lines);
+                let (sa, sb) = (stored(&a, &ua), stored(&b, &ub));
+                let whole = |bs: &[Block]| bs.iter().map(|b| (b.kind.clone(), b.depth, b.text.clone())).collect::<Vec<_>>();
+                assert_eq!(whole(&sa), whole(&sb), "{kind:?} at depth {depth}, {at:?}");
+                let place = |bs: &[Block], d: &SplitDone| (bs.iter().position(|b| b.id.0 == d.caret_block), d.caret);
+                assert_eq!(place(&sa, &one), place(&sb, &each), "the caret, {kind:?} at depth {depth}, {at:?}");
+                assert_eq!(one.changed[0], one.caret_block);
+                let ids: std::collections::HashSet<_> = sa.iter().map(|b| b.id).collect();
+                assert_eq!(ids.len(), sa.len(), "an id twice");
+            }
+        }
+    }
+}
+
+/// A pasted code block is one, its empty lines and markers as they are,
+/// closed by its fence; what follows it is text again. (The phone lost
+/// every line after the opening fence.)
+#[test]
+fn a_pasted_code_block_keeps_its_lines_and_ends_at_its_fence() {
+    let e = engine("lines-code");
+    let uid = list(&e, &BlockKind::Text, 0, "some text");
+    let done = e.paste_lines(uid.clone(), 101, 9, 9, owned(&["```rust", "let a = 1;", "", "- not a list", "```", "after", "end"])).unwrap();
+    let bs = stored(&e, &uid);
+    let code = BlockKind::Code { lang: Some("rust".into()) };
+    assert_eq!(
+        shape(&bs)[1..],
+        [
+            (BlockKind::Text, 0, "some text".into()),
+            (code, 0, "let a = 1;\n\n- not a list".into()),
+            (BlockKind::Text, 0, "after".into()),
+            (BlockKind::Text, 0, "end".into()),
+        ]
+    );
+    assert_eq!((done.caret_block, done.caret), (bs[4].id.0, 3));
+    // Its fence last, and none at all: the caret after it, and in it.
+    let uid = list(&e, &BlockKind::Text, 0, "");
+    let done = e.paste_lines(uid.clone(), 101, 0, 0, owned(&["```", "x", "```"])).unwrap();
+    let bs = stored(&e, &uid);
+    assert_eq!((bs[bs.len() - 2].text.text.as_str(), bs.last().unwrap().id.0), ("x", done.caret_block));
+    let uid = list(&e, &BlockKind::Text, 0, "a");
+    let done = e.paste_lines(uid.clone(), 101, 1, 1, owned(&["```", "x", "y"])).unwrap();
+    let bs = stored(&e, &uid);
+    assert_eq!((bs.last().unwrap().text.text.as_str(), done.caret_block, done.caret), ("x\ny", bs.last().unwrap().id.0, 3));
+}
+
+/// A fence pasted beside words: they're parted, the code between them.
+/// Its own lines stay as they are (`__name__` isn't bold).
+#[test]
+fn code_pasted_beside_words_gets_its_own_block() {
+    let e = engine("lines-code-beside");
+    let texts = |uid: &str| shape(&stored(&e, uid)[1..]).into_iter().map(|(k, _, t)| (matches!(k, BlockKind::Code { .. }), t)).collect::<Vec<_>>();
+    let line = |code, t: &str| (code, t.to_string());
+    // "before |after": "one" is typed by the field, the rest is here.
+    let uid = list(&e, &BlockKind::Text, 0, "before oneafter");
+    let done = e.paste_lines(uid.clone(), 101, 10, 10, owned(&["```", "x = __name__", "", "    ```", "```", "two"])).unwrap();
+    assert_eq!(texts(&uid), [line(false, "before one"), line(true, "x = __name__\n\n    ```"), line(false, "twoafter")]);
+    assert_eq!((done.caret_block, done.caret), (stored(&e, &uid).last().unwrap().id.0, 3));
+    // Never closed: the words after the caret stay below the code.
+    let uid = list(&e, &BlockKind::Text, 0, "before after");
+    e.paste_lines(uid.clone(), 101, 7, 7, owned(&["```", "x"])).unwrap();
+    assert_eq!(texts(&uid), [line(false, "before "), line(true, "x"), line(false, "after")]);
+    // At the end of "see:", prose after the closing fence.
+    let uid = list(&e, &BlockKind::Text, 0, "see:");
+    e.paste_lines(uid.clone(), 101, 4, 4, owned(&["```rust", "code", "````", "more words"])).unwrap();
+    assert_eq!(texts(&uid), [line(false, "see:"), line(true, "code"), line(false, "more words")]);
+    // Before all the words: no empty block above it.
+    let uid = list(&e, &BlockKind::Text, 0, "hello");
+    e.paste_lines(uid.clone(), 101, 0, 0, owned(&["```", "x", "```", ""])).unwrap();
+    assert_eq!(texts(&uid), [line(true, "x"), line(false, "hello")]);
+    // Two blocks.
+    let uid = list(&e, &BlockKind::Text, 0, "a");
+    e.paste_lines(uid.clone(), 101, 1, 1, owned(&["```", "one", "```", "between", "```", "two", "```", "b"])).unwrap();
+    assert_eq!(texts(&uid), [line(false, "a"), line(true, "one"), line(false, "between"), line(true, "two"), line(false, "b")]);
+}
+
+/// A Return at the end of a table's row makes the table: an empty
+/// paragraph below only when the row was the last block.
+#[test]
+fn return_on_a_tables_row_adds_a_paragraph_only_at_the_end() {
+    let e = engine("split-pipe-row");
+    for (below, want) in [(true, 2), (false, 2)] {
+        let mut bs = vec![block(101, BlockKind::Text, "| a | b |", 0)];
+        if below {
+            bs.push(block(102, BlockKind::Text, "below", 0));
+        }
+        let uid = note_of(&e, bs);
+        e.split_block(uid.clone(), 101, 9, 9).unwrap();
+        let after = stored(&e, &uid);
+        assert!(matches!(after[0].kind, BlockKind::Table(_)));
+        assert_eq!(after.len(), want, "a block below: {below}");
+        assert_eq!(after[1].text.text, if below { "below" } else { "" });
+    }
+}
+
+/// Code and rows pasted into an item with nested items: every line stays
+/// together, above them, as Return's lines do.
+#[test]
+fn a_paste_into_a_parent_item_stays_together() {
+    let e = engine("lines-parent");
+    for lines in [vec!["```", "code", "```", "more words"], vec!["| a | b |", "more words"]] {
+        let uid = note_of(&e, vec![block(101, BlockKind::Bullet, "see:", 0), block(102, BlockKind::Bullet, "child", 1)]);
+        e.paste_lines(uid.clone(), 101, 4, 4, owned(&lines)).unwrap();
+        let texts: Vec<_> = stored(&e, &uid).iter().map(|b| b.text.text.clone()).collect();
+        assert_eq!(texts, ["see:", if lines.len() == 4 { "code" } else { "| a | b |" }, "more words", "child"]);
+    }
+}
+
+/// A fence that says more than its language keeps the words, and its code
+/// and the prose after it stay what they are.
+#[test]
+fn a_fence_with_more_words_keeps_them_above_its_code() {
+    let e = engine("lines-fence-more");
+    let uid = list(&e, &BlockKind::Text, 0, "a");
+    e.paste_lines(uid.clone(), 101, 1, 1, owned(&["```rust ignore", "x = __name__", "```", "prose", "more"])).unwrap();
+    let bs = shape(&stored(&e, &uid)[1..]);
+    assert_eq!(bs.iter().map(|b| b.2.as_str()).collect::<Vec<_>>(), ["a", "```rust ignore", "x = __name__", "prose", "more"]);
+    assert_eq!(bs[2].0, BlockKind::Code { lang: Some("rust".into()) });
+}
+
+/// Thousands of lines don't take the square of their number.
+#[test]
+fn five_thousand_lines_stay_quick() {
+    let e = engine("lines-many");
+    let uid = list(&e, &BlockKind::Text, 0, "some text");
+    let t = std::time::Instant::now();
+    e.paste_lines(uid.clone(), 101, 9, 9, (0..5000).map(|i| format!("line {i}")).collect()).unwrap();
+    assert_eq!(stored(&e, &uid).len(), 5002);
+    println!("5,000 lines: {:?}", t.elapsed());
+}
+
+/// A table's rows stay the text they are: every one, in its place.
+#[test]
+fn a_pasted_tables_rows_stay_text() {
+    let e = engine("lines-table");
+    let uid = list(&e, &BlockKind::Text, 0, "some text");
+    let rows = ["intro", "| a | b |", "| --- | --- |", "| 1 | 2 |", "outro"];
+    let done = e.paste_lines(uid.clone(), 101, 9, 9, owned(&rows)).unwrap();
+    let bs = stored(&e, &uid);
+    assert_eq!(bs[2..].iter().map(|b| b.text.text.as_str()).collect::<Vec<_>>(), rows);
+    assert!(bs[2..].iter().all(|b| b.kind == BlockKind::Text));
+    assert_eq!(done.caret_block, bs.last().unwrap().id.0);
+    // The first line of the paste, which the field already holds, too.
+    let uid = list(&e, &BlockKind::Text, 0, "| a | b |");
+    e.paste_lines(uid.clone(), 101, 9, 9, owned(&["end"])).unwrap();
+    assert_eq!(stored(&e, &uid)[1..].iter().map(|b| b.text.text.as_str()).collect::<Vec<_>>(), ["| a | b |", "end"]);
+}
+
+/// One change for sync, however many lines; refused at any line, none,
+/// and nothing touched.
+#[test]
+fn a_paste_is_one_change_or_none() {
+    let e = engine("lines-one-change");
+    e.with(|s| Ok(learning_skills_store::log::enable_sync(&s.conn, Some("lib-own"))?)).unwrap();
+    let uid = list(&e, &BlockKind::Text, 0, "some text");
+    e.with(|s| Ok(s.conn.execute("UPDATE pending_changes SET sent = 1, pushed = 1", []).map(drop)?)).unwrap();
+    let before = stored(&e, &uid);
+    assert!(matches!(e.paste_lines(uid.clone(), 999, 0, 0, owned(&["a"])), Err(EngineError::NotFound)));
+    let huge = "x".repeat(17 * 1024 * 1024);
+    assert!(e.paste_lines(uid.clone(), 101, 4, 4, vec!["kept?".into(), huge]).is_err());
+    // Refused half way, after lines that went in.
+    let nested = e.edit_blocks(&uid, |s, blocks| {
+        crate::blocks::split_one(blocks, 101, 9, 9, true)?;
+        crate::blocks::type_one(&s.assets, blocks, 999, 0, "b")
+    });
+    assert!(nested.is_err());
+    assert_eq!(stored(&e, &uid), before, "a refused paste left something");
+    assert_eq!(body_changes(&e), 0);
+    e.paste_lines(uid.clone(), 101, 9, 9, (0..600).map(|i| format!("line {i}")).collect()).unwrap();
+    assert_eq!(stored(&e, &uid).len(), before.len() + 600);
+    assert_eq!(body_changes(&e), 1, "one change");
+}

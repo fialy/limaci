@@ -32,10 +32,16 @@ fn key(conn: &Connection, list: List) -> (String, List) {
 
 /// The notes in `list` in `conn`'s library. Lists that can't be read
 /// show no badges; the AI's path refuses everything then
-/// (`ai_lock::UNREADABLE`).
+/// (`ai_lock::UNREADABLE`). A failed read isn't kept: the next one tries
+/// again.
 pub fn list_in(conn: &Connection, list: List) -> HashSet<DocId> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.entry(key(conn, list)).or_insert_with(|| crate::ai_lock::ids_in(conn, list).unwrap_or_default().into_iter().collect()).clone()
+    let key = key(conn, list);
+    if let Some(ids) = cache.get(&key) {
+        return ids.clone();
+    }
+    let Ok(ids) = crate::ai_lock::ids_in(conn, list) else { return HashSet::new() };
+    cache.entry(key).or_insert_with(|| ids.into_iter().collect()).clone()
 }
 
 /// The notes locked in `conn`'s library.
@@ -120,10 +126,28 @@ pub fn toggle_hands_off_in(conn: &Connection, id: DocId) -> Result<bool, String>
     set_list_in(conn, List::HandsOff, &[id], on)
 }
 
-/// The row menu's "Lock from AI on this Mac" / "Unlock for AI".
+/// The row menu's "Lock from AI on this Mac" / "Unlock for AI". The menu
+/// uses `toggle_said_in`; tests use this.
+#[cfg(test)]
 pub fn toggle_in(conn: &Connection, id: DocId) -> Result<bool, String> {
+    toggle_said_in(conn, id).map(|t| t.cut)
+}
+
+/// `toggle_in`, with whether it locked.
+fn toggle_said_in(conn: &Connection, id: DocId) -> Result<Toggled, String> {
     let on = !list_now(conn, List::Locked)?.contains(&id);
-    set_in(conn, &[id], on)
+    set_in(conn, &[id], on).map(|cut| Toggled { cut, locked: on, words: None })
+}
+
+/// What a click on a lock item did.
+#[derive(Debug)]
+pub struct Toggled {
+    /// It cut the chats (`ai_lock::set_in`).
+    pub cut: bool,
+    /// It locked (it unlocked, otherwise).
+    pub locked: bool,
+    /// What's said about it, if anything.
+    pub words: Option<String>,
 }
 
 /// Whether `id` and every note under it are locked.
@@ -136,22 +160,22 @@ pub fn subtree_locked(conn: &Connection, lib: &Library, id: DocId) -> bool {
 /// The menu uses `toggle_subtree_said_in`, for its words; tests use this.
 #[cfg(test)]
 pub fn toggle_subtree_in(conn: &Connection, lib: &Library, id: DocId) -> Result<bool, String> {
-    toggle_subtree_said_in(conn, lib, id).map(|(cut, _)| cut)
+    toggle_subtree_said_in(conn, lib, id).map(|t| t.cut)
 }
 
 /// `toggle_subtree_in`, with what it says. An unlock skips each note a
 /// newer version of Robora locked (`newer_mark_in`: covering that mark
 /// would open a lock this build can't read), writes nothing for it, and
 /// still unlocks the notes under it; the words count the ones skipped.
-pub fn toggle_subtree_said_in(conn: &Connection, lib: &Library, id: DocId) -> Result<(bool, Option<String>), String> {
+pub fn toggle_subtree_said_in(conn: &Connection, lib: &Library, id: DocId) -> Result<Toggled, String> {
     let all = with_descendants(lib, id);
     let locked = list_now(conn, List::Locked)?;
     if !all.iter().all(|d| locked.contains(d)) {
-        return set_in(conn, &all, true).map(|cut| (cut, None));
+        return set_in(conn, &all, true).map(|cut| Toggled { cut, locked: true, words: None });
     }
     let (newer, rest): (Vec<DocId>, Vec<DocId>) = all.into_iter().partition(|&d| newer_lock_in(conn, d));
     let cut = if rest.is_empty() { false } else { set_in(conn, &rest, false)? };
-    Ok((cut, newer_stays_words(newer.len())))
+    Ok(Toggled { cut, locked: false, words: newer_stays_words(newer.len()) })
 }
 
 /// Note `id` carries a mark a newer version wrote. Unreadable: as if it
@@ -165,8 +189,8 @@ fn newer_lock_in(conn: &Connection, id: DocId) -> bool {
 pub fn newer_stays_words(n: usize) -> Option<String> {
     match n {
         0 => None,
-        1 => Some("1 note stays locked: a newer version of Robora locked it.".into()),
-        n => Some(format!("{n} notes stay locked: a newer version of Robora locked them.")),
+        1 => Some("1 note stays locked: a newer version of Limaci locked it.".into()),
+        n => Some(format!("{n} notes stay locked: a newer version of Limaci locked them.")),
     }
 }
 
@@ -250,6 +274,8 @@ pub trait LockHost: Sized + 'static {
     fn chat_open(&self, cx: &App) -> bool;
     /// `details`: what Copy Details copies, if the notice has it.
     fn lock_notice(&mut self, msg: String, details: Option<String>, cx: &mut Context<Self>);
+    /// `msg` after any other notice, with a way to open pack `id`'s page.
+    fn pack_notice(&mut self, msg: String, id: &str, cx: &mut Context<Self>);
     /// A lock cut the saved chats: what runs now stops, and the open chat
     /// is cut too.
     fn chats_cut(&mut self, cx: &mut Context<Self>);
@@ -272,9 +298,13 @@ impl LockHost for Workspace {
             None => ed.show_notice(msg, cx),
         });
     }
+    fn pack_notice(&mut self, msg: String, id: &str, cx: &mut Context<Self>) {
+        let page = crate::packs_ui::backend(cx).and_then(|b| b.server).filter(|_| !id.is_empty()).map(|s| crate::packs_mine::page_url(&s, id));
+        self.editor.update(cx, |ed, cx| ed.queue_notice_with_page(msg, page, cx));
+    }
     fn chats_cut(&mut self, cx: &mut Context<Self>) {
         // The running turn has the note's text, or may; Live as well.
-        self.stop_ai(cx);
+        self.stop_ai_for_a_lock(cx);
         self.chat.update(cx, |c, cx| {
             c.cut_here();
             cx.notify();
@@ -338,10 +368,14 @@ pub fn row_menu_items<H: LockHost>(
             cx.listener(move |h: &mut H, _, window, cx| {
                 close_all(h, window, cx);
                 let r = with_host(h, |c| toggle_subtree_said_in(c, h.lock_library(cx), id));
-                let said = r.as_ref().and_then(|r| r.as_ref().ok()).and_then(|(_, w)| w.clone());
-                after_change(h, r.map(|r| r.map(|(cut, _)| cut)), cx);
+                let said = r.as_ref().and_then(|r| r.as_ref().ok()).and_then(|t| t.words.clone());
+                let locked = matches!(&r, Some(Ok(t)) if t.locked);
+                after_change(h, r.map(|r| r.map(|t| t.cut)), cx);
                 if let Some(w) = said {
                     h.lock_notice(w, None, cx);
+                }
+                if locked {
+                    say_in_pack(h, id, cx);
                 }
             }),
         ),
@@ -365,7 +399,7 @@ fn holder_title(r: &Reading, lib: &Library) -> String {
 }
 
 /// A note locked by a mark this build can't read (a newer version's).
-pub const NEWER_LOCK: &str = "Locked from AI by a newer version of Robora";
+pub const NEWER_LOCK: &str = "Locked from AI by a newer version of Limaci";
 
 /// The lock item: for a newer version's lock, `NEWER_LOCK`, greyed;
 /// "Locked by “Parent”", greyed, for a note locked only
@@ -415,6 +449,44 @@ fn after_item<H: LockHost>(h: &mut H, id: DocId, r: Option<Result<bool, String>>
     }
 }
 
+/// After a lock on note `id`: if it, or a note under it, is in a pack
+/// published from this Mac, that the pack online stays as it is.
+fn say_in_pack<H: LockHost>(h: &mut H, id: DocId, cx: &mut Context<H>) {
+    let packs = with_host(h, |c| crate::packs_publish::published_with_in(c, h.lock_library(cx), id)).unwrap_or_default();
+    let packs = crate::packs_publish::not_on_its_way(packs, cx);
+    if let Some(words) = in_pack_words(&packs) {
+        h.pack_notice(words, &packs[0].id, cx);
+    }
+}
+
+/// "This note is in your pack “Title”; …", naming the first pack and how
+/// many more; none: nothing. Then a pack it may be in, sent without an
+/// answer, unless it's one of those: an update of it, or by its title.
+fn in_pack_words(packs: &[crate::packs_publish::PublishedPack]) -> Option<String> {
+    let known = packs.iter().filter(|p| p.unsure.is_none()).count();
+    let (packs, unsure) = packs.split_at(known);
+    let maybe = unsure.iter().find(|u| packs.iter().all(|p| p.title != u.title && p.id != u.id));
+    let Some(first) = packs.first() else {
+        let first = maybe?;
+        let who = if first.under { "A note under this one" } else { "This note" };
+        if !first.id.is_empty() {
+            return Some(format!("{who} may be in the new version of your pack \u{201C}{}\u{201D}, sent without an answer; locking doesn\u{2019}t take it out.", first.title));
+        }
+        return Some(format!("{who} may be in your pack \u{201C}{}\u{201D}, sent without an answer; locking doesn\u{2019}t take it out. My Packs shows whether it\u{2019}s online.", first.title));
+    };
+    let maybe = match maybe {
+        Some(u) if !u.id.is_empty() => format!(" It may also be in the new version of \u{201C}{}\u{201D}.", u.title),
+        Some(u) => format!(" It may also be in \u{201C}{}\u{201D}: My Packs shows whether that\u{2019}s online.", u.title),
+        None => String::new(),
+    };
+    let who = if first.under { "A note under this one" } else { "This note" };
+    let (more, it) = match packs.len() - 1 {
+        0 => (String::new(), "the pack"),
+        n => (format!(" and {n} more"), "them"),
+    };
+    Some(format!("{who} is in your pack \u{201C}{}\u{201D}{more}; locking doesn\u{2019}t take it out of {it}.{maybe}", first.title))
+}
+
 /// "AI hands off" / "Let AI edit" for note `id`, with its words and
 /// whether it's offered (`hands_off_words`).
 fn hands_off_item<H: LockHost>(
@@ -425,7 +497,7 @@ fn hands_off_item<H: LockHost>(
     close: impl Fn(&mut H, &mut Window, &mut Context<H>) + 'static,
     cx: &mut Context<H>,
 ) -> MenuItem {
-    MenuItem::new(elem, label).icon(if on { "pencil" } else { "pencil-off" }).disabled(!offered).on_click(cx.listener(
+    MenuItem::new(elem, label).icon(if on { "pencil" } else { "snail-off" }).disabled(!offered).on_click(cx.listener(
         move |h: &mut H, _, window, cx| {
             close(h, window, cx);
             let r = with_host(h, |c| toggle_hands_off_in(c, id));
@@ -452,8 +524,12 @@ fn lock_item<H: LockHost>(
     MenuItem::new(elem, label).icon(if locked { "lock-open" } else { "lock" }).disabled(!offered).on_click(cx.listener(
         move |h: &mut H, _, window, cx| {
             close(h, window, cx);
-            let r = with_host(h, |c| toggle_in(c, id));
-            after_item(h, id, r, cx);
+            let r = with_host(h, |c| toggle_said_in(c, id));
+            let locked = matches!(&r, Some(Ok(t)) if t.locked);
+            after_item(h, id, r.map(|r| r.map(|t| t.cut)), cx);
+            if locked {
+                say_in_pack(h, id, cx);
+            }
         },
     ))
 }
@@ -583,14 +659,14 @@ pub(crate) fn after_opened(ws: &mut Workspace, opened: &[(DocId, Opened)], cx: &
 pub const MOVE_NOTICE: &str = "Moved under a note locked from AI. From here on, the assistant no longer has what was said in your chats before.";
 pub const CHAT_NOTICE: &str = "Locked from AI. From here on, the assistant no longer has what was said in your chats before.";
 
-/// The mark after a note's title: a lock for a locked note, a crossed
-/// pencil for a hands-off one, nothing otherwise.
+/// The mark after a note's title: a lock for a locked note, the
+/// snail's shell crossed out for a hands-off one, nothing otherwise.
 fn mark<H: LockHost>(h: &H, id: DocId) -> Option<gpui::Svg> {
     let (locked, hands_off) = with_host(h, |c| (is_locked_in(c, id), is_hands_off_in(c, id))).unwrap_or((false, false));
     if locked {
         Some(icon("lock", 12., color::muted_foreground()).ml_1().debug_selector(|| "ai-lock-badge".into()))
     } else if hands_off {
-        Some(icon("pencil-off", 12., color::muted_foreground()).ml_1().debug_selector(|| "ai-hands-off-badge".into()))
+        Some(icon("snail-off", 12., color::muted_foreground()).ml_1().debug_selector(|| "ai-hands-off-badge".into()))
     } else {
         None
     }
@@ -648,6 +724,34 @@ pub fn copy_level_in(conn: &Connection, src: DocId, parent: Option<DocId>) -> ru
 /// The copy's level, in its save's transaction (`copy_level_in` said which).
 pub fn mark_copy_in(conn: &Connection, copy: DocId, list: List) -> rusqlite::Result<()> {
     crate::ai_lock::mark_new_in_tx(conn, list, &[copy]).map_err(|e| rusqlite::Error::ToSqlConversionFailure(format!("the copy\u{2019}s AI level: {e}").into()))
+}
+
+/// Whether the database still has note `id`, and it's that note (`slug`):
+/// a sync round may have deleted it, and given its id to a new one,
+/// before the window has read that.
+pub fn still_here_in(conn: &Connection, id: DocId, slug: &str) -> rusqlite::Result<bool> {
+    // A stored '' stands for "n<id>", as the loader reads it.
+    conn.query_row("SELECT EXISTS (SELECT 1 FROM cards WHERE id = ?1 AND (slug = ?2 OR (slug = '' AND ?2 = 'n' || id)))", rusqlite::params![id.0 as i64, slug], |r| r.get(0))
+}
+
+/// New notes `ids` put under `parent` (and its slug), in the transaction that saves them
+/// (a pack's copy): each is locked itself if `parent` reads locked, so it
+/// stays so wherever it's moved. True if they were (then `after_duplicate`).
+/// The lock is read here and an error is an error: notes whose lock isn't
+/// known or can't be written aren't saved.
+pub fn lock_under_in(conn: &Connection, parent: Option<(DocId, &str)>, ids: &[DocId]) -> rusqlite::Result<bool> {
+    let err = |e: String| rusqlite::Error::ToSqlConversionFailure(format!("the new notes\u{2019} lock: {e}").into());
+    let Some((parent, slug)) = parent else { return Ok(false) };
+    // Gone, its lock can't be told any more, and the notes would end up at
+    // the top or under another note, open.
+    if !still_here_in(conn, parent, slug)? {
+        return Err(err("the note they go under is gone".into()));
+    }
+    if !crate::ai_lock::ids_in(conn, List::Locked).map_err(err)?.contains(&parent) {
+        return Ok(false);
+    }
+    crate::ai_lock::mark_new_in_tx(conn, List::Locked, ids).map_err(err)?;
+    Ok(true)
 }
 
 /// After a copy was saved with a level: the badges read that list again.

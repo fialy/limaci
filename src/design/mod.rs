@@ -19,6 +19,7 @@ use gpui::{BoxShadow, Hsla, point, px, rgb};
 pub mod blink;
 pub mod button;
 pub mod dialog;
+pub mod floating;
 pub mod icons;
 pub mod ink;
 pub mod menu;
@@ -100,6 +101,7 @@ pub fn alpha(mut h: Hsla, a: f32) -> Hsla {
 /// (#2c2c2e) and `accent` on them follows (#3a3a3c).
 pub mod color {
     use super::{alpha, dark, hex, mix, neutral::*, pick};
+    use super::floating::table;
     use crate::theme::Theme;
     use gpui::Hsla;
 
@@ -107,6 +109,13 @@ pub mod color {
     /// table's newer tokens; Classic keeps the look from before.
     fn branded() -> bool {
         crate::theme::theme() != Theme::Default
+    }
+
+    fn floating() -> bool {
+        crate::theme::colours() == Theme::Floating
+    }
+    fn of((light, dark_v): (u32, u32)) -> Hsla {
+        pick(light, dark_v)
     }
 
     pub fn foreground() -> Hsla {
@@ -162,53 +171,106 @@ pub mod color {
     pub const PRIMARY_FG_DARK: u32 = 0x17142e;
     /// The accent setting (`theme::accent`); Purple is `BRAND_*`.
     pub fn brand() -> Hsla {
-        let (l, d, _) = crate::theme::accent().colors();
-        pick(l, d)
+        of(accent_pair())
     }
-    /// Buttons, switches, ticked to-dos, what's chosen: the accent.
+    /// The brand's plum, the icon's violet plum (owner, 2026-12-31), in
+    /// every look and with every accent: the thinking mark, Send, the first
+    /// page. The website has the same.
+    pub const PLUM: (u32, u32) = (0x953ea3, 0xe19feb);
+    pub fn plum() -> Hsla {
+        of(PLUM)
+    }
+    /// Words and signs on it.
+    pub fn on_plum() -> Hsla {
+        pick(0xffffff, 0x1a120d)
+    }
+    /// The accent in light and in dark: the saved one's, or Floating
+    /// page's own.
+    pub fn accent_pair() -> (u32, u32) {
+        if floating() {
+            return table().accent;
+        }
+        let (l, d, _) = crate::theme::shown_accent().colors();
+        (l, d)
+    }
+    /// Buttons, ticked to-dos, what's chosen: the accent (in Settings,
+    /// `settings::mark`).
     pub fn primary() -> Hsla {
         brand()
     }
     pub fn primary_foreground() -> Hsla {
-        pick(PRIMARY_FG_LIGHT, crate::theme::accent().colors().2)
+        if floating() {
+            return of(table().on_accent);
+        }
+        pick(PRIMARY_FG_LIGHT, crate::theme::shown_accent().colors().2)
     }
     /// A filled text button (`button::Kind::Primary`): the accent; Ink's
     /// is its text colour, near-black (near-white in dark), whatever the
-    /// accent. Switches, ticks and what's chosen stay `primary`.
+    /// accent (Paper's is the accent in dark too). Ticks and what's chosen
+    /// stay `primary` (not in Settings: `settings::mark`).
     pub fn button_primary() -> Hsla {
+        if floating() {
+            return foreground();
+        }
         if crate::theme::theme() == Theme::Ink {
             return pick(0x191919, 0xefefef);
         }
         primary()
     }
     pub fn button_primary_foreground() -> Hsla {
+        if floating() {
+            return of(table().button_label);
+        }
         if crate::theme::theme() == Theme::Ink {
             return pick(0xffffff, 0x191919);
         }
         primary_foreground()
     }
     pub fn button_primary_hover() -> Hsla {
+        if floating() {
+            return of(table().button_hover);
+        }
         if crate::theme::theme() == Theme::Ink {
             return pick(0x3c3c3c, 0xd7d7d7);
         }
         primary_hover()
     }
-    /// Send and Stop in the AI panel: the accent; Ink's are Robora's own
-    /// Purpleheart (`docs/design/brand.md`), whatever the accent.
+    /// A Send that can't be pressed (`send` is one that can, and Stop):
+    /// Floating's is its main button's. In the older themes both are the
+    /// accent; Ink's is the brand's Purpleheart (`docs/design/brand.md`),
+    /// Blue in dark (owner, 2026-12-29: no pink there), whatever the accent.
     pub fn signature() -> Hsla {
+        if floating() {
+            return button_primary();
+        }
         if crate::theme::theme() == Theme::Ink {
-            return pick(0x7a2d5c, 0xe6a3cc);
+            return pick(0x7a2d5c, 0x84b9f3);
         }
         primary()
     }
     pub fn signature_foreground() -> Hsla {
+        if floating() {
+            return button_primary_foreground();
+        }
         if crate::theme::theme() == Theme::Ink {
-            return pick(0xffffff, 0x1a120d);
+            return pick(0xffffff, 0x0b1a2e);
         }
         primary_foreground()
     }
     pub fn signature_hover() -> Hsla {
         alpha(signature(), 0.8)
+    }
+    /// A Send that can be pressed, and the Stop it turns into: the icon's
+    /// plum (the owner, 2026-12-30: no other button). The same in both sets of colours and
+    /// both layouts, whatever accent is saved. The older themes keep theirs.
+    pub fn send() -> Hsla {
+        if floating() { plum() } else { signature() }
+    }
+    pub fn send_foreground() -> Hsla {
+        if floating() { on_plum() } else { signature_foreground() }
+    }
+    pub fn send_hover() -> Hsla {
+        if floating() { pick(0xa248b1, 0xebb8f3) } else { signature_hover() }
     }
     /// Selected text's fill: the accent, faint (25% in the brand themes).
     pub fn selection() -> Hsla {
@@ -223,18 +285,27 @@ pub mod color {
     }
     /// The text caret.
     pub fn caret() -> Hsla {
+        if floating() {
+            return link();
+        }
         brand()
     }
     /// Tooltips stay neutral, so they don't read as buttons. Ink's is
     /// dark in both looks (a raised grey in dark).
     pub fn tooltip() -> Hsla {
-        if crate::theme::theme() == Theme::Ink {
+        if floating() {
+            return of(table().tooltip);
+        }
+        if crate::theme::colours() == Theme::Ink {
             return pick(0x0b0b0b, 0x303030);
         }
         pick(N900, N200)
     }
     pub fn tooltip_foreground() -> Hsla {
-        if crate::theme::theme() == Theme::Ink {
+        if floating() {
+            return of(table().tooltip_text);
+        }
+        if crate::theme::colours() == Theme::Ink {
             return pick(0xffffff, 0xededed);
         }
         pick(N50, N900)
@@ -242,7 +313,7 @@ pub mod color {
     /// A tooltip's shortcut, quieter than its label. Ink's is its own
     /// label's colour (the accent's label would be navy on its dark grey).
     pub fn tooltip_key() -> Hsla {
-        if crate::theme::theme() == Theme::Ink {
+        if floating() || crate::theme::colours() == Theme::Ink {
             return tooltip_foreground().opacity(0.6);
         }
         primary_foreground().opacity(0.6)
@@ -254,6 +325,9 @@ pub mod color {
         pick(N100, N800)
     }
     pub fn secondary_foreground() -> Hsla {
+        if floating() {
+            return of(table().on_wash);
+        }
         pick(N900, N50)
     }
     /// What is selected.
@@ -262,6 +336,13 @@ pub mod color {
             return c;
         }
         pick(N100, N800)
+    }
+    /// The words of `chip::neutral`.
+    pub fn chip_words() -> Hsla {
+        if floating() {
+            return of(table().chip);
+        }
+        if dark() { muted_foreground() } else { hex(0x6b6b6b) }
     }
     /// Captions, icons, row numbers.
     pub fn muted_foreground() -> Hsla {
@@ -283,12 +364,18 @@ pub mod color {
     /// Under the pointer; a ghost button that is on.
     /// A hovered menu row: dark #3a3a3c, a step above `popover`.
     pub fn accent() -> Hsla {
+        if floating() {
+            return of(table().on_menu);
+        }
         if let Some(c) = super::studio::get(super::studio::Tok::Hover) {
             return c;
         }
         pick(N100, 0x3a3a3c)
     }
     pub fn accent_hover() -> Hsla {
+        if floating() {
+            return of(table().on_menu);
+        }
         if let Some(c) = super::studio::get(super::studio::Tok::Hover) {
             return c;
         }
@@ -299,15 +386,19 @@ pub mod color {
         }
     }
     pub fn accent_foreground() -> Hsla {
+        if floating() {
+            return of(table().on_wash);
+        }
         pick(N900, N50)
     }
     pub fn destructive() -> Hsla {
         // In dark the brand themes' red leans orange, apart from the pink
         // accent, and takes a dark label (`destructive_fg`).
-        match crate::theme::theme() {
-            Theme::Paper => return pick(0xc4122b, 0xff7a59),
+        match crate::theme::colours() {
+            Theme::Paper => return hex(0xc4122b),
             Theme::Studio => return pick(0xd6000a, 0xff7a59),
             Theme::Ink => return pick(0xc83839, 0xff7a59),
+            Theme::Floating => return of(table().destructive),
             Theme::Default => {}
         }
         pick(0xe7000b, 0xff6467)
@@ -331,6 +422,9 @@ pub mod color {
     }
     /// A link: the accent, without an underline.
     pub fn link() -> Hsla {
+        if floating() {
+            return of(table().link);
+        }
         brand()
     }
     /// A link's underline: the accent at 60% over the page in the brand
@@ -338,32 +432,41 @@ pub mod color {
     /// accent itself in Classic.
     pub fn link_underline() -> Hsla {
         if branded() {
-            return mix(background(), brand(), 0.6);
+            return mix(background(), link(), 0.6);
         }
         ring()
     }
     /// Under the pointer on the page or in the header (a step off the
     /// page, where `sidebar_hover` is a step off the sidebar).
     pub fn hover_on_page() -> Hsla {
-        match crate::theme::theme() {
-            Theme::Paper => pick(0xe9e1d5, 0x312a25),
+        match crate::theme::colours() {
+            Theme::Paper => hex(0xe9e1d5),
             Theme::Studio => pick(0xe8e8e8, 0x232323),
             Theme::Ink => pick(0xf2f2f2, 0x2a2a2a),
+            Theme::Floating => of(table().hover_on_page),
             Theme::Default => muted(),
         }
     }
     /// Inline code's and code blocks' ground.
     pub fn code_fill() -> Hsla {
-        match crate::theme::theme() {
-            Theme::Paper => pick(0xe9e1d5, 0x2f2723),
+        match crate::theme::colours() {
+            Theme::Paper => hex(0xe9e1d5),
             Theme::Studio => pick(0xe8e8e8, 0x212121),
             Theme::Ink => pick(0xf2f2f2, 0x252525),
+            Theme::Floating => of(table().code),
             Theme::Default => muted(),
         }
+    }
+    /// The ground code's words are made to read on (`highlight`).
+    pub fn code_words_on() -> Hsla {
+        if floating() { of(table().code_words_on) } else { muted() }
     }
     /// The label on `destructive`: dark in the brand themes' dark mode
     /// (white on the orange-red would fail).
     pub fn destructive_fg() -> Hsla {
+        if floating() {
+            return of(table().on_destructive);
+        }
         if branded() {
             return pick(N0, 0x1a120d);
         }
@@ -376,20 +479,72 @@ pub mod color {
         }
         border()
     }
-    /// A study session that's running: the accent in the brand themes
-    /// (level b), green in Classic.
-    pub fn study_running() -> Hsla {
-        if branded() {
-            return brand();
+    /// The person's own message in the AI panel: a step off the panel.
+    pub fn own_message() -> Hsla {
+        if floating() {
+            return of(table().own_message);
         }
-        success()
+        muted()
     }
-    /// The 2pt line on top of the active tab (level b); none in Classic.
-    pub fn active_tab_line() -> Option<Hsla> {
-        branded().then(brand)
+    /// The bar above selected text: the ground and the icon of a mark the
+    /// selection has, and the icon of one it hasn't.
+    pub fn mark_on() -> (Hsla, Hsla) {
+        if floating() { (of(table().mark_on), of(table().mark_on_icon)) } else { (alpha(primary(), 0.16), primary()) }
+    }
+    pub fn mark_off() -> Hsla {
+        if floating() { muted_foreground() } else { foreground() }
+    }
+    /// Under the pointer on the AI panel.
+    pub fn hover_on_ai() -> Hsla {
+        if floating() { of(table().hover_ai) } else { sidebar_hover() }
+    }
+    /// The AI's message box, its edge without the keys, and what's on it: a
+    /// chip, or a button under the pointer.
+    pub fn ai_box() -> Hsla {
+        if floating() { of(table().ai_box) } else { popover() }
+    }
+    pub fn ai_box_edge() -> Hsla {
+        if floating() { of(table().ai_box_edge) } else { gpui::transparent_black() }
+    }
+    /// The message box's edge while it has the keys.
+    pub fn ai_box_focus() -> Hsla {
+        if floating() { of(table().ai_box_focus) } else { quiet_line() }
+    }
+    /// A question that waits in the chat: its line.
+    pub fn waiting_edge() -> Hsla {
+        if floating() { of(table().ai_box_edge) } else { border() }
+    }
+    pub fn on_ai_box() -> Hsla {
+        if floating() { of(table().on_ai_box) } else { muted() }
+    }
+    /// The card with the AI's question, and its line: as the message box.
+    pub fn ask_card() -> Hsla {
+        if floating() { ai_box() } else { card() }
+    }
+    pub fn ask_edge() -> Hsla {
+        if floating() { ai_box_edge() } else { border() }
+    }
+    /// The × of a chip in it, under the pointer.
+    pub fn on_ai_chip() -> Hsla {
+        if floating() { of(table().on_ai_chip) } else { sidebar_hover() }
+    }
+    /// The pane beside a recording: on the window's ground, not a sheet.
+    pub fn said_surface() -> Hsla {
+        if floating() { crate::theme::window_surface() } else { agent_surface() }
+    }
+    /// A line that says where the keys are without calling for the eye (the
+    /// AI's message box), and "Untitled" on the page.
+    pub fn quiet_line() -> Hsla {
+        if floating() {
+            return of(table().tick);
+        }
+        muted_foreground()
     }
     /// A link to a note that doesn't exist.
     pub fn link_broken() -> Hsla {
+        if floating() {
+            return of(table().link_broken);
+        }
         alpha(muted_foreground(), 0.7)
     }
     /// A block a link just opened at, briefly.
@@ -417,10 +572,11 @@ pub mod color {
         pick(0xbb4d00, 0xffd230)
     }
     pub fn warning_soft() -> Hsla {
-        match crate::theme::theme() {
-            Theme::Paper => return pick(0xf6e5cc, 0x3c2b0b),
+        match crate::theme::colours() {
+            Theme::Paper => return hex(0xf6e5cc),
             Theme::Studio => return pick(0xfaecd6, 0x302509),
             Theme::Ink => return pick(0xfff6e3, 0x2b2519),
+            Theme::Floating => return of(table().warning_soft),
             Theme::Default => {}
         }
         alpha(warning(), if dark() { 0.15 } else { 0.1 })
@@ -431,14 +587,24 @@ pub mod color {
     pub fn success_foreground() -> Hsla {
         hex(N0)
     }
-    /// The 1pt line between the AI panel and what's beside it (the right
-    /// panel, and the note in the title row). Heartwood's is a step
-    /// brighter than `border`, which fades on the raised AI panel.
+    /// A 1pt line in the AI panel: a turn's edges, a choice's frame.
     pub fn panel_hairline() -> Hsla {
-        if crate::theme::theme() == Theme::Paper && dark() {
-            return hex(0x3d332a);
-        }
         border()
+    }
+    /// The flat layout's lines between the panels and round the open tab.
+    pub fn flat_line() -> Hsla {
+        of(table().flat_line)
+    }
+    /// A panel's divider, pointed at and while it's dragged.
+    pub fn divider_pointed() -> Hsla {
+        of(table().divider_pointed)
+    }
+    pub fn divider_dragged() -> Hsla {
+        of(table().divider_dragged)
+    }
+    /// A to-do's empty box.
+    pub fn tick_box() -> Hsla {
+        if floating() { of(table().tick) } else { border() }
     }
     pub fn border() -> Hsla {
         if let Some(c) = super::studio::get(super::studio::Tok::Border) {
@@ -479,20 +645,15 @@ pub mod color {
     /// wash without an edge, so there it's clear; the 1pt stays, so the
     /// text doesn't move and the focus ring still colours it.
     pub fn field_edge(at_rest: Hsla) -> Hsla {
-        if crate::theme::theme() == Theme::Ink {
+        if crate::theme::colours() == Theme::Ink {
             return gpui::transparent_black();
         }
         at_rest
     }
-    /// The fill of a field that has none in the other themes (Settings'):
-    /// Ink's wash.
-    pub fn field_wash() -> Option<Hsla> {
-        (crate::theme::theme() == Theme::Ink).then(field)
-    }
     /// What floats over the note and must stay opaque (a toast, the find
     /// bar): the field colour; Ink's field is a wash, so its popover.
     pub fn toast_surface() -> Hsla {
-        if crate::theme::theme() == Theme::Ink {
+        if floating() || crate::theme::colours() == Theme::Ink {
             return popover();
         }
         field()
@@ -557,7 +718,7 @@ pub mod color {
     /// dark: `foreground`, as a thin stroke in `muted_foreground` reads
     /// too faint there (Quiet's `sidebar_chevron`).
     pub fn sidebar_chevron() -> Hsla {
-        if dark() {
+        if dark() && !floating() {
             foreground()
         } else {
             muted_foreground()
@@ -577,6 +738,10 @@ pub mod color {
     }
     /// Selected-row background. Dark: 8% (up from 7.2%, as the hover).
     pub fn sidebar_selected() -> Hsla {
+        // Floating page's is the hover's: only what's open is stronger.
+        if floating() {
+            return sidebar_hover();
+        }
         // The brand themes tint it with the accent (level b): 16% over the
         // sidebar, 22% in dark; its text stays AA (10.2 on Paper).
         if branded() {
@@ -593,6 +758,163 @@ pub mod color {
             alpha(hex(N950), 0.072)
         }
     }
+    /// A chosen row in a menu or a picker, on a popover.
+    pub fn menu_selected() -> Hsla {
+        if floating() {
+            return of(table().on_menu);
+        }
+        sidebar_selected()
+    }
+    /// The sidebar's search field.
+    pub fn sidebar_search() -> Hsla {
+        if floating() { of(table().search) } else { field() }
+    }
+    /// The selected note, chat and tab in the sidebar, and an open panel's
+    /// button in the title row: Paper's is neutral,
+    /// without the accent (owner, 2026-12-29), a step past the hover in
+    /// both looks; the other themes' is `sidebar_selected`.
+    pub fn sidebar_row_selected() -> Hsla {
+        if floating() {
+            return of(table().open);
+        }
+        if crate::theme::theme() == Theme::Paper {
+            return pick(0xd8c9b0, 0x3a3a3a);
+        }
+        sidebar_selected()
+    }
+    /// The selected search result, on a popover: neutral in Paper too, a
+    /// step lighter in dark than the sidebar's, as its ground is.
+    pub fn search_hit_selected() -> Hsla {
+        if floating() {
+            return of(table().on_menu);
+        }
+        if crate::theme::theme() == Theme::Paper {
+            return pick(0xd8c9b0, 0x404040);
+        }
+        sidebar_selected()
+    }
+    /// The small grey text on it (its path, its snippet, a searched title):
+    /// `muted_foreground` alone is under 4.5:1 there.
+    pub fn search_hit_quiet() -> Hsla {
+        mix(muted_foreground(), foreground(), 0.35)
+    }
+    /// Settings' card (owner, 2026-12-29, "No pink"): nothing chosen,
+    /// focused or on is in the accent there; it's the text's colour.
+    /// Paper's values are the design's (light: in dark it has Ink's);
+    /// Studio, Ink and Classic take the same steps from their own tokens.
+    /// All opaque.
+    pub mod settings {
+        use super::{Theme, background, dark, foreground, hex, mix, muted_foreground, popover};
+        use gpui::Hsla;
+
+        fn paper(v: u32) -> Option<Hsla> {
+            (crate::theme::colours() == Theme::Paper).then(|| hex(v))
+        }
+        /// The Floating page's colours, from its own table.
+        fn floating(t: super::super::studio::Tok) -> Option<Hsla> {
+            super::floating().then(|| super::super::floating::value(t, dark()))
+        }
+        /// The chosen outline, a switch that's on, the focus ring, the
+        /// check's disc, a filled button, how far a move has come.
+        pub fn mark() -> Hsla {
+            foreground()
+        }
+        /// A filled button under the pointer: a step towards the page.
+        pub fn mark_hover() -> Hsla {
+            mix(mark(), page(), 0.15)
+        }
+        /// Selected text in a field: the mark, faint.
+        pub fn selection() -> Hsla {
+            super::alpha(mark(), 0.2)
+        }
+        /// On `mark`: the knob of a switch that's on, the check, a filled
+        /// button's label.
+        pub fn on_mark() -> Hsla {
+            if dark() || super::floating() { background() } else { hex(0xffffff) }
+        }
+        /// The knob of a switch that's off.
+        pub fn knob_off() -> Hsla {
+            if super::floating() { super::of(super::table().knob) } else { hex(0xffffff) }
+        }
+        /// The track of a switch that's off.
+        pub fn track_off() -> Hsla {
+            paper(0xb9ab99).unwrap_or_else(|| mix(page(), muted_foreground(), 0.47))
+        }
+        /// The sections' side, the darkest of the three grounds.
+        pub fn side() -> Hsla {
+            paper(0xefe5d3).or_else(|| floating(super::super::studio::Tok::Surface)).unwrap_or_else(|| if dark() { background() } else { mix(popover(), foreground(), 0.06) })
+        }
+        /// The page beside it.
+        pub fn page() -> Hsla {
+            paper(0xf7f0e4).or_else(|| floating(super::super::studio::Tok::Page)).unwrap_or_else(|| {
+                if dark() {
+                    // Classic's is glass over the window; here it's solid.
+                    let mut c = crate::theme::window_surface();
+                    c.a = 1.;
+                    c
+                } else {
+                    mix(popover(), foreground(), 0.025)
+                }
+            })
+        }
+        /// A group's box on the page.
+        pub fn group() -> Hsla {
+            paper(0xfbf7ef).or_else(|| floating(super::super::studio::Tok::Page)).unwrap_or_else(popover)
+        }
+        /// A text field's fill, always opaque: the focus ring is painted
+        /// as a full rectangle behind the field, so it shows through one
+        /// without a fill. Ink's steps from the box: its field's wash in
+        /// light, the page in dark (the wash there leaves a placeholder at
+        /// 4.1:1). On the page itself only the field's edge shows, so here
+        /// Ink's fields keep theirs at rest.
+        pub fn field() -> Hsla {
+            match crate::theme::colours() == Theme::Ink {
+                true if dark() => page(),
+                true => group().blend(super::field()),
+                false => group(),
+            }
+        }
+        /// The selected section, and the chosen assistant's card.
+        pub fn selected() -> Hsla {
+            if super::floating() {
+                return super::of(super::table().open);
+            }
+            paper(0xddcfb8).unwrap_or_else(|| mix(side(), foreground(), if dark() { 0.14 } else { 0.09 }))
+        }
+        /// Under the pointer on the side: halfway to `selected`.
+        pub fn hover() -> Hsla {
+            mix(side(), selected(), 0.5)
+        }
+        /// Under the pointer in a group's box.
+        pub fn group_hover() -> Hsla {
+            if super::floating() {
+                // Its selected is as white as its page.
+                return super::of(super::table().on_menu);
+            }
+            mix(group(), selected(), 0.5)
+        }
+        /// Options side by side: their track, and the chosen one's
+        /// segment, lighter than the track in both looks.
+        pub fn track() -> Hsla {
+            paper(0xe9e1d5).unwrap_or_else(|| if dark() { side() } else { mix(group(), foreground(), 0.086) })
+        }
+        pub fn segment() -> Hsla {
+            paper(0xffffff).unwrap_or_else(|| match dark() {
+                true => mix(group(), foreground(), 0.16),
+                false if super::floating() => popover(),
+                false => hex(0xffffff),
+            })
+        }
+        /// Quiet text on the side and on a track. The other themes' muted
+        /// is too faint on these greys in light (Classic's is 4.2:1).
+        pub fn quiet() -> Hsla {
+            if dark() || crate::theme::colours() == Theme::Paper {
+                return muted_foreground();
+            }
+            mix(muted_foreground(), foreground(), 0.3)
+        }
+    }
+
     /// Drop indicator while dragging over a row.
     pub fn sidebar_drop() -> Hsla {
         if dark() {
@@ -675,11 +997,7 @@ pub mod chip {
     pub fn neutral() -> (Hsla, Hsla) {
         (
             super::color::secondary(),
-            if dark() {
-                super::color::muted_foreground()
-            } else {
-                hex(0x6b6b6b)
-            },
+            super::color::chip_words(),
         )
     }
     pub fn slot(slot: usize) -> (Hsla, Hsla) {
@@ -718,8 +1036,8 @@ pub const fn touch() -> bool {
     false
 }
 
-/// Shadows: ladder of elevation. 0 flat (`plane`), 1 resting (`xs`, `sm`,
-/// `rest`, `frame`, `sheet`), 2 lifted (`toast`), 3 floating (`popover`),
+/// Shadows: ladder of elevation. 1 resting (`open`, `page`, `xs`,
+/// `sm`, `rest`, `frame`, `sheet`), 2 lifted (`toast`), 3 floating (`popover`),
 /// 4 modal (`dialog`); `sticky` apart. Heavier in dark so they still read.
 pub mod shadow {
     use super::*;
@@ -748,13 +1066,13 @@ pub mod shadow {
         s(c, 0., 0., w)
     }
     /// A framed field's focus ring, outside its 1pt border in the ring
-    /// colour (`text_field::ring`): a 1pt ring of the accent. Ink's is a
-    /// soft glow of it, so the crisp border carries the focus.
+    /// colour (`text_field::ring`): a 1pt ring of the accent.
     pub fn focus() -> Vec<BoxShadow> {
-        if crate::theme::theme() == crate::theme::Theme::Ink {
-            return vec![s(alpha(color::ring(), if dark() { 0.30 } else { 0.12 }), 0., 6., 1.)];
-        }
-        vec![ring(color::ring(), 1.)]
+        focus_in(color::ring())
+    }
+    /// `focus` in another colour than the accent (Settings' fields).
+    pub fn focus_in(c: Hsla) -> Vec<BoxShadow> {
+        vec![ring(c, 1.)]
     }
     /// shadow-xs: fields and outline buttons.
     pub fn xs() -> Vec<BoxShadow> {
@@ -768,11 +1086,16 @@ pub mod shadow {
     pub fn sheet() -> Vec<BoxShadow> {
         vec![drop(0.035, 8., 22., -2.)]
     }
-    /// Level 0: the note plane's left edge over the sidebar.
-    pub fn plane() -> Vec<BoxShadow> {
-        let mut v = vec![drop(0.012, 0., 1., 0.), drop(0.014, 0., 6., 0.)];
-        v[1].offset.x = px(-1.);
-        v
+    /// The note's sheet on the window's ground; none in the flat layout.
+    pub fn page() -> Vec<BoxShadow> {
+        if crate::theme::flat() {
+            return vec![];
+        }
+        vec![ring(rgbaf(0, 0, 0, 0.08), 0.5), s(rgbaf(0, 0, 0, if dark() { 0.3 } else { 0.07 }), 2., 8., 0.)]
+    }
+    /// What's open: its note's row in the sidebar, and its tab.
+    pub fn open() -> Vec<BoxShadow> {
+        vec![s(rgbaf(0, 0, 0, if dark() { 0.3 } else { 0.1 }), 1., 2., 0.)]
     }
     /// shadow-sm: the picked segment of a segmented control.
     pub fn sm() -> Vec<BoxShadow> {

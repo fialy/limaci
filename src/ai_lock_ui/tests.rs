@@ -373,7 +373,7 @@ fn a_newer_versions_lock_is_shown_and_not_offered_to_unlock() {
     f.conn.execute("INSERT INTO ai_marks(mark_uid, note_uid, level, hlc) VALUES ('m-newer', ?, 3, '')", [&uid]).unwrap();
     let l = lib(&f);
     let r = reading_in(&f.conn, scales).unwrap();
-    assert_eq!(lock_words(&r, &l), ("Locked from AI by a newer version of Robora".to_string(), false));
+    assert_eq!(lock_words(&r, &l), ("Locked from AI by a newer version of Limaci".to_string(), false));
     assert!(!hands_off_words(&r, &l).1);
 }
 
@@ -400,8 +400,8 @@ fn unlock_everything_skips_a_newer_versions_lock_and_says_so() {
     toggle_subtree_in(&f.conn, &l, f.piano).unwrap();
     newer_on(&f, scales, "m-newer-1");
     assert!(subtree_locked(&f.conn, &l, f.piano));
-    let (_, said) = toggle_subtree_said_in(&f.conn, &l, f.piano).unwrap();
-    assert_eq!(said.as_deref(), Some("1 note stays locked: a newer version of Robora locked it."));
+    let said = toggle_subtree_said_in(&f.conn, &l, f.piano).unwrap().words;
+    assert_eq!(said.as_deref(), Some("1 note stays locked: a newer version of Limaci locked it."));
     assert!(locked(&f).contains(&scales) && uid_newer(&f, scales), "still locked, its mark not covered");
     for open in [f.piano, secret, inner] {
         assert!(!locked(&f).contains(&open), "{open:?} opened");
@@ -409,8 +409,8 @@ fn unlock_everything_skips_a_newer_versions_lock_and_says_so() {
     // Two children a newer version locked.
     toggle_subtree_in(&f.conn, &l, f.piano).unwrap();
     newer_on(&f, secret, "m-newer-2");
-    let (_, said) = toggle_subtree_said_in(&f.conn, &l, f.piano).unwrap();
-    assert_eq!(said.as_deref(), Some("2 notes stay locked: a newer version of Robora locked them."));
+    let said = toggle_subtree_said_in(&f.conn, &l, f.piano).unwrap().words;
+    assert_eq!(said.as_deref(), Some("2 notes stay locked: a newer version of Limaci locked them."));
     assert!(uid_newer(&f, scales) && uid_newer(&f, secret));
     assert!(!locked(&f).contains(&f.piano));
     assert!(locked(&f).contains(&inner), "under the newer lock, held by it");
@@ -422,7 +422,19 @@ fn unlock_everything_with_no_newer_lock_says_nothing_more() {
     let f = marks_fixture("subtree-no-newer");
     let l = lib(&f);
     toggle_subtree_in(&f.conn, &l, f.piano).unwrap();
-    let (_, said) = toggle_subtree_said_in(&f.conn, &l, f.piano).unwrap();
+    let said = toggle_subtree_said_in(&f.conn, &l, f.piano).unwrap().words;
     assert_eq!(said, None);
     assert!(locked(&f).is_empty());
+}
+
+/// A read that failed shows no badges that time and isn't kept: the next
+/// read, with the list readable again, shows the lock.
+#[test]
+fn a_failed_read_of_the_locks_isnt_cached() {
+    let f = fixture("failed-read");
+    forget_badges();
+    crate::ai_lock::FAIL_READS.with(|x| x.set(true));
+    assert!(locked(&f).is_empty(), "no badges this time");
+    crate::ai_lock::FAIL_READS.with(|x| x.set(false));
+    assert_eq!(locked(&f), vec![f.secret]);
 }

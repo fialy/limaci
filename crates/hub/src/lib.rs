@@ -15,6 +15,8 @@
 //! the Mac carries one `NoteCreated` per note (`log::enable_sync` makes
 //! them, parents first): that's the bootstrap a new device pulls.
 
+pub mod back;
+pub mod moving;
 pub mod testing;
 
 /// The most one pull answer carries, in payload bytes: past it the answer
@@ -23,7 +25,8 @@ pub mod testing;
 pub const MAX_PULL_BYTES: usize = 4 << 20;
 
 use learning_skills_store::change::{Change, Op};
-use learning_skills_sync::{PullResult, PushResult, Transport, TransportError};
+use learning_skills_store::hlc::{self, Fault};
+use learning_skills_sync::{ClockRefusal, PullResult, PushResult, Transport, TransportError};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashMap;
 use std::path::Path;
@@ -78,6 +81,11 @@ pub trait Storage: Send {
             }
         }
         Ok(parts.values().filter(|(got, n)| got.len() >= *n as usize).count() as u64)
+    }
+    /// The hub's state (`moving::state`): whether it takes changes. By
+    /// default it always does.
+    fn state(&self) -> Result<(moving::State, String), String> {
+        Ok((moving::State::Serving, String::new()))
     }
     /// Run `f` as one unit (a push is all or nothing): if it fails or
     /// panics, nothing of it is kept (then the panic goes on).
@@ -160,11 +168,93 @@ pub struct Hub {
     storage: Box<dyn Storage>,
     user: String,
     library: String,
+    /// The hub's time, in milliseconds (a test may give it one of its own).
+    clock: Box<dyn Fn() -> u64 + Send>,
+}
+
+/// Why a push wasn't stored. Nothing of it was.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PushError {
+    /// A change's clock is too far ahead, or isn't one: HTTP 409
+    /// (`ClockRefusal::to_json`).
+    Clock(ClockRefusal),
+    /// The library is being copied to an account: no change is taken until
+    /// that's done or given up.
+    Moving,
+    /// The library moved to the account at this server.
+    Moved(String),
+    /// The storage failed, in its words.
+    Storage(String),
+}
+
+impl From<String> for PushError {
+    fn from(e: String) -> PushError {
+        PushError::Storage(e)
+    }
+}
+
+/// While the library is being copied: how long a device waits before it
+/// asks again.
+pub const MOVING_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl From<PushError> for TransportError {
+    fn from(e: PushError) -> TransportError {
+        match e {
+            PushError::Clock(r) => TransportError::Clock(r),
+            PushError::Moving => TransportError::RetryLater(Some(MOVING_RETRY)),
+            PushError::Moved(to) => TransportError::Moved(to),
+            PushError::Storage(e) => TransportError::Permanent(e),
+        }
+    }
 }
 
 impl Hub {
     pub fn new(storage: Box<dyn Storage>, user: &str, library: &str) -> Hub {
-        Hub { storage, user: user.into(), library: library.into() }
+        Hub { storage, user: user.into(), library: library.into(), clock: Box::new(learning_skills_store::now_ms) }
+    }
+
+    /// The library this hub is for, from now on: an account's, when a
+    /// Mac's library moves into it.
+    pub fn set_library(&mut self, library: &str) {
+        self.library = library.into();
+    }
+
+    /// Tests only: the hub's time from `clock`, not this machine's.
+    pub fn set_clock(&mut self, clock: impl Fn() -> u64 + Send + 'static) {
+        self.clock = Box::new(clock);
+    }
+
+    /// The hub's time, in milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        (self.clock)()
+    }
+
+    /// The clocks of `changes`, before anything is stored
+    /// (hub-clock-check.md): one more than ten minutes ahead would win
+    /// every title, place and formatting clash on every device until then.
+    /// A change the log has already is taken again whatever its clock. The
+    /// Chat lines and AI locks are checked for the form only
+    /// (`hlc::fault_of`). The clock's device isn't compared with the change's: a chat line sent
+    /// again keeps the clock it was made at.
+    fn check_clocks(&self, changes: &[Change]) -> Result<(), PushError> {
+        let hub_ms = self.now_ms();
+        let mut first = None;
+        for c in changes {
+            if let Some(why) = hlc::fault_of(c.op.kind(), &c.hlc, hub_ms)
+                && !self.storage.has(&self.user, &self.library, &c.id)?
+            {
+                first = Some((why, c.id.clone()));
+                break;
+            }
+        }
+        let Some((why, change)) = first else { return Ok(()) };
+        let mut new = Vec::new();
+        for c in changes {
+            if !self.storage.has(&self.user, &self.library, &c.id)? {
+                new.push(c.id.clone());
+            }
+        }
+        Err(PushError::Clock(ClockRefusal { bad: why == Fault::Bad, hub_ms, change, new }))
     }
 
     /// An in-memory hub (tests: the `FakeHub`).
@@ -175,15 +265,47 @@ impl Hub {
     /// Store `changes`, in order, all or nothing. A change already here (by
     /// id) counts as taken. A body change over a version other than the
     /// note's current one is refused, and so is any later body change of
-    /// that note in the same push.
-    pub fn push(&mut self, changes: &[Change]) -> Result<PushResult, String> {
+    /// that note in the same push. A change stamped too far ahead refuses
+    /// them all (`check_clocks`). While the library moves, and after, none
+    /// is taken (`moving`).
+    pub fn push(&mut self, changes: &[Change]) -> Result<PushResult, PushError> {
+        self.open()?;
+        let r = self.store(changes);
+        // Closed in between: the log refused it, for that.
+        if let Err(PushError::Storage(_)) = r {
+            self.open()?;
+        }
+        r
+    }
+
+    /// Whether this hub takes changes; if not, why.
+    pub fn open(&self) -> Result<(), PushError> {
+        match self.storage.state()? {
+            (moving::State::Serving, _) => Ok(()),
+            (moving::State::Moving, _) => Err(PushError::Moving),
+            (moving::State::Moved, to) => Err(PushError::Moved(to)),
+        }
+    }
+
+    fn store(&mut self, changes: &[Change]) -> Result<PushResult, PushError> {
+        self.check_clocks(changes)?;
         let (user, library) = (self.user.clone(), self.library.clone());
         self.storage.atomically(&mut |s| {
             let mut out = PushResult::default();
             let mut refused: Vec<String> = Vec::new();
+            // Each chat's stored lines, counted once per push until one is
+            // added: counting reads the whole chat.
+            let mut lines_of: HashMap<String, u64> = HashMap::new();
             for c in changes {
                 if s.has(&user, &library, &c.id)? {
                     continue;
+                }
+                if let Op::ChatDeleted { .. } = &c.op
+                    && !lines_of.contains_key(&c.uid)
+                {
+                    lines_of.insert(c.uid.clone(), s.chat_lines(&user, &library, &c.uid)?);
+                } else if let Op::ChatLineAdded { chat_uid, .. } = &c.op {
+                    lines_of.remove(chat_uid);
                 }
                 let current = s.rev(&user, &library, &c.uid)?;
                 let rev = match &c.op {
@@ -205,7 +327,7 @@ impl Hub {
                     }
                     // A chat delete must have seen every line stored: one
                     // that didn't loses to the line it missed.
-                    Op::ChatDeleted { lines, .. } if s.chat_lines(&user, &library, &c.uid)? > u64::from(*lines) => {
+                    Op::ChatDeleted { lines, .. } if lines_of.get(&c.uid).is_some_and(|n| *n > u64::from(*lines)) => {
                         out.stale.push(c.id.clone());
                         continue;
                     }
@@ -225,6 +347,7 @@ impl Hub {
             }
             Ok(out)
         })
+        .map_err(PushError::Storage)
     }
 
     /// Whether a device's cursor (`after`, and the id of the change it
@@ -612,6 +735,9 @@ impl Storage for SqliteStorage {
             .optional()
             .map_err(sql)
     }
+    fn state(&self) -> Result<(moving::State, String), String> {
+        moving::state(&self.conn).map_err(sql)
+    }
     fn atomically(&mut self, f: &mut dyn FnMut(&mut dyn Storage) -> Result<PushResult, String>) -> Result<PushResult, String> {
         self.conn.execute_batch("BEGIN IMMEDIATE").map_err(sql)?;
         // A panic in `f` rolls back too: left open, the transaction would
@@ -664,7 +790,7 @@ impl Transport for LocalTransport {
         Ok(true)
     }
     fn push(&self, changes: &[Change]) -> Result<PushResult, TransportError> {
-        lock(&self.hub).push(changes).map_err(TransportError::Permanent)
+        Ok(lock(&self.hub).push(changes)?)
     }
     fn pull(&self, after: Option<u64>, limit: usize) -> Result<PullResult, TransportError> {
         lock(&self.hub).pull(after, limit).map_err(TransportError::Permanent)
@@ -701,6 +827,8 @@ impl Transport for LocalWithAssets {
         LocalTransport { hub: self.hub.clone() }.pull_from(from, limit)
     }
     fn put_asset(&self, name: &str, bytes: &[u8], sha256: &str) -> Result<(), TransportError> {
+        // Closed as a push is: "sent" would mean the account has it.
+        lock(&self.hub).open()?;
         // A File block's file (`files/<name>`): the wire's check first,
         // then the same as a picture, in `assets/files/`.
         if let Some(bare) = learning_skills_store::files::from_wire(name) {

@@ -103,7 +103,12 @@ impl Workspace {
         // The focused pane's tabs, with its note and history as they are now.
         let mut shown = self.tabs.clone();
         shown.store_active(self.current, &self.nav_history, self.nav_cursor, lib);
-        let tabs_of = |t: &crate::tabs::Tabs| PaneTabs { tabs: t.tabs().to_vec(), active: t.active() };
+        // An empty new tab isn't kept; a pane with nothing else isn't either
+        // (`window_list::from_meta`).
+        let tabs_of = |t: &crate::tabs::Tabs| {
+            let t = t.kept();
+            PaneTabs { tabs: t.tabs().to_vec(), active: t.active() }
+        };
         let panes = self
             .panes
             .layout
@@ -122,6 +127,7 @@ impl Workspace {
             sidebar_open: self.sidebar_open,
             sidebar_width: self.sidebar_width,
             subtree_open: self.subtree_open,
+            subtree_pin: self.subtree_pin,
             right_width: self.right_width,
             agent_open: self.agent_open,
             agent_width: self.agent_width,
@@ -136,6 +142,7 @@ impl Workspace {
     pub(crate) fn apply_window_state(&mut self, state: WindowState, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = state.sidebar_open;
         self.subtree_open = state.subtree_open;
+        self.subtree_pin = state.subtree_pin;
         self.agent_open = state.agent_open;
         if state.sidebar_width > 0. {
             self.sidebar_width = state.sidebar_width;
@@ -143,9 +150,9 @@ impl Workspace {
         if state.right_width > 0. {
             self.right_width = state.right_width;
         }
-        if state.agent_width > 0. {
-            self.agent_width = state.agent_width;
-        }
+        // (None saved, or less than the least: the least, not the width
+        // another window left.)
+        self.agent_width = state.agent_width.clamp(crate::agent_panel::AGENT_MIN_W, crate::agent_panel::AGENT_MAX_W);
         let restored = |p: PaneTabs, ws: &Workspace, cx: &App| crate::tabs::Tabs::restored(p.tabs, p.active, &ws.shared.read(cx).library);
         for (id, p) in state.panes {
             let Some(tabs) = restored(p, self, cx) else { continue };

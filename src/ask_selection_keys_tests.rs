@@ -114,8 +114,8 @@ fn sending_to_the_ai_leaves_the_keys_in_the_note(cx: &mut gpui::TestAppContext) 
     assert_eq!(caret(&ws, cx), was);
 }
 
-/// The chip that just came is lit for a moment; with Reduce Motion or
-/// fades off it simply appears.
+/// The chip that just came is lit for a moment; with Reduce Motion
+/// it simply appears. "Fade menus and popovers" isn't asked.
 #[gpui::test]
 fn the_new_chip_is_lit_unless_motion_is_reduced(cx: &mut gpui::TestAppContext) {
     let (_dir, ws, a, cx) = open(cx, "ask-chip-lit");
@@ -126,11 +126,11 @@ fn the_new_chip_is_lit_unless_motion_is_reduced(cx: &mut gpui::TestAppContext) {
     cx.simulate_keystrokes("w v l l l cmd-l");
     asked(&ws, cx);
     assert_eq!(ws.read_with(cx, |ws, _| ws.about_lit.map(|l| l.0)), Some(1), "the next one");
-    crate::design::motion::set_fades(false);
+    crate::design::motion::STILL.set(true);
     clear(&ws, cx);
     ws.update_in(cx, |ws, window, cx| ws.ask_about(a, window, cx));
     cx.run_until_parked();
     let lit = ws.read_with(cx, |ws, _| ws.about_lit);
-    crate::design::motion::set_fades(true);
-    assert_eq!(lit, None, "fades off: not lit");
+    crate::design::motion::STILL.set(false);
+    assert_eq!(lit, None, "Reduce Motion: not lit");
 }

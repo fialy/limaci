@@ -34,14 +34,15 @@ pub fn link_opened() {
 
 /// The panel's menus: the history, the models, a chat's ⋯ or right-click.
 fn menu_open(ws: &Workspace) -> bool {
-    ws.ai_header.history.is_some() || ws.ai_header.models_menu.is_some() || ws.row_menu.is_some()
+    ws.ai_header.history.is_some() || ws.ai_header.models_menu.is_some() || ws.ai_header.usage_menu.is_some() || ws.row_menu.is_some()
 }
 
 /// On the panel's root and its header row. The press and release are seen
 /// first (capture), so a message's editor taking them doesn't hide them;
 /// what to do is decided after the click is handled.
 pub fn watch<E: InteractiveElement>(el: E, cx: &mut Context<Workspace>) -> E {
-    el.capture_any_mouse_down(cx.listener(|ws, ev: &MouseDownEvent, _, _| {
+    // Its keys' place, for ⌥L, ⌘N and Esc.
+    el.key_context(format!("{} {}", crate::app::focus_keys::RIGHT_SIDE, crate::app::focus_keys::AI_PANEL).as_str()).capture_any_mouse_down(cx.listener(|ws, ev: &MouseDownEvent, _, _| {
         // A link's sign counts only for the press it comes with.
         LINK.with(|l| l.set(false));
         ws.agent_press = (ev.button == MouseButton::Left).then(|| Press { at: ev.position, taken: false, menu: menu_open(ws) });

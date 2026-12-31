@@ -135,6 +135,127 @@ fn quitting_unsaved_offers_to_keep_a_file(cx: &mut TestAppContext) {
     fail_saves_for_test(None);
 }
 
+/// The same by its key, which comes through the note window itself; with
+/// everything saved it asks nothing.
+#[gpui::test]
+fn the_quit_key_asks_about_what_is_unsaved(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open("quit-key", cx);
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui::KeyBinding::new("cmd-q", crate::Quit, None)]);
+        cx.on_action(|_: &crate::Quit, cx| crate::save_health::quit(cx));
+    });
+    type_in(&ws, "SYNC TEST saved", cx);
+    cx.simulate_keystrokes("cmd-q");
+    assert!(!cx.has_pending_prompt(), "nothing to ask");
+    fail_saves_for_test(Some(TestFail::Save(FULL.into())));
+    type_in(&ws, "SYNC TEST to keep", cx);
+    cx.simulate_keystrokes("cmd-q");
+    assert!(cx.has_pending_prompt(), "he's asked");
+    cx.simulate_prompt_answer(crate::save_health::CANCEL);
+    cx.run_until_parked();
+    fail_saves_for_test(None);
+}
+
+/// With a page open the quit waits for its last words first. A save that
+/// fails meanwhile is asked about, like one that failed before.
+#[gpui::test]
+fn a_save_that_fails_while_a_page_is_waited_for_is_asked_about(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open("quit-page", cx);
+    cx.update(|_, cx| crate::page_window::tests::open_slow(cx));
+    cx.run_until_parked();
+    for stuck in [false, true] {
+        type_in(&ws, "SYNC TEST saved", cx);
+        cx.update(|_, cx| crate::save_health::quit(cx));
+        cx.run_until_parked();
+        fail_saves_for_test(Some(TestFail::Save(FULL.into())));
+        type_in(&ws, "SYNC TEST to keep", cx);
+        assert!(!cx.has_pending_prompt(), "the page first");
+        if stuck { wait(2, cx) } else { crate::page_window::tests::answer_last() }
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt(), "he's asked, stuck: {stuck}");
+        cx.simulate_prompt_answer(crate::save_health::CANCEL);
+        cx.run_until_parked();
+        fail_saves_for_test(None);
+        wait(15, cx);
+        assert!(save_failure().is_none(), "saved again");
+    }
+}
+
+/// ⌘Q in a page's own window: the question opens on the note window, which
+/// comes to the front for it, and only then.
+#[gpui::test]
+fn the_question_comes_to_the_front_from_a_page(cx: &mut TestAppContext) {
+    let (_dir, ws, _, cx) = open("quit-front", cx);
+    cx.update(|_, cx| {
+        cx.on_action(|_: &crate::Quit, cx| crate::save_health::quit(cx));
+        crate::page_window::tests::open_slow(cx);
+    });
+    cx.run_until_parked();
+    let note = cx.update(|window, _| window.window_handle());
+    let page = cx.update(|_, cx| cx.windows().into_iter().find(|w| *w != note)).expect("the page's window");
+    let mut page_cx = VisualTestContext::from_window(page, &cx.cx);
+    for fails in [false, true] {
+        if fails {
+            fail_saves_for_test(Some(TestFail::Save(FULL.into())));
+        }
+        type_in(&ws, "SYNC TEST to keep", cx);
+        page_cx.update(|window, _| window.activate_window());
+        page_cx.run_until_parked();
+        page_cx.dispatch_action(crate::Quit);
+        page_cx.run_until_parked();
+        crate::page_window::tests::answer_last();
+        page_cx.run_until_parked();
+        assert_eq!(cx.has_pending_prompt(), fails);
+        let front = cx.update(|_, cx| cx.active_window());
+        assert_eq!(front, Some(if fails { note } else { page }), "a save fails: {fails}");
+    }
+    cx.simulate_prompt_answer(crate::save_health::CANCEL);
+    cx.run_until_parked();
+    fail_saves_for_test(None);
+}
+
+/// Quit in the Dock's menu, a logout: macOS asks the app, and goes on at
+/// once unless something couldn't be saved.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_quit_from_outside_asks_too(cx: &mut TestAppContext) {
+    use crate::quit_request::{install, listen, macos_asks};
+    let (_dir, ws, _, cx) = open("quit-dock", cx);
+    install();
+    type_in(&ws, "SYNC TEST saved", cx);
+    assert!(macos_asks(), "nothing failed: at once");
+    fail_saves_for_test(Some(TestFail::Save(FULL.into())));
+    type_in(&ws, "SYNC TEST to keep", cx);
+    wait(2, cx);
+    assert!(save_failure().is_some());
+    assert!(macos_asks(), "with nobody to ask it never stands in the way");
+    cx.update(|_, cx| listen(true, cx));
+    assert!(!cx.has_pending_prompt());
+    assert!(!macos_asks(), "not now");
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt(), "he's asked");
+    cx.simulate_prompt_answer(crate::save_health::CANCEL);
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    assert!(!macos_asks());
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt(), "and again the next time");
+    cx.simulate_prompt_answer(crate::save_health::QUIT_WITHOUT);
+    cx.run_until_parked();
+    assert!(macos_asks(), "his answer: it goes");
+    wait(2, cx);
+    assert!(!macos_asks(), "macOS dropped that quit: asked about again");
+    cx.run_until_parked();
+    cx.simulate_prompt_answer(crate::save_health::CANCEL);
+    cx.run_until_parked();
+    // Saved again meanwhile: nothing to ask, it goes by itself.
+    cx.update(|_, cx| listen(true, cx));
+    assert!(!macos_asks());
+    fail_saves_for_test(None);
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt() && macos_asks());
+}
+
 /// 4. Quitting with everything saved: nothing to ask.
 #[gpui::test]
 fn quitting_saved_asks_nothing(cx: &mut TestAppContext) {
@@ -395,7 +516,7 @@ fn a_loss_showing_isn_t_replaced_by_new_failure_words(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(13));
     cx.run_until_parked();
     let after = notice(&ws, cx).unwrap_or_default();
-    assert!(after != crate::save_health::DISK_FULL_WORDS && after.starts_with("Robora couldn"), "then the new words: {after}");
+    assert!(after != crate::save_health::DISK_FULL_WORDS && after.starts_with("Limaci couldn"), "then the new words: {after}");
     fail_saves_for_test(None);
 }
 

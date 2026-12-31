@@ -54,7 +54,7 @@ impl Editor {
         let default = crate::recording::clip_file(src).map_or_else(|| "Recording".into(), |f| crate::clip_name::of_file(&f));
         // A try's: its idea's, for all its tries.
         let idea = crate::tries::idea_of(b);
-        let longest = if idea.is_some() { crate::tries::IDEA_MAX } else { LONGEST };
+        let longest = idea.as_ref().map_or(LONGEST, |i| crate::tries::name_max(&self.core.doc.blocks, i));
         let was = if b.hidden_words() { String::new() } else { idea.unwrap_or_else(|| crate::clip_name::shown(b, src)) };
         let field = cx.new(|cx| TextField::new(cx).placeholder(default));
         field.update(cx, |f, cx| {
@@ -159,8 +159,12 @@ impl Editor {
             let ext = file.as_ref().and_then(|f| f.extension()).and_then(|e| e.to_str()).unwrap_or("m4a").to_string();
             let name = save_name(&crate::clip_name::shown(b, src), &ext);
             let shown = file.clone();
+            // Not into the recording that runs in its own block.
+            let row = self.core.doc.blocks.iter().position(|b| b.id == id).and_then(|i| self.row_of(i));
+            let deaf = row.is_some_and(|r| self.core.doc.blocks[r].iter().any(|b| Some(b.id) == self.recording));
             pop = pop
-                .child(send("ctx-clip-play", if plays { "Pause" } else { "Play" }, AudioAction::Toggle(id), cx).disabled(gone))
+                .child(send("ctx-clip-play", if plays { "Pause" } else { "Play" }, AudioAction::Toggle(id), cx).disabled(gone || deaf))
+                .children(crate::said_pane::get_feedback_on().then(|| send("ctx-clip-feedback", "Get Feedback", AudioAction::Feedback(id), cx).disabled(gone)))
                 .child(MenuItem::new("ctx-clip-rename", "Rename").on_click(cx.listener(move |ed, _, window, cx| ed.rename_clip(id, window, cx))))
                 .children((!matches!(&tried, Some(t) if matches!(t.group, crate::tries::Group::Line(_)))).then(|| send("ctx-clip-try", "Record Another Try", AudioAction::AnotherTry(id), cx)))
                 .child(send("ctx-clip-again", "Record Again (Replaces This)", AudioAction::RecordAgain(id), cx))

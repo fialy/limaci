@@ -36,14 +36,14 @@ fn send(cx: &mut TestAppContext, setup: Setup) -> &mut gpui::VisualTestContext {
 /// 1. The placeholder: no link opened; the message, with Copy Details.
 #[gpui::test]
 fn with_the_placeholder_nothing_opens_and_it_says_so(cx: &mut TestAppContext) {
-    let cx = send(cx, Setup { address: Some(super::FEEDBACK_ADDRESS), mail_app: true });
+    let cx = send(cx, Setup { address: Some("feedback@example.invalid"), mail_app: true });
     assert_eq!(cx.opened_url(), None, "no email to nowhere");
     let (message, _) = cx.pending_prompt().expect("the message");
     assert_eq!(message, "Feedback isn\u{2019}t set up in this build yet.");
     cx.simulate_prompt_answer("Copy Details");
     cx.run_until_parked();
     let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
-    assert!(copied.starts_with("Robora ") && copied.contains("\nmacOS "), "{copied}");
+    assert!(copied.starts_with("Limaci ") && copied.contains("\nmacOS "), "{copied}");
     set_for_tests(Setup::default());
 }
 
@@ -57,7 +57,7 @@ fn with_an_address_the_email_goes_there(cx: &mut TestAppContext) {
     assert!(url.starts_with(&format!("mailto:{ADDRESS}?subject=")), "{url}");
     let body = decode(url.split("&body=").nth(1).unwrap());
     assert!(body.starts_with("What I did:\n\n\nWhat happened:\n\n\nWhat I expected:\n\n\n"), "{body:?}");
-    assert!(body.contains("\nRobora ") && body.contains("\nmacOS "), "{body}");
+    assert!(body.contains("\nLimaci ") && body.contains("\nmacOS "), "{body}");
     set_for_tests(Setup::default());
 }
 
@@ -80,7 +80,7 @@ fn without_an_email_app_the_address_shows(cx: &mut TestAppContext) {
     cx.simulate_prompt_answer("Copy Details");
     cx.run_until_parked();
     let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
-    assert!(copied.starts_with("Robora "), "{copied}");
+    assert!(copied.starts_with("Limaci "), "{copied}");
     set_for_tests(Setup::default());
 }
 
@@ -90,13 +90,14 @@ fn without_an_email_app_the_address_shows(cx: &mut TestAppContext) {
 fn the_email_holds_only_the_lines_and_the_versions() {
     let url = mail_url(ADDRESS, "0.1.0", "26.2", None);
     let body = decode(url.split("&body=").nth(1).unwrap());
-    assert_eq!(body, "What I did:\n\n\nWhat happened:\n\n\nWhat I expected:\n\n\n\u{2014}\nRobora 0.1.0\nmacOS 26.2\n");
+    assert_eq!(body, "What I did:\n\n\nWhat happened:\n\n\nWhat I expected:\n\n\n\u{2014}\nLimaci 0.1.0\nmacOS 26.2\n");
 }
 
 /// The placeholder is no address; a real one is.
 #[test]
 fn the_placeholder_is_not_an_address() {
-    assert_eq!(super::usable(super::FEEDBACK_ADDRESS), None);
+    assert_eq!(super::usable("feedback@example.invalid"), None);
+    assert_eq!(super::usable(super::FEEDBACK_ADDRESS), Some("feedback@limaci.com"), "this build's");
     assert_eq!(super::usable(ADDRESS), Some(ADDRESS));
 }
 

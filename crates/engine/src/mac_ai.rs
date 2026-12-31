@@ -15,7 +15,7 @@ const EMPTY_LINE: &str = "There's nothing to send: type a question first.";
 const TOO_LONG: &str = "That's too long to send: keep it under 32 KB, or put the long part in a note.";
 /// `hello` says the Mac has no AI for the phone (the switch off, or none
 /// it can use).
-pub const NO_MAC_AI: &str = "Your Mac isn't answering for your iPhone: on the Mac, turn on \u{201C}Let my iPhone use this Mac\u{2019}s AI\u{201D} in Settings \u{203A} AI, and choose Claude or Ollama there.";
+pub const NO_MAC_AI: &str = "Your Mac isn't answering for your iPhone: on the Mac, turn on \u{201C}Let my iPhone use this Mac\u{2019}s AI\u{201D} in Settings \u{203A} AI, and choose Claude Code or Ollama there.";
 /// The Mac lost the turn (it quit, or restarted): what it answered comes
 /// by sync.
 pub const MAC_STOPPED: &str = "Your Mac stopped answering. What it had answered arrives with the next sync.";

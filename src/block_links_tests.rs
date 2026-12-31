@@ -258,17 +258,28 @@ fn a_missing_anchor_opens_the_note_at_its_top(cx: &mut TestAppContext) {
     assert!(notice.is_some_and(|n| n.contains("isn\u{2019}t in this note") || n.contains("isn't in this note")), "a notice says so");
 }
 
-/// With Reduce Motion (or fades off): the caret and the scroll, no light.
+/// With Reduce Motion: the caret and the scroll, no light.
 #[gpui::test]
 fn with_reduce_motion_there_is_no_light(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let (_dir, ws, notes, cx) = open(cx, "block-link-reduced");
-    crate::design::motion::set_fades(false);
+    crate::design::motion::STILL.set(true);
     follow(&ws, format!("{}#^{ANCHORED}", notes.slug), cx);
-    crate::design::motion::set_fades(true);
+    crate::design::motion::STILL.set(false);
     assert_eq!(caret(&ws, cx), Some(Pos { block: FAR, offset: 0 }));
     assert_eq!(top_row(&ws, cx), index_of(FAR) + 1, "scrolled to it");
     assert_eq!(lit(&ws, FAR, cx), 0., "no light");
+}
+
+/// "Fade menus and popovers" off, as it is at first, is for menus: the block
+/// a link landed on still lights up.
+#[gpui::test]
+fn the_light_stays_with_the_menus_fades_off(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let (_dir, ws, notes, cx) = open(cx, "block-link-no-fades");
+    crate::design::motion::set_fades(false);
+    follow(&ws, format!("{}#^{ANCHORED}", notes.slug), cx);
+    assert!(lit(&ws, FAR, cx) > 0., "lit up");
 }
 
 /// `open_at` (a backlink's click goes through it): the same landing.

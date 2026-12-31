@@ -87,16 +87,16 @@ impl Workspace {
         }
     }
 
-    fn scroll_row_into_view(&mut self, id: DocId, slot: Slot, cx: &mut Context<Self>) {
-        let (rows, scroll) = match self.current.filter(|_| slot == Slot::Subtree) {
-            Some(root) => (
-                crate::subtree::flat_descendants(self.lib(cx), &self.sh(cx).subtree_collapsed, root),
-                &self.subtree_list_scroll,
-            ),
-            None => (crate::sidebar::flat_rows(self, cx), &self.sidebar_list_scroll),
+    pub(crate) fn scroll_row_into_view(&mut self, id: DocId, slot: Slot, cx: &mut Context<Self>) {
+        let root = self.subtree_root(cx).filter(|_| slot == Slot::Subtree);
+        let rows = match root {
+            Some(root) => crate::subtree::flat_descendants(self.lib(cx), &self.sh(cx).subtree_collapsed, root),
+            None => crate::sidebar::flat_rows(self, cx),
         };
-        if let Some(i) = rows.iter().position(|r| r.0 == id) {
-            scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        match rows.iter().position(|r| r.0 == id) {
+            Some(i) if root.is_some() => self.subtree_list_scroll.scroll_to_item(i, ScrollStrategy::Nearest),
+            Some(i) => self.reveal_tree_row(&rows, i),
+            None => {}
         }
     }
 

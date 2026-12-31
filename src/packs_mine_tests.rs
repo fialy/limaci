@@ -9,7 +9,7 @@ use crate::packs_ui::Backend;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use learning_skills_core::DocId;
 use learning_skills_engine::account::TokenStore;
-use learning_skills_net::packs::{Detail, Downloaded, Found, MyPack, PackError, PacksApi, Published, Search};
+use learning_skills_net::packs::{Detail, Downloaded, Found, Mine, MyPack, NotAccepted, PackError, PackState, PacksApi, Published, Search, Stopped};
 use learning_skills_packs::Pack;
 use std::sync::{Arc, Mutex};
 
@@ -23,6 +23,7 @@ const DAY: i64 = 1_797_724_800 + 15 * 3600 + 30 * 60;
 #[derive(Default)]
 struct Fake {
     packs: Mutex<Vec<MyPack>>,
+    stopped: Mutex<Option<Stopped>>,
     /// The next answer to My packs or Unpublish, if not success.
     fail: Mutex<Option<PackError>>,
     /// Every call: "mine tok", "unpublish tok id", "publish tok into".
@@ -55,12 +56,12 @@ impl PacksApi for Fake {
         if into.is_none() {
             // A new pack.
             let title = Pack::from_zip(zip, &crate::svg::PackSvgs(crate::svg::pictures())).unwrap().manifest.meta.title;
-            packs.insert(0, MyPack { id: NEW.into(), title, version: 1, created_at: DAY, updated_at: DAY, listed: false, listed_from: DAY, downloads: 0, downloads_latest: 0 });
-            return Ok(Published { id: NEW.into(), version: 1, sha256: sha256.into() });
+            packs.insert(0, MyPack { id: NEW.into(), title, version: 1, created_at: DAY, updated_at: DAY, listed: false, listed_from: DAY, downloads: 0, downloads_latest: 0, sha256: None, state: PackState::Live, waiting: None, refused: None });
+            return Ok(Published { id: NEW.into(), version: 1, sha256: sha256.into(), held: false, mailed: false, up: false });
         }
         let p = packs.iter_mut().find(|p| Some(p.id.as_str()) == into).expect("an update of a known pack");
         p.version += 1;
-        Ok(Published { id: p.id.clone(), version: p.version, sha256: sha256.into() })
+        Ok(Published { id: p.id.clone(), version: p.version, sha256: sha256.into(), held: false, mailed: false, up: false })
     }
     fn unpublish(&self, token: &str, id: &str) -> Result<(), PackError> {
         self.calls.lock().unwrap().push(format!("unpublish {token} {id}"));
@@ -70,12 +71,12 @@ impl PacksApi for Fake {
         self.packs.lock().unwrap().retain(|p| p.id != id);
         Ok(())
     }
-    fn mine(&self, token: &str) -> Result<Vec<MyPack>, PackError> {
+    fn mine(&self, token: &str) -> Result<Mine, PackError> {
         self.calls.lock().unwrap().push(format!("mine {token}"));
         if let Some(e) = self.failing() {
             return Err(e);
         }
-        Ok(self.packs.lock().unwrap().clone())
+        Ok(Mine { packs: self.packs.lock().unwrap().clone(), stopped: self.stopped.lock().unwrap().clone() })
     }
     fn report(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), PackError> {
         Err(PackError::NotFound)
@@ -93,6 +94,10 @@ fn algebra() -> MyPack {
         listed_from: DAY - 86_400,
         downloads: 1214,
         downloads_latest: 1050,
+        sha256: None,
+        state: PackState::Live,
+        waiting: None,
+        refused: None,
     }
 }
 
@@ -107,6 +112,10 @@ fn verbs() -> MyPack {
         listed_from: DAY + 5 * 86_400,
         downloads: 37,
         downloads_latest: 37,
+        sha256: None,
+        state: PackState::Live,
+        waiting: None,
+        refused: None,
     }
 }
 
@@ -236,6 +245,16 @@ fn unpublish_asks_first_then_the_pack_is_gone(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("my-packs-unpublish");
     let mut o = open(cx, vec![algebra(), verbs()]);
+    let root = o.root;
+    crate::persistence::write_meta(&format!("packs.published.{ALGEBRA}"), &serde_json::json!({ "root": root.0, "title": "Algebra notes" }).to_string());
+    let in_packs = |o: &mut Opened| {
+        o.ws.read_with(o.cx, |ws, cx| {
+            let mut n = 0;
+            crate::persistence::with_conn(|c| n = crate::packs_publish::published_with_in(c, ws.lib(cx), root).len());
+            n
+        })
+    };
+    assert_eq!(in_packs(&mut o), 1);
     open_from_the_menu(&mut o);
     // Cancel: nothing sent.
     click(o.cx, "my-pack-unpublish-0");
@@ -253,6 +272,8 @@ fn unpublish_asks_first_then_the_pack_is_gone(cx: &mut TestAppContext) {
     assert_eq!(row(&mut o, 0)[0], "Spanish verbs I always forget");
     assert!(!drawn(o.cx, "my-pack-1"));
     assert_eq!(o.ws.read_with(o.cx, |ws, _| ws.packs.toast_text()), Some("Unpublished \u{201C}Algebra notes\u{201D}.".to_string()));
+    // Not online any more: a lock says nothing of it.
+    assert_eq!(in_packs(&mut o), 0);
     // The notes it came from don't change.
     assert!(o.ws.read_with(o.cx, |ws, cx| ws.lib(cx).contains(o.root)));
 }
@@ -284,6 +305,21 @@ fn signed_out_by_the_server_says_sign_in_again(cx: &mut TestAppContext) {
     assert!(drawn(o.cx, "sign-in-card"));
 }
 
+/// While a deletion's answer is awaited, the sign-in is the only way to
+/// find out: packs' refusal doesn't take it.
+#[gpui::test]
+fn a_refused_token_stays_while_a_deletion_is_awaited(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("my-packs-deleting");
+    let mut o = open(cx, vec![algebra()]);
+    let saved = crate::account_client::saved(o.tokens.as_ref()).unwrap();
+    crate::account_client::keep(o.tokens.as_ref(), &crate::account_client::Saved { deleting: true, ..saved }).unwrap();
+    *o.fake.fail.lock().unwrap() = Some(PackError::SignedOut);
+    open_from_the_menu(&mut o);
+    assert!(notice(&mut o).is_some());
+    assert!(crate::account_client::saved(o.tokens.as_ref()).is_some_and(|s| s.deleting));
+}
+
 #[gpui::test]
 fn publish_an_update_reopens_publish_for_the_same_notes_and_sends_a_new_version(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
@@ -291,7 +327,7 @@ fn publish_an_update_reopens_publish_for_the_same_notes_and_sends_a_new_version(
     let mut o = open(cx, vec![algebra(), verbs()]);
     // Algebra was published from this Mac; Spanish verbs wasn't.
     let root = o.root;
-    crate::packs_publish::remember_published(ALGEBRA, root, &learning_skills_packs::Meta {
+    crate::packs_publish::remember_published(ALGEBRA, root, &[], &learning_skills_packs::Meta {
         title: "Algebra notes".into(),
         description: "What I keep getting wrong.".into(),
         subject: "maths".into(),
@@ -372,9 +408,124 @@ fn every_icon_the_packs_screens_name_is_one_the_app_has() {
             names.insert(part.split('"').next().unwrap().to_string());
         }
     }
-    assert!(names.contains("package") && names.contains("upload"), "{names:?}");
+    assert!(names.contains("package") && names.contains("cloud-upload"), "{names:?}");
     for n in names {
         let path = format!("icons/{n}.svg");
         assert!(crate::design::icons::Assets.load(&path).unwrap().is_some(), "{path} isn't in the app's icons");
     }
+}
+
+/// Stopped from publishing: the card says so and why, each pack that was
+/// up says Stopped. All that's left to do with one is to take it off the
+/// server.
+#[gpui::test]
+fn a_stopped_author_reads_why_and_their_packs_say_stopped(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("my-packs-stopped");
+    let mut jokes = algebra();
+    jokes.state = PackState::Stopped;
+    // Its link-only week isn't what keeps it from others now.
+    jokes.listed = false;
+    let mut o = open(cx, vec![jokes]);
+    *o.fake.stopped.lock().unwrap() = Some(Stopped { reason: "offensive or hateful content".into(), mailed: true });
+    open_from_the_menu(&mut o);
+    assert!(drawn(o.cx, "my-packs-stopped"));
+    let said = |o: &mut Opened| o.ws.read_with(o.cx, |ws, _| ws.packs.my_packs_stopped()).unwrap();
+    assert_eq!(said(&mut o), "Reason: offensive or hateful content. Your notes and sync work as before. Reply to our email if you think this is wrong.");
+    assert_eq!(row(&mut o, 0), ["Algebra notes", "Stopped", "version 2 \u{b7} others can\u{2019}t see it", ""]);
+    for gone in ["my-pack-update-0", "my-pack-page-0", "my-pack-elsewhere-0", "my-packs-link-only"] {
+        assert!(!drawn(o.cx, gone), "{gone}");
+    }
+
+    click(o.cx, "my-pack-unpublish-0");
+    click(o.cx, "my-packs-confirm-go");
+    assert!(o.fake.calls().contains(&format!("unpublish tok-mine {ALGEBRA}")));
+    assert!(!drawn(o.cx, "my-packs-none"), "nothing about publishing one");
+
+    // No address, no email: no word about one.
+    click(o.cx, "my-packs-close");
+    *o.fake.stopped.lock().unwrap() = Some(Stopped { reason: "spam".into(), mailed: false });
+    open_from_the_menu(&mut o);
+    assert_eq!(said(&mut o), "Reason: spam. Your notes and sync work as before.");
+
+    // Allowed again: as before.
+    click(o.cx, "my-packs-close");
+    *o.fake.stopped.lock().unwrap() = None;
+    *o.fake.packs.lock().unwrap() = vec![algebra()];
+    open_from_the_menu(&mut o);
+    assert!(!drawn(o.cx, "my-packs-stopped"));
+    assert_eq!(row(&mut o, 0)[1], "Public");
+    assert!(drawn(o.cx, "my-pack-unpublish-0"));
+}
+
+/// A pack that waits, one that wasn't accepted, and a new version of one
+/// that's up: each row says so, with what can be done.
+#[gpui::test]
+fn rows_say_what_waits_and_what_wasnt_accepted(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("my-packs-held");
+    let no = |version, mailed| Some(NotAccepted { version, reason: "offensive words".into(), mailed });
+    let held = MyPack { state: PackState::Held, version: 1, ..algebra() };
+    let refused = MyPack { state: PackState::Refused, version: 1, refused: no(1, true), ..verbs() };
+    let mut o = open(cx, vec![held, refused]);
+    open_from_the_menu(&mut o);
+    let check = |o: &mut Opened, i: usize| o.ws.read_with(o.cx, |ws, _| ws.packs.my_pack_check(i));
+    assert_eq!(row(&mut o, 0), ["Algebra notes", "Waiting for a check", "version 1 \u{b7} sent 20 December 2026", ""]);
+    assert_eq!(row(&mut o, 1), ["Spanish verbs I always forget", "Not accepted", "version 1 \u{b7} 18 December 2026", ""]);
+    assert_eq!(check(&mut o, 1).unwrap(), "This pack wasn\u{2019}t accepted: offensive words. You can change it and publish again, or reply to our email.");
+    for gone in ["my-pack-page-0", "my-pack-update-0", "my-pack-page-1", "my-pack-change-1", "my-packs-link-only"] {
+        assert!(!drawn(o.cx, gone), "{gone}");
+    }
+    assert!(drawn(o.cx, "my-pack-elsewhere-1"), "its notes aren't here");
+
+    // Taken back.
+    click(o.cx, "my-pack-unpublish-0");
+    assert_eq!(o.ws.read_with(o.cx, |ws, _| ws.packs.my_packs_confirm_title()).unwrap(), "Take back \u{201C}Algebra notes\u{201D}?");
+    click(o.cx, "my-packs-confirm-go");
+    assert!(o.fake.calls().contains(&format!("unpublish tok-mine {ALGEBRA}")));
+
+    // A new version of one that's up.
+    let again = |o: &mut Opened, p: MyPack| {
+        click(o.cx, "my-packs-close");
+        *o.fake.packs.lock().unwrap() = vec![p];
+        open_from_the_menu(o);
+    };
+    again(&mut o, MyPack { waiting: Some(3), ..algebra() });
+    assert_eq!((row(&mut o, 0)[1].as_str(), check(&mut o, 0).unwrap().as_str()), ("Public", "Version 3 is waiting for a check. Version 2 stays up until then."));
+    assert!(drawn(o.cx, "my-pack-page-0"));
+    again(&mut o, MyPack { refused: no(3, false), ..algebra() });
+    assert_eq!(check(&mut o, 0).unwrap(), "Version 3 wasn\u{2019}t accepted, and version 2 stays up: offensive words. You can change it and publish again.");
+
+    // Stopped from publishing: nothing waits any more.
+    *o.fake.stopped.lock().unwrap() = Some(Stopped { reason: "spam".into(), mailed: true });
+    again(&mut o, MyPack { state: PackState::Held, ..algebra() });
+    assert_eq!((row(&mut o, 0)[1].as_str(), check(&mut o, 0)), ("Stopped", None));
+}
+
+/// Change and Publish… opens Publish… for the notes it came from, into
+/// the same pack.
+#[gpui::test]
+fn a_refused_pack_can_be_changed_and_sent_again(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("my-packs-change");
+    let refused = MyPack { state: PackState::Refused, version: 1, refused: Some(NotAccepted { version: 1, reason: "spam".into(), mailed: true }), ..algebra() };
+    let mut o = open(cx, vec![refused]);
+    crate::packs_publish::remember_published(ALGEBRA, o.root, &[], &learning_skills_packs::Meta {
+        title: "Algebra notes".into(),
+        description: "What I keep getting wrong.".into(),
+        subject: "maths".into(),
+        exam: None,
+        language: "en".into(),
+        tags: vec![],
+        licence: "CC-BY-4.0".into(),
+        author: "Sam".into(),
+    });
+    crate::persistence::write_meta(crate::packs_publish::AUTHOR_KEY, "Sam");
+    open_from_the_menu(&mut o);
+    click(o.cx, "my-pack-change-0");
+    assert!(!drawn(o.cx, "my-packs-card"));
+    assert_eq!(o.ws.read_with(o.cx, |ws, _| ws.packs.publish_update_of()).as_deref(), Some(ALGEBRA));
+    // The name may be what wasn't accepted: it's asked again, filled in.
+    let name = o.ws.read_with(o.cx, |ws, _| ws.packs.publish_field("author")).expect("the name is asked");
+    assert_eq!(o.cx.read(|cx| name.read(cx).text().to_string()), "Sam");
 }

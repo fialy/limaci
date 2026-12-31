@@ -530,5 +530,4 @@ fn a_copy_that_arrives_later_is_sized(cx: &mut TestAppContext) {
     draw(&ed, cx);
     draw(&ed, cx);
     assert_eq!(picture_height(&ed, 101, cx), 200.);
-    super::image::set_web_pictures(true);
 }

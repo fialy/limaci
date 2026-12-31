@@ -16,7 +16,7 @@ pub trait TitleBarExt: InteractiveElement + StatefulInteractiveElement + Sized {
             return self.occlude().window_control_area(WindowControlArea::Drag);
         }
         self.on_mouse_down(MouseButton::Left, |ev, window, _| match ev.click_count {
-            1 => window.start_window_move(),
+            1 => move_window(window),
             2 => window.titlebar_double_click(),
             _ => {}
         })
@@ -26,6 +26,22 @@ pub trait TitleBarExt: InteractiveElement + StatefulInteractiveElement + Sized {
         let element = if cfg!(target_os = "windows") { self.occlude() } else { self };
         element.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The window moves begun (a test's window has none).
+    pub static MOVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn move_window(window: &gpui::Window) {
+    #[cfg(test)]
+    {
+        let _ = window;
+        MOVES.with(|m| m.set(m.get() + 1));
+    }
+    #[cfg(not(test))]
+    window.start_window_move();
 }
 
 impl<E: InteractiveElement + StatefulInteractiveElement> TitleBarExt for E {}

@@ -633,8 +633,8 @@ fn every_write_on_a_child_of_a_hands_off_note_is_refused() {
     let block = crate::persistence::read_library(&f.conn).unwrap().get(child).unwrap().blocks[0].id.0.to_string();
     for (tool, args) in [
         ("write_note", json!({ "id_or_slug": c, "markdown": "replaced" })),
-        ("replace_block", json!({ "id_or_slug": c, "block_id": block, "markdown": "replaced" })),
-        ("insert_after_block", json!({ "id_or_slug": c, "block_id": block, "markdown": "added" })),
+        ("replace_block", json!({ "id_or_slug": c, "block": block, "markdown": "replaced" })),
+        ("insert_after_block", json!({ "id_or_slug": c, "block": block, "markdown": "added" })),
         ("append_to_note", json!({ "id_or_slug": c, "markdown": "added" })),
         ("add_svg", json!({ "note": child.0, "svg": "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>" })),
         ("add_page", json!({ "note": child.0, "title": "T", "html": "<!DOCTYPE html><title>T</title></html>" })),

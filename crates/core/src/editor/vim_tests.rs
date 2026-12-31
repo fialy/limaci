@@ -1279,16 +1279,84 @@ fn the_leader_works_in_visual_mode_and_keeps_the_selection() {
     }
 }
 
+/// Space alone waits, in Normal and in Visual: `l` is the step right.
 #[test]
-fn a_lone_space_in_visual_mode_still_extends_once_the_leader_gives_up() {
+fn a_lone_space_only_waits() {
+    for start in ["", "v"] {
+        let mut t = text(&["abc"]);
+        t.keys(start).keys(" ");
+        assert_eq!((t.at(), t.v.leader_typed()), ((0, 0), Some("")), "{start:?}");
+        t.keys("<Esc>l");
+        assert_eq!((t.at(), t.v.is_visual()), ((0, 1), start == "v"), "{start:?}: Escape ends only the wait");
+    }
+}
+
+/// Backspace takes back a key, the Space last; then it's Vim's own again.
+#[test]
+fn backspace_takes_back_a_leader_key() {
     let mut t = text(&["abc"]);
-    t.keys("v ");
-    assert_eq!(t.at(), (0, 0), "waiting");
-    let n = t.v.leader_waiting().expect("the leader waits in Visual too");
-    assert!(t.v.expire_leader(&mut t.c, n).consumed);
-    assert_eq!(t.at(), (0, 1));
+    t.keys("l z<BS>");
+    assert_eq!(t.v.leader_typed(), Some(""));
+    let mut last = None;
+    for k in VimKey::parse("fo") {
+        last = t.v.handle_key(&mut t.c, k).view;
+    }
+    assert_eq!(last, Some(ViewCmd::Run { id: "focus.sidebar", arg: None }), "the other sequence");
+    t.keys(" z<BS><BS>");
+    assert_eq!((t.v.leader_typed(), t.v.badge().as_str(), t.at()), (None, "NORMAL", (0, 1)));
+    t.keys("<BS>");
+    assert_eq!(t.at(), (0, 0), "a step left");
+    assert_eq!(t.texts(), ["abc"]);
+}
+
+/// What ends a sequence does nothing else: an unknown key, a named one, a
+/// Ctrl one. The keys after it are Vim's.
+#[test]
+fn a_key_no_sequence_has_only_ends_it() {
+    for seq in [" x", " zx", " z<CR>", " z<Left>", " <C-d>", " z<Esc>", " é"] {
+        let mut t = text(&["abc", "def"]);
+        t.keys("l").keys(seq);
+        assert_eq!((t.v.leader_typed(), t.at(), t.texts().concat()), (None, (0, 1), "abcdef".into()), "{seq}");
+        assert_eq!(t.v.badge(), "NORMAL", "{seq}");
+        t.keys("x");
+        assert_eq!(t.texts(), ["ac", "def"], "{seq}");
+    }
+}
+
+/// A selection made by the mouse meanwhile: Visual, and no sequence.
+#[test]
+fn a_mode_change_ends_the_sequence() {
+    let mut t = text(&["abc"]);
+    t.keys(" z");
+    let block = t.c.doc.blocks[0].id;
+    t.c.sel = Some(Sel { anchor: Pos { block, offset: 0 }, caret: Pos { block, offset: 2 } });
+    t.v.from_selection(&mut t.c);
     assert!(t.v.is_visual());
-    assert_eq!(t.c.selected_text(t.c.sel.unwrap()), "ab");
+    assert_eq!(t.v.leader_typed(), None);
+}
+
+/// The list of next keys is the table, whatever was typed: each row a key
+/// that goes on, together every sequence once.
+#[test]
+fn the_next_keys_are_the_tables() {
+    use crate::editor::vim::{LEADER_KEYS, leader_next};
+    let mut starts: Vec<&str> = LEADER_KEYS.iter().flat_map(|k| (0..k.keys.len()).map(|n| &k.keys[..n])).collect();
+    starts.sort();
+    starts.dedup();
+    assert!(starts.contains(&"") && starts.contains(&"z"));
+    for typed in starts {
+        let going: Vec<_> = LEADER_KEYS.iter().filter(|k| k.keys.starts_with(typed)).collect();
+        let next = leader_next(typed);
+        assert_eq!(next.iter().map(|n| n.more + 1).sum::<usize>(), going.len(), "{typed:?}");
+        for n in &next {
+            let begun = format!("{typed}{}", n.keys);
+            let mut on = going.iter().filter(|k| k.keys.starts_with(&begun));
+            assert_eq!(on.next().unwrap().keys, n.first.keys, "{begun:?}");
+            assert_eq!(on.count(), n.more, "{begun:?}");
+            assert_eq!(n.more == 0, n.first.keys == begun, "{begun:?}: all that's left to type");
+        }
+    }
+    assert!(leader_next("e").is_empty() && leader_next("x").is_empty());
 }
 
 #[test]
@@ -1309,39 +1377,6 @@ fn the_leader_shows_what_is_typed_after_it() {
     assert_eq!(t.v.pending(), "\u{2423}");
     t.keys("z");
     assert_eq!(t.v.pending(), "\u{2423}z");
-}
-
-#[test]
-fn a_lone_space_steps_right_once_the_leader_gives_up() {
-    let mut t = text(&["abc"]);
-    t.keys(" ");
-    assert_eq!(t.at(), (0, 0), "waiting, not moved yet");
-    let n = t.v.leader_waiting().expect("the leader waits");
-    let out = t.v.expire_leader(&mut t.c, n);
-    assert!(out.consumed);
-    assert_eq!(t.at(), (0, 1), "then a Space is Vim's step right");
-    assert!(t.v.pending().is_empty());
-    assert_eq!(t.v.leader_waiting(), None);
-}
-
-#[test]
-fn each_leader_key_restarts_the_wait() {
-    let mut t = text(&["abc"]);
-    t.keys(" ");
-    let first = t.v.leader_waiting().unwrap();
-    t.keys("z");
-    let second = t.v.leader_waiting().unwrap();
-    assert_ne!(first, second);
-    // The first wait's end comes late: the second key restarted it.
-    assert!(!t.v.expire_leader(&mut t.c, first).consumed);
-    assert_eq!(t.v.pending(), "\u{2423}z");
-    // Its own end: given up, nothing done, the cursor where it was.
-    t.v.expire_leader(&mut t.c, second);
-    assert!(t.v.pending().is_empty());
-    assert_eq!((t.at(), t.texts()), ((0, 0), vec!["abc".to_string()]));
-    // A key after that is a key of its own: `z` waits for `zz`, `zt`.
-    t.keys("z");
-    assert_eq!(t.v.pending(), "z");
 }
 
 #[test]

@@ -179,8 +179,7 @@ fn provider_now(cx: &App) -> Option<String> {
             Some("claude".into())
         }
         crate::app::Provider::Ollama => Some("ollama".into()),
-        // Not for the iPhone (the owner's own build, the Mac only).
-        #[cfg(feature = "openrouter")]
+        // Not for the iPhone yet: its key is for this Mac.
         crate::app::Provider::OpenRouter => None,
         // The phone's answer knows only those two (a sync format): it's
         // told there's no AI, as with the relay off. Never "ollama".
@@ -314,7 +313,6 @@ fn start_turn(device: String, message: String, note: Option<String>, line: Optio
         // An AI set up, just not for the iPhone: said so.
         match chat.read(cx).provider {
             crate::app::Provider::Local => return Err(StartError::NotForPhone { local: true }),
-            #[cfg(feature = "openrouter")]
             crate::app::Provider::OpenRouter => return Err(StartError::NotForPhone { local: false }),
             _ => return Err(StartError::NoAi),
         }
@@ -339,13 +337,16 @@ fn start_turn(device: String, message: String, note: Option<String>, line: Optio
         c.save_current_chat(cx);
         before = c.current_chat;
         let rx = c.subscribe();
-        match &target {
+        c.phone_asks = true;
+        let started = match &target {
             Some((id, uid)) => c.start_phone_line(*id, uid, message, note, cx).map(|_| rx),
             None => {
                 c.new_chat(cx);
                 c.start(None, message, note, cx).map(|_| rx)
             }
-        }
+        };
+        c.phone_asks = false;
+        started
     });
     let Ok(rx) = rx else { return Err(StartError::Busy) };
     chat.update(cx, |c, cx| {

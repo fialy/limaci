@@ -108,7 +108,7 @@ fn delete_is_one_word_last_after_a_separator() {
             }
         }
     }
-    assert!(seen >= 6, "the Delete rows: {seen}");
+    assert!(seen >= 5, "the Delete rows: {seen}");
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
@@ -138,7 +138,7 @@ fn menu_icons() -> Vec<(String, Option<String>, String)> {
             let Some(end) = end else { continue };
             let Some(label) = args[..end].rsplit('"').nth(1) else { continue };
             let rest = &code[i + 1..];
-            let rest = &rest[..rest.find("MenuItem::new(").unwrap_or(rest.len()).min(400)];
+            let rest = &rest[..rest.floor_char_boundary(rest.find("MenuItem::new(").unwrap_or(rest.len()).min(400))];
             let icon = rest.find(".icon(\"").map(|j| rest[j + 7..].split('"').next().unwrap_or_default().to_string());
             out.push((label.to_string(), icon, format!("{}:{}", short(&p), code[..i].lines().count() + 1)));
         }
@@ -172,7 +172,7 @@ fn a_label_has_one_icon_in_every_menu() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
-    for (label, icon) in [("New Note", "plus"), ("New Child", "file-plus"), ("Open to the Right", "columns-2"), ("Open in New Window", "app-window")] {
+    for (label, icon) in [("New Note", "plus"), ("New Child", "file-plus"), ("Open to the Right", "columns-2"), ("Open in New Window", "app-window"), ("Open in New Tab", "panel-top"), ("Quiz Me Out Loud", "message-circle-question-mark")] {
         let v = by.get(label).unwrap_or_else(|| panic!("{label} is in a menu"));
         assert!(v.iter().all(|(i, _)| i.as_deref() == Some(icon)), "{label}: {v:?}");
     }
@@ -224,8 +224,8 @@ fn ticks_are_the_menus_own_column() {
 
 /// 9. A dialog's title is `shape::dialog_title()` (17, row 24), never a
 /// size typed in: no semibold 16, 17 or 18 written as a number. The
-/// pack preview's note title (18, a page, not a dialog) is the one
-/// exception. Picker and card headers (the move picker, the tab picker,
+/// pack preview's note title (18, a page, not a dialog) and the empty
+/// chat's question (18, the owner's pick, 2026-12-31) are the exceptions. Picker and card headers (the move picker, the tab picker,
 /// the iPhone card: 14) are headers, not dialog titles, and stay 14 on
 /// purpose (row 24: what he has seen since 884 stays).
 #[test]
@@ -234,7 +234,7 @@ fn dialog_titles_are_one_size() {
     for (p, code) in sources() {
         for (n, l) in code.lines().enumerate() {
             let typed = ["16.", "17.", "18."].iter().any(|s| l.contains(&format!("text_size(px({s}))")));
-            if typed && l.contains("FontWeight::SEMIBOLD") && !(short(&p).ends_with("packs_view.rs") && l.contains("shown_title")) {
+            if typed && l.contains("FontWeight::SEMIBOLD") && !(short(&p).ends_with("packs_view.rs") && l.contains("shown_title")) && !(short(&p).ends_with("new_chat.rs") && l.contains("text_center")) {
                 bad.push(format!("{}:{}", short(&p), n + 1));
             }
         }
@@ -262,16 +262,37 @@ fn cards_are_one_look() {
 }
 
 /// 18. Settings' section list (and its tabs, in a narrow window) hovers
-/// with the sidebar rows' wash, so a hovered section never looks selected.
+/// with its own weaker step, so a hovered section never looks selected
+/// (the colours: `settings_grounds_and_marks_step_and_read`).
 #[test]
-fn settings_sections_hover_like_the_sidebar() {
+fn settings_sections_hover_weaker_than_selected() {
     let src = include_str!("settings_overlay.rs");
     let list = &src[src.find("fn section_list").expect("the list")..src.find("fn tabs<").expect("the tabs")];
     let tabs = &src[src.find("fn tabs<").unwrap()..];
     let tabs = &tabs[..tabs.find("\n}\n").unwrap()];
     for (name, f) in [("the list", list), ("the tabs", tabs)] {
-        assert!(f.contains(".hover(|d| d.bg(color::sidebar_hover()))"), "{name}: the sidebar's hover");
-        assert!(!f.contains(".hover(|d| d.bg(color::muted()))"), "{name}: hover isn't the selected colour");
+        assert!(f.contains(".hover(|d| d.bg(color::settings::hover())"), "{name}: the weaker step");
+        assert!(!f.contains(".hover(|d| d.bg(color::settings::selected())"), "{name}: hover isn't the selected colour");
+    }
+}
+
+/// Nothing in Settings is marked in the accent (owner, 2026-12-29, "No
+/// pink").
+#[test]
+fn settings_marks_nothing_in_the_accent() {
+    for (name, src) in [
+        ("settings_overlay.rs", include_str!("settings_overlay.rs")),
+        ("settings_ai.rs", include_str!("settings_ai.rs")),
+        ("openrouter_settings.rs", include_str!("openrouter_settings.rs")),
+        ("account_page.rs", include_str!("account_page.rs")),
+        ("shortcuts.rs", include_str!("shortcuts.rs")),
+    ] {
+        for accent in ["color::primary()", "color::ring()", "color::brand()", "color::sidebar_selected()", "text_field::ring(", "Kind::Primary", "color::button_primary()"] {
+            assert!(!src.contains(accent), "{name}: {accent}");
+        }
+        let fields = src.matches("TextField::new(cx)").count();
+        assert_eq!(fields, src.matches("TextField::new(cx).plain_marks()").count(), "{name}: a field's caret and selected text");
+        assert!(!src.contains("color::link()"), "{name}: a link in the accent");
     }
 }
 
@@ -345,6 +366,7 @@ fn icon_buttons_are_two_sizes() {
 /// 20. One focus ring: every framed text field (Settings' fields, the
 /// pickers' filters, Find Packs, Alt Text, the sign-in email) shows
 /// `text_field::ring` while it has the keys, and nothing draws its own.
+/// Settings' is the same ring in its mark's colour (`ring_in`).
 #[test]
 fn every_framed_field_has_the_one_ring() {
     for (name, src) in [
@@ -354,8 +376,10 @@ fn every_framed_field_has_the_one_ring() {
         ("packs_view.rs", include_str!("packs_view.rs")),
         ("editor/alt_text.rs", include_str!("editor/alt_text.rs")),
         ("packs_ui.rs", include_str!("packs_ui.rs")),
+        ("packs_report.rs", include_str!("packs_report.rs")),
     ] {
-        assert!(src.contains("crate::design::text_field::ring("), "{name}: the one ring");
+        let ring = if name == "settings_overlay.rs" { "crate::design::text_field::ring_in(" } else { "crate::design::text_field::ring(" };
+        assert!(src.contains(ring), "{name}: the one ring");
         assert!(!src.contains(".border_2().border_color(color::brand())"), "{name}: a ring of its own");
     }
     assert!(!include_str!("design/mod.rs").contains(&format!("fn focus_{}()", "ring")), "no second ring colour");

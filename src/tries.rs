@@ -1,9 +1,13 @@
-//! Tries: the recordings made at one line of a video, from the video
-//! window, and those of one idea, added in a note with Record Another Try.
-//! Which line or idea, and which try, is only in a recording's own name,
-//! "Line at 0:42, try 3" or "Rivers · try 3": nothing more is stored or
-//! synced. Tries of one line or idea that stand together are drawn as one
-//! group (`group_at`); each stays a block, and a file, of its own.
+//! Tries: the recordings of one idea, made in a note one after another or
+//! with Record Another Try, and those of one practice session, made while the video window was
+//! open. Which they are of, and which try, is only in a recording's own
+//! name, "Rivers · try 3", or with where the video was, "Practice, 27 Dec
+//! 2026, 11:05 · 0:42 · try 3": nothing more is stored or synced. Tries of
+//! one idea that stand together are drawn as one group (`group_at`); each
+//! stays a block, and a file, of its own.
+//!
+//! Before sessions, each line of a video had its own tries, "Line at 0:42,
+//! try 3" (`Try`): none are made any more, and those there are stay.
 
 use learning_skills_core::{Block, BlockId, BlockKind};
 use std::ops::Range;
@@ -12,9 +16,6 @@ use std::ops::Range;
 const SHOWN: usize = 7;
 /// The last ones kept then.
 const LAST: usize = 4;
-/// How far a line's start may be from where a line from another day
-/// starts, for it to be that one (seconds).
-const NEAR: f32 = 0.5;
 
 /// A try's line, by the second it starts in, and its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,18 +38,10 @@ impl Try {
     /// Only a name exactly as `name` writes it.
     pub fn parse(name: &str) -> Option<Self> {
         let (at, n) = name.strip_prefix("Line at ")?.split_once(", try ")?;
-        let mut line = 0u32;
-        for part in at.split(':') {
-            line = line.checked_mul(60)?.checked_add(part.parse().ok()?)?;
-        }
-        let t = Self { line, n: n.parse().ok().filter(|n| *n > 0)? };
+        let t = Self { line: seconds(at)?, n: n.parse().ok().filter(|n| *n > 0)? };
         (t.name() == name).then_some(t)
     }
 
-    /// The try `b` is: a finished recording with such a name.
-    pub fn of(b: &Block) -> Option<Self> {
-        b.clip_name().filter(|_| finished(b)).and_then(Self::parse)
-    }
 }
 
 /// What a group's tries have in common.
@@ -56,7 +49,7 @@ impl Try {
 pub enum Group {
     /// A video's line, by the second it starts in.
     Line(u32),
-    /// An idea: the name its first recording had.
+    /// An idea, by the name its first recording had; or a practice session.
     Idea(String),
 }
 
@@ -73,32 +66,49 @@ impl Group {
 /// it: two recordings someone called "Rivers, try 1" and "Rivers, try 2"
 /// stay two.
 const IDEA: &str = " \u{b7} try ";
+/// Before where the video was.
+const AT: &str = " \u{b7} ";
 /// An idea's name is this long at most: a recording's, less " · try 9999".
 pub const IDEA_MAX: usize = learning_skills_core::block::CLIP_NAME_MAX - 11;
+/// One with where the video was in its tries' names: less " · 99:59:59" too.
+const TIMED_MAX: usize = IDEA_MAX - 11;
+
+/// How long the name of `idea`, of `blocks`, may be.
+pub fn name_max(blocks: &[Block], idea: &str) -> usize {
+    let timed = blocks.iter().filter_map(Numbered::of).any(|t| t.at.is_some() && t.group == Group::Idea(idea.into()));
+    if timed { TIMED_MAX } else { IDEA_MAX }
+}
 
 /// A try of either kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Numbered {
     pub group: Group,
     pub n: u32,
+    /// Of an idea: the second its video was at, if it was made at one.
+    pub at: Option<u32>,
 }
 
 impl Numbered {
-    /// "Line at 0:42, try 3", "Rivers · try 3".
+    /// "Line at 0:42, try 3", "Rivers · try 3", "Rivers · 0:42 · try 3".
     pub fn name(&self) -> String {
         match &self.group {
             Group::Line(line) => Try { line: *line, n: self.n }.name(),
-            Group::Idea(name) => format!("{name}{IDEA}{}", self.n),
+            Group::Idea(name) => {
+                let at = self.at.map(|s| format!("{AT}{}", clock(s))).unwrap_or_default();
+                format!("{name}{at}{IDEA}{}", self.n)
+            }
         }
     }
 
     /// Only a name exactly as `name` writes it.
     pub fn parse(name: &str) -> Option<Self> {
         if let Some(t) = Try::parse(name) {
-            return Some(Self { group: Group::Line(t.line), n: t.n });
+            return Some(Self { group: Group::Line(t.line), n: t.n, at: None });
         }
         let (idea, n) = name.rsplit_once(IDEA)?;
-        let t = Self { group: Group::Idea(idea.into()), n: n.parse().ok().filter(|n| *n > 0)? };
+        let timed = idea.rsplit_once(AT).filter(|(i, _)| !i.trim().is_empty()).and_then(|(i, at)| Some((i, seconds(at)?)));
+        let (idea, at) = timed.map_or((idea, None), |(i, at)| (i, Some(at)));
+        let t = Self { group: Group::Idea(idea.into()), at, n: n.parse().ok().filter(|n| *n > 0)? };
         (!idea.trim().is_empty() && t.name() == name).then_some(t)
     }
 
@@ -122,16 +132,22 @@ pub fn idea_of(b: &Block) -> Option<String> {
 }
 
 /// `name` for an idea of `blocks`: "Rivers (2)" when others there have it
-/// already, so that two groups never become one. `but`: its own.
-pub fn free_name(blocks: &[Block], name: &str, but: &[BlockId]) -> String {
-    let taken = |name: &str| blocks.iter().any(|b| !but.contains(&b.id) && Numbered::of(b).is_some_and(|t| t.group == Group::Idea(name.into())));
+/// already, so that two groups never become one. `but`: its own. `max`:
+/// how long it may be.
+pub fn free_name(blocks: &[Block], name: &str, but: &[BlockId], max: usize) -> String {
+    let taken = |name: &str| {
+        // As it's read again: "Rivers · 0:42" is "Rivers".
+        let group = Group::Idea(name.into());
+        let read = Numbered::parse(&Numbered { group: group.clone(), n: 1, at: None }.name()).map(|t| t.group);
+        blocks.iter().filter(|b| !but.contains(&b.id)).filter_map(Numbered::of).any(|t| t.group == group || Some(&t.group) == read.as_ref())
+    };
     let mut free = name.to_string();
     for k in 2.. {
         if !taken(&free) {
             break;
         }
         let end = format!(" ({k})");
-        let short: String = name.chars().take(IDEA_MAX - end.len()).collect();
+        let short: String = name.chars().take(max - end.len()).collect();
         free = format!("{}{end}", short.trim_end());
     }
     free
@@ -154,7 +170,7 @@ pub fn another(blocks: &[Block], i: usize, shown: &str) -> Result<Another, &'sta
         // One above the highest there is, also of those moved away.
         let last = blocks.iter().filter_map(Numbered::of).filter(|o| o.group == t.group).map(|o| o.n).max().unwrap_or(t.n);
         let at = group_at(blocks, i, None).map_or(i + 1, |r| r.end);
-        return Ok(Another { first: None, at, tried: Numbered { group: t.group, n: last.saturating_add(1) } });
+        return Ok(Another { first: None, at, tried: Numbered { group: t.group, n: last.saturating_add(1), at: None } });
     }
     if b.hidden_words() {
         return Err("Give this recording a name first, with Rename.");
@@ -162,9 +178,21 @@ pub fn another(blocks: &[Block], i: usize, shown: &str) -> Result<Another, &'sta
     if shown.chars().count() > IDEA_MAX {
         return Err("This recording\u{2019}s name is too long to number its tries. Shorten it first, with Rename.");
     }
-    let group = Group::Idea(free_name(blocks, shown, &[]));
-    let first = Numbered { group: group.clone(), n: 1 }.name();
-    Ok(Another { first: Some(first), at: i + 1, tried: Numbered { group, n: 2 } })
+    let group = Group::Idea(free_name(blocks, shown, &[], IDEA_MAX));
+    let first = Numbered { group: group.clone(), n: 1, at: None }.name();
+    Ok(Another { first: Some(first), at: i + 1, tried: Numbered { group, n: 2, at: None } })
+}
+
+/// What a recording started in a note, in its empty block `blocks[i]`, is:
+/// the next try of the ones right above it, and the last of those; or else
+/// the first one of its own, called `name`. `apart`: never theirs. A
+/// recording from before that isn't a try stays as it is.
+pub fn started(blocks: &[Block], i: usize, name: &str, apart: bool) -> (Numbered, Option<usize>) {
+    let above = i.checked_sub(1).filter(|a| !apart && idea_of(&blocks[*a]).is_some());
+    match above.and_then(|a| Some((another(blocks, a, "").ok()?.tried, a))) {
+        Some((tried, a)) => (tried, Some(a)),
+        None => (Numbered { group: Group::Idea(free_name(blocks, name, &[], IDEA_MAX)), n: 1, at: None }, None),
+    }
 }
 
 /// What `t` is called now that it ends: the idea may have been given
@@ -173,16 +201,25 @@ pub fn another(blocks: &[Block], i: usize, shown: &str) -> Result<Another, &'sta
 pub fn settled(blocks: &[Block], beside: Option<BlockId>, t: Numbered) -> Numbered {
     let now = beside.and_then(|id| blocks.iter().find(|b| b.id == id)).and_then(Numbered::of);
     match now.filter(|o| o.is_idea() && t.is_idea()) {
-        Some(o) => Numbered { group: o.group, n: t.n },
+        Some(o) => Numbered { group: o.group, ..t },
         None => t,
     }
 }
 
 /// `crate::clip::clock` is for floats, which can't tell the seconds of
 /// very long videos apart.
-fn clock(s: u32) -> String {
+pub fn clock(s: u32) -> String {
     let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// The seconds of a time exactly as `clock` writes it.
+fn seconds(at: &str) -> Option<u32> {
+    let mut s = 0u32;
+    for part in at.split(':') {
+        s = s.checked_mul(60)?.checked_add(part.parse().ok()?)?;
+    }
+    (clock(s) == at).then_some(s)
 }
 
 /// The group block `i` is drawn in: the tries of its line or idea right
@@ -204,88 +241,23 @@ pub fn group_at(blocks: &[Block], i: usize, but: Option<BlockId>) -> Option<Rang
     Some(start..end)
 }
 
-/// The tries under a link, as the note has them.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Tries {
-    all: Vec<(usize, BlockId, Try)>,
-    end: usize,
+/// The tries of one session: every one in `blocks` of the idea that the
+/// last of `made` still there is of, by the name it has now.
+pub fn of_session(blocks: &[Block], made: &[BlockId]) -> Vec<(BlockId, u32)> {
+    let Some(idea) = last_made(blocks, made).and_then(|i| idea_of(&blocks[i])) else { return Vec::new() };
+    let all = blocks.iter().filter_map(|b| Some((b.id, Numbered::of(b)?)));
+    all.filter(|(_, t)| t.group == Group::Idea(idea.clone())).map(|(id, t)| (id, t.n)).collect()
 }
 
-impl Tries {
-    /// Those in `r`. `end`: where a new line's first try goes.
-    pub fn new(blocks: &[Block], r: Range<usize>, end: usize) -> Self {
-        let all = r.filter_map(|i| Some((i, blocks[i].id, Try::of(&blocks[i])?))).collect();
-        Self { all, end }
-    }
-
-    /// The lines there are.
-    pub fn lines(&self) -> Vec<u32> {
-        let mut l: Vec<u32> = self.all.iter().map(|(_, _, t)| t.line).collect();
-        l.sort_unstable();
-        l.dedup();
-        l
-    }
-
-    /// `line`'s tries, as they stand in the note.
-    pub fn at(&self, line: u32) -> Vec<(BlockId, u32)> {
-        self.all.iter().filter(|(_, _, t)| t.line == line).map(|(_, id, t)| (*id, t.n)).collect()
-    }
-
-    /// The next try at `line`: one above its highest number, so a number
-    /// that was deleted between others isn't given again.
-    pub fn next(&self, line: u32) -> Try {
-        let last = self.at(line).iter().map(|(_, n)| *n).max().unwrap_or(0);
-        Try { line, n: last.saturating_add(1) }
-    }
-
-    /// Where a new recording goes: right after its line's last try; a new
-    /// line's first, and one of no line, after all there are.
-    pub fn place(&self, line: Option<u32>) -> usize {
-        self.all.iter().rev().find(|(_, _, t)| Some(t.line) == line).map_or(self.end, |(i, ..)| i + 1)
-    }
+/// Where the last of `made` that's still a try is in `blocks`.
+pub fn last_made(blocks: &[Block], made: &[BlockId]) -> Option<usize> {
+    made.iter().rev().find_map(|id| blocks.iter().position(|b| b.id == *id && idea_of(b).is_some()))
 }
 
-/// The lines met while the video window is open, from where to where, by
-/// the name each has: a line is the same one when it's mostly the same
-/// stretch, though it starts a little earlier or later now.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Lines(Vec<(u32, (f32, f32))>);
-
-impl Lines {
-    /// The name (the second) of the stretch `line`. `there`: the lines
-    /// that have tries in the note.
-    pub fn name(&self, line: (f32, f32), there: &[u32]) -> u32 {
-        let same = |a: (f32, f32)| {
-            let both = a.1.min(line.1) - a.0.max(line.0);
-            let either = a.1.max(line.1) - a.0.min(line.0);
-            if both > 0. { both / either } else { 0. }
-        };
-        let own = line.0.max(0.) as u32;
-        // The first it was met as stays what it's compared with: it never
-        // drifts, step by step, onto the next line.
-        let met = self.0.iter().map(|(name, l)| (*name, same(*l))).filter(|(_, s)| *s >= 0.5).max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((name, _)) = met {
-            return name;
-        }
-        if there.contains(&own) || self.knows(own) {
-            return own;
-        }
-        // From before the window was opened only the start is known.
-        let off = |l: u32| (l as f32 - line.0).max(line.0 - (l as f32 + 1.)).max(0.);
-        let near = there.iter().copied().filter(|l| !self.knows(*l) && off(*l) <= NEAR);
-        near.min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(own)
-    }
-
-    fn knows(&self, name: u32) -> bool {
-        self.0.iter().any(|(n, _)| *n == name)
-    }
-
-    /// `line` was played as `name`.
-    pub fn learn(&mut self, name: u32, line: (f32, f32)) {
-        if !self.knows(name) {
-            self.0.push((name, line));
-        }
-    }
+/// Whether two stretches of a video are mostly the same one.
+pub fn same_line(a: (f32, f32), b: (f32, f32)) -> bool {
+    let both = a.1.min(b.1) - a.0.max(b.0);
+    both > 0. && both / (a.1.max(b.1) - a.0.min(b.0)) >= 0.5
 }
 
 /// Which of `n` numbers are shown, by place, with `chosen` among them:

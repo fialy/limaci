@@ -1,8 +1,9 @@
 //! The right-click menu of a reply or of your message in the AI panel
 //! (both read-only editors): Copy, Copy Message, Select All, on a
 //! finished reply Insert into Note (Insert Selection into Note with a
-//! part selected), and on a link Open and Copy Link Address. Nothing that edits, no spelling, no
-//! picture items.
+//! part selected), and on a link Open, Copy Link Address and, for a
+//! YouTube video, Open in Shadowing Window. Nothing that
+//! edits, no spelling; a picture has its own menu (`reply_picture_menu`).
 
 use super::spell::ContextMenu;
 use super::{Editor, EditorEvent, LinkOpen};
@@ -23,15 +24,17 @@ impl Editor {
         // What Insert Selection into Note puts in is taken now: a click
         // later puts this in, whatever has changed meanwhile.
         self.insert_taken = self.core.sel.filter(|s| !s.is_collapsed()).map(|s| {
-            let doc = learning_skills_core::Document { blocks: self.core.selected_blocks(s), ..Default::default() };
+            let doc = learning_skills_core::Document { blocks: crate::reply_pictures::as_written(self.core.selected_blocks(s)), ..Default::default() };
             learning_skills_core::format::markdown::to_markdown(&doc)
         });
+        // On a picture: its own menu (`reply_picture_menu`).
+        let solid = self.picture_at(ev.position).filter(|_| self.reply);
         let link = self
             .hit(ev.position)
             .and_then(|(pos, _)| self.link_under(pos))
             .or_else(|| self.web_address_under(ev.position))
             .map(|(l, _)| l);
-        self.open_menu(ContextMenu { at: ev.position, word: None, table: None, link, solid: None }, cx);
+        self.open_menu(ContextMenu { at: ev.position, word: None, table: None, link, solid }, cx);
     }
 
     /// The insert item as the menu shows it: its label (a selection was
@@ -58,7 +61,7 @@ impl Editor {
             pop = pop.child(
                 MenuItem::new("msg-link-open", "Open").on_click(cx.listener(move |ed, _, _, cx| ed.open_link_from_menu(&hit, LinkOpen::Here, cx))),
             );
-            pop = pop.children(super::link_open::browser_row("msg-link-browser", &l.hit, cx));
+            pop = pop.children(self.shadowing_row("msg-link-shadow", &l, cx));
             let address = l.address.clone();
             pop = pop
                 .child(MenuItem::new("msg-link-copy", "Copy Link Address").on_click(cx.listener(move |ed, _, _, cx| {
@@ -82,7 +85,7 @@ impl Editor {
             .child(MenuItem::new("msg-copy", "Copy").disabled(!has_sel).on_click(cx.listener(|ed, _, _, cx| {
                 ed.close_menu(cx);
                 if let Some(sel) = ed.core.sel.filter(|s| !s.is_collapsed()) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(crate::reply_pictures::for_copy(ed.core.selected_text(sel))));
+                    super::kept::copy(ed.core.clip(sel), Some(&ed.core.doc.blocks), cx);
                 }
             })))
             .child(MenuItem::new("msg-copy-all", "Copy Message").on_click(cx.listener(|ed, _, _, cx| {

@@ -1,4 +1,5 @@
-//! The AI's steps, live and folded (docs/tasks/ai-live-steps.md).
+//! The AI's steps, live and folded (docs/tasks/ai-live-steps.md): their
+//! words, and the last-three look. The pill's own: `step_pill_tests`.
 
 use super::{Item, Kind, Step, view};
 use crate::agent_panel::{ClaudeEvent, Line};
@@ -16,7 +17,7 @@ fn step(tool: &str, args: serde_json::Value, a: Activity) -> Step {
 #[test]
 fn a_search_is_named_by_its_query() {
     let s = step("search", json!({ "query": "wgpu shaders" }), Activity::Searching);
-    assert_eq!(s.live, "Searching for \u{201C}wgpu shaders\u{201D}\u{2026}");
+    assert_eq!(s.live, "Looking for \u{201C}wgpu shaders\u{201D}\u{2026}");
     assert_eq!(s.done, "Searched for \u{201C}wgpu shaders\u{201D}");
     let long = format!("one\ntwo {}", "x".repeat(200));
     let q = super::trimmed(&long);
@@ -32,7 +33,7 @@ fn reads_and_edits_are_named_by_title_and_a_locked_one_never() {
     let add = step("append_to_note", json!({}), Activity::Writing(Some("GPU basics".into())));
     assert_eq!(add.live, "Adding to \u{201C}GPU basics\u{201D}\u{2026}");
     let make = step("create_note", json!({ "title": "SYNC TEST new" }), Activity::Making);
-    assert_eq!(make.live, "Making a note \u{201C}SYNC TEST new\u{201D}\u{2026}");
+    assert_eq!(make.live, "Starting a new note \u{201C}SYNC TEST new\u{201D}\u{2026}");
 }
 
 /// Until the owner says yes to saving labels, a step is stored as today.
@@ -58,27 +59,27 @@ fn searches(n: usize) -> HashMap<usize, Step> {
 #[test]
 fn five_searches_group_and_fold_once_the_answer_starts() {
     let log = log_of(&["search"; 5], None);
-    // While they run: folded from the start, the running one the
-    // placeholder's; in one line, the count of all five.
-    let live = view(&log, true, &searches(5), &HashSet::new(), super::Look::OneLine);
+    // While they run: folded behind the last two, the running one the
+    // placeholder's.
+    let live = view(&log, true, &searches(5), &HashSet::new());
     assert_eq!(live.len(), 1);
-    assert_eq!((live[0].folded.as_deref(), live[0].live), (Some("Searched 4 times"), Some(5)));
-    assert!(live[0].items.is_empty() && live[0].inside.is_empty());
-    let opened = view(&log, true, &searches(5), &HashSet::from([1]), super::Look::OneLine);
+    assert_eq!(live[0].folded.as_deref(), Some("Searched 2 times"));
+    assert!(live[0].items.len() == 2 && live[0].inside.is_empty());
+    let opened = view(&log, true, &searches(5), &HashSet::from([1]));
     match &opened[0].inside[..] {
         [Item::Group { words, steps }] => {
-            assert_eq!(words, "Searched 4 times");
-            assert_eq!(steps.iter().map(|s| s.words.as_str()).collect::<Vec<_>>(), ["Searched for \u{201C}q1\u{201D}", "Searched for \u{201C}q2\u{201D}", "Searched for \u{201C}q3\u{201D}", "Searched for \u{201C}q4\u{201D}"]);
+            assert_eq!(words, "Searched 2 times");
+            assert_eq!(steps.iter().map(|s| s.words.as_str()).collect::<Vec<_>>(), ["Searched for \u{201C}q1\u{201D}", "Searched for \u{201C}q2\u{201D}"]);
         }
         other => panic!("{other:?}"),
     }
     // The answer starts: one line.
     let log = log_of(&["search"; 5], Some("Here."));
-    let folded = view(&log, true, &searches(5), &HashSet::new(), super::Look::OneLine);
+    let folded = view(&log, true, &searches(5), &HashSet::new());
     assert_eq!(folded[0].folded.as_deref(), Some("Searched 5 times"));
     assert!(folded[0].items.is_empty());
     // Opened: the five queries inside.
-    let opened = view(&log, false, &searches(5), &HashSet::from([1]), super::Look::OneLine);
+    let opened = view(&log, false, &searches(5), &HashSet::from([1]));
     assert_eq!((opened[0].folded.as_deref(), opened[0].open), (Some("Searched 5 times"), true));
     assert!(matches!(&opened[0].inside[..], [Item::Group { words, steps }] if words == "Searched 5 times" && steps.len() == 5));
 }
@@ -97,7 +98,7 @@ fn an_edit_stays_visible_when_folded() {
     let mut add = step("append_to_note", json!({}), Activity::Writing(Some("GPU basics".into())));
     add.journal = Some(7);
     steps.insert(2, add);
-    let b = view(&log, false, &steps, &HashSet::new(), super::Look::OneLine);
+    let b = view(&log, false, &steps, &HashSet::new());
     assert_eq!(b[0].folded.as_deref(), Some("Searched for \u{201C}q1\u{201D}"), "one step: its own words");
     assert!(matches!(&b[0].items[..], [Item::Step(s)] if s.words == "Added to \u{201C}GPU basics\u{201D}" && s.journal == Some(7)));
 }
@@ -106,7 +107,7 @@ fn an_edit_stays_visible_when_folded() {
 #[test]
 fn a_chat_opened_again_folds_by_the_stored_names() {
     let log = log_of(&["search", "search", "read_note"], Some("Done."));
-    let b = view(&log, false, &HashMap::new(), &HashSet::new(), super::Look::OneLine);
+    let b = view(&log, false, &HashMap::new(), &HashSet::new());
     assert_eq!(b[0].folded.as_deref(), Some("Searched 2 times, read a note"));
 }
 
@@ -114,17 +115,17 @@ fn a_chat_opened_again_folds_by_the_stored_names() {
 fn a_failed_turn_says_it_stopped() {
     let mut log = log_of(&["search", "read_note"], None);
     log.push(Line::Error("It failed.".into()));
-    let b = view(&log, false, &searches(1), &HashSet::new(), super::Look::OneLine);
+    let b = view(&log, false, &searches(1), &HashSet::new());
     assert_eq!(b[0].folded.as_deref(), Some("Searched once, read a note, then stopped"), "an error");
     let mut steps = searches(1);
     steps.get_mut(&1).unwrap().failed = true;
-    let b = view(&log_of(&["search"], None), false, &steps, &HashSet::from([1]), super::Look::OneLine);
+    let b = view(&log_of(&["search"], None), false, &steps, &HashSet::from([1]));
     assert_eq!(b[0].folded, None, "nothing left to fold");
     assert!(matches!(&b[0].items[..], [Item::Step(s)] if s.failed), "the failed one is a row");
     // Stopped while the answer came, and read from disk: it says so too.
     let mut log = log_of(&["search"], Some("Half an"));
     log.push(Line::System(crate::chat::STOPPED.into()));
-    let b = view(&log, false, &HashMap::new(), &HashSet::new(), super::Look::OneLine);
+    let b = view(&log, false, &HashMap::new(), &HashSet::new());
     assert_eq!(b[0].folded.as_deref(), Some("Searched, then stopped"), "one step, no label: its plain words");
 }
 
@@ -132,7 +133,7 @@ fn a_failed_turn_says_it_stopped() {
 /// folded line does.
 #[test]
 fn voiceover_says_the_state_in_words() {
-    let shown = |failed, journal| super::Shown { at: 1, tool: String::new(), words: "Searched for \u{201C}naga\u{201D}".into(), kind: Kind::Search, failed, waiting: false, journal, missed: false, whole: None, why: None };
+    let shown = |failed, journal| super::Shown { at: 1, tool: String::new(), words: "Searched for \u{201C}naga\u{201D}".into(), kind: Kind::Search, failed, waiting: false, journal, missed: false, whole: None, why: None, opens: Default::default() };
     assert_eq!(super::spoken_step(&shown(false, None)), "Searched for \u{201C}naga\u{201D}, done");
     assert_eq!(super::spoken_step(&shown(true, None)), "Searched for \u{201C}naga\u{201D}, failed");
     assert_eq!(super::spoken_fold("Read 2 notes", false), "Read 2 notes, closed. Shows the steps");
@@ -144,6 +145,7 @@ fn voiceover_says_the_state_in_words() {
 
 fn open(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     crate::persistence::write_meta(crate::update_check::CHECKED_KEY, &crate::persistence::now().to_string());
+    crate::persistence::write_meta(super::LOOK_KEY, "three");
     cx.update(|cx| {
         crate::app::init(cx);
         crate::editor::init(cx);
@@ -202,15 +204,11 @@ fn a_search_is_one_live_line_with_its_query_and_the_relay_gets_the_label(cx: &mu
     let events = ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.subscribe()));
     let tx = send(&ws, cx);
     tool(&tx, "search", json!({ "query": "wgpu shaders" }), cx);
-    assert_eq!(words(&ws, cx), "Searching for \u{201C}wgpu shaders\u{201D}\u{2026}", "the placeholder's words");
+    assert_eq!(words(&ws, cx), "Looking for \u{201C}wgpu shaders\u{201D}\u{2026}", "the placeholder's words");
     assert!(cx.debug_bounds("agent-working-words").is_some());
     assert_eq!(tool_lines(&ws, cx), ["search"], "one line, not also another");
-    // A second step: the first is finished, behind the live line's count.
+    // A second step: the first is finished, a row.
     tool(&tx, "search", json!({ "query": "naga" }), cx);
-    assert!(cx.debug_bounds("agent-step-1").is_none(), "folded");
-    assert!(cx.debug_bounds("agent-steps-count").is_some());
-    assert_eq!(live_count(&ws, cx), Some(2));
-    click("agent-steps-count", cx);
     assert!(cx.debug_bounds("agent-step-1").is_some(), "the finished step, with its words");
     assert_eq!(tool_lines(&ws, cx), ["search", "search"]);
     ev(&tx, RunEvent::Claude(ClaudeEvent::Delta("Found two.".into())), cx);
@@ -257,7 +255,7 @@ fn stop_mid_step_closes_the_list_with_that_step_marked_beside_it(cx: &mut TestAp
     cx.run_until_parked();
     let blocks = ws.read_with(cx, |ws, cx| {
         let c = ws.chat.read(cx);
-        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps, super::look())
+        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps)
     });
     // The one finished step is the closed line's own words: nothing to open.
     assert_eq!(blocks[0].folded.as_deref(), Some("Searched for \u{201C}a\u{201D}, then stopped"));
@@ -286,7 +284,7 @@ fn a_locked_notes_title_is_never_shown(cx: &mut TestAppContext) {
     let shown = ws.read_with(cx, |ws, cx| {
         let c = ws.chat.read(cx);
         let mut all: Vec<String> = c.steps.values().flat_map(|s| [s.live.clone(), s.done.clone()]).collect();
-        all.extend(view(&c.agent_log, false, &c.steps, &HashSet::from([1]), super::look()).into_iter().flat_map(|b| b.folded.into_iter().chain(b.inside.into_iter().chain(b.items).flat_map(|i| match i {
+        all.extend(view(&c.agent_log, false, &c.steps, &HashSet::from([1])).into_iter().flat_map(|b| b.folded.into_iter().chain(b.inside.into_iter().chain(b.items).flat_map(|i| match i {
             Item::Step(s) => vec![s.words],
             Item::Group { words, steps } | Item::Fold { words, steps, .. } => std::iter::once(words).chain(steps.into_iter().map(|s| s.words)).collect(),
         }))));
@@ -388,7 +386,7 @@ fn a_saved_chat_opened_again_from_disk_folds_again(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let blocks = ws.read_with(cx, |ws, cx| {
         let c = ws.chat.read(cx);
-        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps, super::look())
+        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps)
     });
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].folded.as_deref(), Some("Searched 2 times, read a note"), "by the stored names");
@@ -429,7 +427,7 @@ fn an_ollama_step_gets_the_same_label_and_never_a_locked_title(cx: &mut TestAppC
         cx.run_until_parked();
     };
     step("search", json!({ "query": "wgpu shaders" }), cx);
-    assert_eq!(words(&ws, cx), "Searching for \u{201C}wgpu shaders\u{201D}\u{2026}", "the same words as Claude's");
+    assert_eq!(words(&ws, cx), "Looking for \u{201C}wgpu shaders\u{201D}\u{2026}", "the same words as Claude's");
     step("read_note", json!({ "id_or_slug": id.0.to_string() }), cx);
     assert_eq!(words(&ws, cx), "Reading a note\u{2026}", "a locked note: no title");
     tx.send_blocking(crate::ollama::OllamaEvent::AssistantText("Found them.".into())).unwrap();
@@ -467,21 +465,13 @@ fn bridge(name: &str, args: serde_json::Value, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-/// The live line's count, if the one-line look draws one.
-fn live_count(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<usize> {
-    ws.read_with(cx, |ws, cx| {
-        let c = ws.chat.read(cx);
-        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps, super::look()).iter().find_map(|b| b.live)
-    })
-}
-
 /// The steps as drawn: (words, waiting, failed), groups and folds opened
 /// out.
 fn drawn(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(String, bool, bool)> {
     ws.read_with(cx, |ws, cx| {
         let c = ws.chat.read(cx);
-        let all: HashSet<usize> = view(&c.agent_log, c.agent_streaming, &c.steps, &HashSet::new(), super::look()).iter().map(|b| b.start).collect();
-        view(&c.agent_log, c.agent_streaming, &c.steps, &all, super::look())
+        let all: HashSet<usize> = view(&c.agent_log, c.agent_streaming, &c.steps, &HashSet::new()).iter().map(|b| b.start).collect();
+        view(&c.agent_log, c.agent_streaming, &c.steps, &all)
             .into_iter()
             .flat_map(|b| b.inside.into_iter().chain(b.items))
             .flat_map(|i| match i {
@@ -510,8 +500,7 @@ fn three_notes(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<DocId>
 fn every_call_of_a_message_has_its_name_before_the_first_is_made(cx: &mut TestAppContext) {
     let _g = guard("names");
     let (ws, cx) = open(cx);
-    // The last three: Alpha and Beta stay rows beside the running Gamma.
-    super::set_look(super::Look::LastThree);
+    // Alpha and Beta stay rows beside the running Gamma.
     let ids = three_notes(&ws, cx);
     let events = ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.subscribe()));
     let tx = send(&ws, cx);
@@ -535,7 +524,7 @@ fn every_call_of_a_message_has_its_name_before_the_first_is_made(cx: &mut TestAp
     let row = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
         ws.read_with(cx, |ws, cx| {
             let c = ws.chat.read(cx);
-            match view(&c.agent_log, true, &c.steps, &c.opened_steps, super::look()).remove(0).items.remove(0) {
+            match view(&c.agent_log, true, &c.steps, &c.opened_steps).remove(0).items.remove(0) {
                 Item::Step(s) => super::spoken_step(&s),
                 g => panic!("{g:?}"),
             }
@@ -566,7 +555,7 @@ fn a_searchs_words_come_whole(cx: &mut TestAppContext) {
     let tx = send(&ws, cx);
     ev(&tx, RunEvent::Claude(ClaudeEvent::MessageStart), cx);
     ev(&tx, RunEvent::Claude(ClaudeEvent::Delta("Let me look.".into())), cx);
-    assert_eq!(words(&ws, cx), "Writing\u{2026}", "text streams");
+    assert_eq!(words(&ws, cx), "Writing the answer\u{2026}", "text streams");
     call_starts(&tx, "search", cx);
     assert!(cx.debug_bounds("agent-working-words").is_some(), "still there while the call is written");
     for piece in ["", "{\"que", "ry\": \"a \\\"b", "\\\" {c, "] {
@@ -574,7 +563,7 @@ fn a_searchs_words_come_whole(cx: &mut TestAppContext) {
         assert_eq!((tool_lines(&ws, cx).len(), words(&ws, cx)), (0, "Thinking\u{2026}".into()), "{piece}");
     }
     input(&tx, "d\"}", cx);
-    assert_eq!(words(&ws, cx), "Searching for \u{201C}a \"b\" {c, d\u{201D}\u{2026}");
+    assert_eq!(words(&ws, cx), "Looking for \u{201C}a \"b\" {c, d\u{201D}\u{2026}");
 }
 
 /// An edit has its name while its text is still being written, wherever
@@ -660,9 +649,9 @@ fn a_call_without_arguments_and_the_next_message(cx: &mut TestAppContext) {
         call_starts(&tx, "list_notes", cx);
         input(&tx, "{}", cx);
         ev(&tx, RunEvent::Claude(ClaudeEvent::BlockEnd), cx);
-        assert_eq!(words(&ws, cx), "Listing notes\u{2026}");
+        assert_eq!(words(&ws, cx), "Looking over your notes\u{2026}");
     }
-    assert_eq!(drawn(&ws, cx), [("Listing notes\u{2026}".into(), true, false)]);
+    assert_eq!(drawn(&ws, cx), [("Looking over your notes\u{2026}".into(), true, false)]);
     // Text in the same message doesn't mean they were made.
     let waits = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.chat.read(cx).steps.values().filter(|s| s.waiting).count());
     ev(&tx, RunEvent::Claude(ClaudeEvent::Delta(String::new())), cx);
@@ -981,7 +970,7 @@ fn a_web_search_and_a_page_say_what_they_do(cx: &mut TestAppContext) {
     ev(&tx, RunEvent::Claude(ClaudeEvent::Delta("Here".into())), cx);
     let fold = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| {
         let c = ws.chat.read(cx);
-        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps, super::look()).into_iter().filter_map(|b| b.folded).collect::<Vec<_>>()
+        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps).into_iter().filter_map(|b| b.folded).collect::<Vec<_>>()
     });
     assert_eq!(fold(cx), ["Searched the web once, read a web page"]);
     ws.update(cx, |ws, cx| ws.chat.update(cx, |c, cx| { c.toggle_steps(1); cx.notify(); }));
@@ -1039,7 +1028,7 @@ fn overlapping_results_go_to_their_own_steps(cx: &mut TestAppContext) {
     ev(&tx, RunEvent::Claude(ClaudeEvent::Result { text: "Here".into(), is_error: false, session: None, resume_failed: false }), cx);
     let fold = ws.read_with(cx, |ws, cx| {
         let c = ws.chat.read(cx);
-        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps, super::look()).into_iter().filter_map(|b| b.folded).collect::<Vec<_>>()
+        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps).into_iter().filter_map(|b| b.folded).collect::<Vec<_>>()
     });
     // One step in it: the line is that step's own words (step 3).
     assert_eq!(fold, ["Read good.example"], "the page not opened isn't in it");
@@ -1121,7 +1110,7 @@ fn a_text_cut_on_hover_ends_in_dots() {
 #[test]
 fn web_steps_in_words() {
     use super::{Shown, mark, spoken_step, stored_words, summary};
-    let shown = |kind, waiting, missed| Shown { at: 1, tool: String::new(), words: "W".into(), kind, failed: false, waiting, missed, journal: None, whole: None, why: None };
+    let shown = |kind, waiting, missed| Shown { at: 1, tool: String::new(), words: "W".into(), kind, failed: false, waiting, missed, journal: None, whole: None, why: None, opens: Default::default() };
     assert_eq!(spoken_step(&shown(Kind::Web, true, false)), "W, running");
     assert_eq!(spoken_step(&shown(Kind::Page, false, true)), "W, failed");
     assert_eq!([(true, false), (false, true), (false, false)].map(|(w, m)| mark(&shown(Kind::Page, w, m))), ["\u{00B7}", "\u{2715}", "\u{2713}"]);
@@ -1146,51 +1135,18 @@ fn reads(n: usize, ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> async_
 }
 
 fn set(look: super::Look, ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    use crate::settings_overlay::SettingsHost;
     ws.update_in(cx, |ws, window, cx| { ws.store_setting(&crate::settings::Change::StepsLook(look), window, cx); });
     cx.run_until_parked();
 }
 
-/// 15 reads, no answer yet: in one line, no step row and the count of
-/// all 15; in the last three, the fold and two rows.
+/// 15 reads, no answer yet: the fold and two rows.
 #[gpui::test]
-fn fifteen_reads_are_one_live_line_or_three(cx: &mut TestAppContext) {
+fn fifteen_reads_are_a_fold_and_two_rows(cx: &mut TestAppContext) {
     let _g = guard("look-15");
     let (ws, cx) = open(cx);
     let _tx = reads(15, &ws, cx);
-    assert_eq!((folds(cx), lines(cx)), (vec![], vec![]), "one line");
-    assert!(cx.debug_bounds("agent-working-words").is_some() && cx.debug_bounds("agent-steps-count").is_some());
-    assert_eq!(live_count(&ws, cx), Some(15));
-    assert_eq!(super::count_line(15, true, false), "\u{00B7} 15 steps \u{25B8}");
-    set(super::Look::LastThree, &ws, cx);
     assert_eq!((folds(cx), lines(cx)), (vec![1], vec![13, 14]), "the fold and the last two");
-    assert!(cx.debug_bounds("agent-steps-count").is_none() && cx.debug_bounds("agent-working-words").is_some());
-}
-
-/// A click on the line opens all the finished ones; again, closes them.
-#[gpui::test]
-fn a_click_on_the_live_line_opens_and_closes_the_steps(cx: &mut TestAppContext) {
-    let _g = guard("look-open");
-    let (ws, cx) = open(cx);
-    let _tx = reads(15, &ws, cx);
-    click("agent-steps-count", cx);
-    assert_eq!(lines(cx), (1..=14).collect::<Vec<_>>(), "the 14 finished; the 15th is the live line's");
-    assert_eq!(super::count_line(15, true, true), "\u{00B7} 15 steps \u{25BE}");
-    click("agent-steps-count", cx);
-    assert_eq!(lines(cx), Vec::<usize>::new());
-}
-
-/// The answer starts: today's folded line, the same in both looks.
-#[gpui::test]
-fn the_answer_folds_them_the_same_in_both_looks(cx: &mut TestAppContext) {
-    let _g = guard("look-answer");
-    let (ws, cx) = open(cx);
-    let tx = reads(4, &ws, cx);
-    ev(&tx, RunEvent::Claude(ClaudeEvent::Delta("Here.".into())), cx);
-    let one = (folds(cx), lines(cx), live_count(&ws, cx));
-    set(super::Look::LastThree, &ws, cx);
-    assert_eq!(one, (vec![1], vec![], None));
-    assert_eq!((folds(cx), lines(cx), live_count(&ws, cx)), one);
+    assert!(cx.debug_bounds("agent-working-words").is_some() && cx.debug_bounds("agent-pill-1").is_none());
 }
 
 /// A question for the owner during the turn: its own card, with its
@@ -1222,35 +1178,31 @@ fn failed_steps_and_pages_not_opened_are_rows() {
     steps.insert(2, step("WebFetch", json!({ "url": "https://x.example/" }), Activity::Thinking));
     steps.get_mut(&2).unwrap().missed = true;
     let rows = |b: &super::Block| b.items.iter().map(|i| match i { Item::Step(s) => s.at, g => panic!("{g:?}") }).collect::<Vec<_>>();
-    for (look, want) in [(super::Look::OneLine, vec![1, 2]), (super::Look::LastThree, vec![1, 2, 4, 5])] {
-        let b = view(&log, true, &steps, &HashSet::new(), look);
-        assert_eq!(rows(&b[0]), want, "{look:?}");
-        assert_eq!(b[0].folded.as_deref(), Some(if look == super::Look::OneLine { "Searched 3 times" } else { "Searched once" }), "{look:?}");
-    }
+    let b = view(&log, true, &steps, &HashSet::new());
+    assert_eq!(rows(&b[0]), [1, 2, 4, 5]);
+    assert_eq!(b[0].folded.as_deref(), Some("Searched once"));
     log.push(Line::Assistant("Here.".into()));
-    let b = view(&log, false, &steps, &HashSet::new(), super::Look::OneLine);
+    let b = view(&log, false, &steps, &HashSet::new());
     assert_eq!(rows(&b[0]), [1, 2], "after the turn");
     assert_eq!(b[0].folded.as_deref(), Some("Searched 4 times, then stopped"));
 }
 
-/// An edit keeps its row and its journal entry, in its place, in both.
+/// An edit keeps its row and its journal entry, in its place.
 #[test]
-fn an_edit_keeps_its_row_in_both_looks() {
+fn an_edit_keeps_its_row_while_the_turn_runs() {
     let log = log_of(&["search", "append_to_note", "search", "search", "search"], None);
     let mut steps = searches(5);
     let mut add = step("append_to_note", json!({}), Activity::Writing(Some("SYNC TEST a".into())));
     add.journal = Some(7);
     steps.insert(2, add);
-    for look in [super::Look::OneLine, super::Look::LastThree] {
-        let b = view(&log, true, &steps, &HashSet::new(), look);
-        assert!(b[0].items.iter().any(|i| matches!(i, Item::Step(s) if s.at == 2 && s.journal == Some(7))), "{look:?}: {:?}", b[0].items);
-        let ats: Vec<usize> = b[0].items.iter().map(|i| match i { Item::Step(s) => s.at, g => panic!("{g:?}") }).collect();
-        assert!(ats.windows(2).all(|w| w[0] < w[1]), "in their place: {ats:?}");
-    }
+    let b = view(&log, true, &steps, &HashSet::new());
+    assert!(b[0].items.iter().any(|i| matches!(i, Item::Step(s) if s.at == 2 && s.journal == Some(7))), "{:?}", b[0].items);
+    let ats: Vec<usize> = b[0].items.iter().map(|i| match i { Item::Step(s) => s.at, g => panic!("{g:?}") }).collect();
+    assert!(ats.windows(2).all(|w| w[0] < w[1]), "in their place: {ats:?}");
 }
 
 /// A locked note read during the turn: its title in nothing drawn or
-/// spoken, the live line and its count included, in both looks.
+/// spoken, in both looks.
 #[gpui::test]
 fn a_locked_title_is_not_in_the_live_line(cx: &mut TestAppContext) {
     let _g = guard("look-locked");
@@ -1271,11 +1223,8 @@ fn a_locked_title_is_not_in_the_live_line(cx: &mut TestAppContext) {
             let c = ws.chat.read(cx);
             let all_open: HashSet<usize> = (0..c.agent_log.len()).collect();
             let mut all = vec![c.state_words(), crate::ai_mark::spoken(&c.activity)];
-            for b in view(&c.agent_log, true, &c.steps, &all_open, look) {
-                if let Some(n) = b.live {
-                    all.push(super::count_line(n, true, false));
-                    all.push(super::spoken_fold(&super::count_words(n), false));
-                }
+            all.extend(ws.step_pill.stage.borrow().iter().map(|s| s.face.text()));
+            for b in view(&c.agent_log, true, &c.steps, &all_open) {
                 all.extend(b.folded.iter().map(|w| super::spoken_fold(w, false)));
                 all.extend(b.folded);
                 for i in b.inside.into_iter().chain(b.items) {
@@ -1300,9 +1249,12 @@ fn the_switch_works_during_a_turn_and_after_a_restart(cx: &mut TestAppContext) {
     let _g = guard("look-switch");
     let (ws, cx) = open(cx);
     let _tx = reads(6, &ws, cx);
+    set(super::Look::OneLine, &ws, cx);
     assert_eq!(lines(cx), Vec::<usize>::new());
+    assert!(cx.debug_bounds("agent-pill-1").is_some(), "the pill");
     set(super::Look::LastThree, &ws, cx);
     assert_eq!(lines(cx), [4, 5], "at once, mid-turn");
+    assert!(cx.debug_bounds("agent-pill-1").is_none());
     assert_eq!(crate::persistence::read_meta(super::LOOK_KEY).as_deref(), Some("three"), "saved");
     super::set_look(super::Look::OneLine);
     cx.update(|_, cx| crate::app::init(cx));
@@ -1545,6 +1497,10 @@ fn undo_all_stops_at_an_undo_that_cant_put_it_all_back(cx: &mut TestAppContext) 
     let _g = guard("fold-undo-part");
     let (ws, cx) = open(cx);
     let a = ws.read_with(cx, |ws, _| ws.current.unwrap());
+    // The note it opens with is long: a rewrite this short would ask first.
+    let args = json!({ "id_or_slug": a.0.to_string(), "markdown": "first" });
+    ws.update(cx, |ws, cx| ws.apply_tool_call("write_note", &args, crate::mcp::Asked::Yes, cx)).unwrap();
+    cx.run_until_parked();
     let title = ws.read_with(cx, |ws, cx| learning_skills_core::links::shown_title(&ws.lib(cx).get(a).unwrap().title.text));
     let tx = send(&ws, cx);
     for k in 1..=3 {
@@ -1629,14 +1585,13 @@ fn the_fold_grows_while_the_turn_runs_and_stays_open(cx: &mut TestAppContext) {
     assert_eq!(edit_folds(&ws, cx), vec![(1, added("SYNC TEST A", 4))]);
 }
 
-/// Both looks fold the same (6); a note under a new id (a restore) is
-/// another note.
+/// A note under a new id (a restore) is another note.
 #[test]
-fn both_looks_fold_alike_and_a_new_id_is_another_note() {
+fn a_new_id_is_another_note() {
     let log = log_of(&["append_to_note"; 4], None);
     let steps: HashMap<usize, Step> = (1..=4).map(|i| (i, Step { tool: "append_to_note".into(), done: "Added to \u{201C}T\u{201D}".into(), journal: Some(i as u64), ..Default::default() })).collect();
-    let fold = |look, note: &dyn Fn(u64) -> DocId| {
-        let mut b = view(&log, true, &steps, &HashSet::new(), look);
+    let fold = |note: &dyn Fn(u64) -> DocId| {
+        let mut b = view(&log, true, &steps, &HashSet::new());
         super::fold_edits(&mut b, |id| Some(note(id)), &HashSet::new());
         b.into_iter().flat_map(|b| b.items).map(|i| match i {
             Item::Fold { words, steps, .. } => format!("{words}/{}", steps.len()),
@@ -1645,11 +1600,10 @@ fn both_looks_fold_alike_and_a_new_id_is_another_note() {
         }).collect::<Vec<_>>()
     };
     let one = |_| DocId(7);
-    assert_eq!(fold(super::Look::OneLine, &one), ["Added to \u{201C}T\u{201D} 3 times/3"]);
-    assert_eq!(fold(super::Look::LastThree, &one), fold(super::Look::OneLine, &one));
+    assert_eq!(fold(&one), ["Added to \u{201C}T\u{201D} 3 times/3"]);
     // Restored under a new id after the second: two notes of one title.
     let restored = |id| if id <= 2 { DocId(7) } else { DocId(8) };
-    assert_eq!(fold(super::Look::OneLine, &restored), ["Added to \u{201C}T\u{201D} 2 times/2", "Added to \u{201C}T\u{201D}"]);
+    assert_eq!(fold(&restored), ["Added to \u{201C}T\u{201D} 2 times/2", "Added to \u{201C}T\u{201D}"]);
 }
 
 /// 7. A chat opened again has no labels: its rows stay unfolded.
@@ -1666,6 +1620,15 @@ fn a_reopened_chats_edits_stay_unfolded(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(edit_folds(&ws, cx), vec![]);
     assert_eq!(lines(cx), vec![1, 2, 3]);
+}
+
+/// `key` pressed and let go, as on a keyboard: GPUI makes a click of the
+/// two on a focused button (`simulate_keystrokes` only presses).
+fn key(key: &'static str, cx: &mut VisualTestContext) {
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    cx.simulate_event(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
 }
 
 /// 8. The fold is a button: its words for VoiceOver; Enter and Space open
@@ -1685,9 +1648,9 @@ fn the_fold_is_a_button_for_the_keys_and_never_in_a_prompt(cx: &mut TestAppConte
     assert_eq!(super::spoken_edit_fold(&added("SYNC TEST A", 5), "", true), "Added to SYNC TEST A 5 times, open. Hides the changes");
     let focus = ws.read_with(cx, |ws, _| ws.edit_fold_focus.borrow().get(&1).cloned()).expect("its focus");
     cx.update(|window, cx| window.focus(&focus, cx));
-    cx.simulate_keystrokes("enter");
+    key("enter", cx);
     assert_eq!(lines(cx), vec![1, 2, 3, 4, 5], "Enter opens it");
-    cx.simulate_keystrokes("space");
+    key("space", cx);
     assert_eq!(lines(cx), Vec::<usize>::new(), "Space closes it");
     let _tx = send(&ws, cx);
     let prompt = ws.read_with(cx, |ws, cx| ws.chat.read(cx).prompts.last().cloned()).unwrap_or_default();
@@ -1815,7 +1778,7 @@ fn a_partial_single_undo_guards_the_older_ones(cx: &mut TestAppContext) {
 fn blocks_of(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<super::Block> {
     ws.read_with(cx, |ws, cx| {
         let c = ws.chat.read(cx);
-        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps, super::look())
+        view(&c.agent_log, c.agent_streaming, &c.steps, &c.opened_steps)
     })
 }
 
@@ -1899,9 +1862,37 @@ fn an_ollama_step_that_didnt_work_says_so(cx: &mut TestAppContext) {
     assert!(blocks_of(&ws, cx).iter().all(|b| b.folded.is_none()), "not in a fold");
 }
 
+/// A new note's text in a field the tool doesn't have: refused, and its
+/// step says no note was made.
+#[gpui::test]
+fn a_refused_new_note_says_it_was_not_made_with_ollama_too(cx: &mut TestAppContext) {
+    let _g = guard("refused-new-note");
+    let (ws, cx) = open(cx);
+    let (tx, rx) = async_channel::unbounded();
+    ws.update(cx, |ws, cx| {
+        ws.chat.update(cx, |c, _| {
+            c.provider = crate::app::Provider::Ollama;
+            c.fake_ollama.push_back(rx);
+        })
+    });
+    ws.update_in(cx, |ws, window, cx| {
+        ws.set_agent_text("Make a note.", cx);
+        ws.send_agent_message(window, cx);
+    });
+    cx.run_until_parked();
+    let args = json!({ "title": "SYNC TEST new", "content": "Words." });
+    tx.send_blocking(crate::ollama::OllamaEvent::ToolCall("create_note".into(), args.clone())).unwrap();
+    cx.run_until_parked();
+    bridge("create_note", args, cx);
+    tx.send_blocking(crate::ollama::OllamaEvent::AssistantText("It wasn't made.".into())).unwrap();
+    tx.send_blocking(crate::ollama::OllamaEvent::Done(Vec::new())).unwrap();
+    cx.run_until_parked();
+    let rows = rows_of(&ws, cx);
+    assert!(matches!(&rows[..], [s] if s.missed && s.words == "Couldn't make a note \u{201C}SYNC TEST new\u{201D}"), "{rows:?}");
+}
+
 /// And through OpenRouter's, which says only that the tool failed: the
 /// bridge gave the reason before that.
-#[cfg(feature = "openrouter")]
 #[gpui::test]
 fn an_openrouter_step_that_didnt_work_says_why(cx: &mut TestAppContext) {
     use crate::openrouter::{Event, Spent};
@@ -2088,11 +2079,14 @@ fn the_tools_that_had_no_words_have_them() {
     for (tool, live, done) in [
         ("delete_note", "Deleting a note\u{2026}", "Deleted a note"),
         ("view_image", "Looking at a picture\u{2026}", "Looked at a picture"),
-        ("add_svg", "Adding a drawing\u{2026}", "Added a drawing"),
+        ("add_svg", "Putting the drawing in your note\u{2026}", "Added a drawing"),
+        ("find_pictures", "Looking for pictures\u{2026}", "Looked for pictures"),
+        ("add_web_picture", "Putting the picture in your note\u{2026}", "Added a picture"),
         ("add_page", "Making a page\u{2026}", "Made a page"),
-        ("get_context", "Checking what\u{2019}s open\u{2026}", "Checked what\u{2019}s open"),
+        ("practice_history", "Looking back at your practice\u{2026}", "Looked at past practice"),
+        ("get_context", "Seeing what you have open\u{2026}", "Checked what\u{2019}s open"),
         ("list_commands", "Looking up commands\u{2026}", "Looked up commands"),
-        ("run_command", "Running a command\u{2026}", "Ran a command"),
+        ("run_command", "Doing it in the app\u{2026}", "Ran a command"),
     ] {
         let s = step(tool, json!({}), Activity::Working);
         assert_eq!((s.live.as_str(), s.done.as_str()), (live, done), "{tool}");
@@ -2105,24 +2099,24 @@ fn the_tools_that_had_no_words_have_them() {
 #[test]
 fn a_lone_steps_closed_line_is_its_own_words() {
     let log = log_of(&["search"], Some("Here."));
-    let b = view(&log, false, &searches(1), &HashSet::from([1]), super::Look::OneLine);
+    let b = view(&log, false, &searches(1), &HashSet::from([1]));
     assert_eq!(b[0].folded.as_deref(), Some("Searched for \u{201C}q1\u{201D}"));
     assert!(!b[0].open && b[0].inside.is_empty(), "nothing to open: {:?}", b[0]);
     // While the answer is written, too: the line the live line became.
-    let b = view(&log, true, &searches(1), &HashSet::new(), super::Look::OneLine);
+    let b = view(&log, true, &searches(1), &HashSet::new());
     assert_eq!(b[0].folded.as_deref(), Some("Searched for \u{201C}q1\u{201D}"));
     // Opened again: no labels.
-    let b = view(&log, false, &HashMap::new(), &HashSet::new(), super::Look::OneLine);
+    let b = view(&log, false, &HashMap::new(), &HashSet::new());
     assert_eq!(b[0].folded.as_deref(), Some("Searched"));
-    let b = view(&log_of(&["read_note"], Some("Done.")), false, &HashMap::new(), &HashSet::new(), super::Look::OneLine);
+    let b = view(&log_of(&["read_note"], Some("Done.")), false, &HashMap::new(), &HashSet::new());
     assert_eq!(b[0].folded.as_deref(), Some("Read a note"));
     // Stopped after it: it still says so.
     let mut log = log_of(&["read_note"], Some("Half an"));
     log.push(Line::System(crate::chat::STOPPED.into()));
-    let b = view(&log, false, &HashMap::new(), &HashSet::new(), super::Look::OneLine);
+    let b = view(&log, false, &HashMap::new(), &HashSet::new());
     assert_eq!(b[0].folded.as_deref(), Some("Read a note, then stopped"));
     // Two steps: counted, and they open.
-    let b = view(&log_of(&["search", "search"], Some("Here.")), false, &searches(2), &HashSet::from([1]), super::Look::OneLine);
+    let b = view(&log_of(&["search", "search"], Some("Here.")), false, &searches(2), &HashSet::from([1]));
     assert_eq!((b[0].folded.as_deref(), b[0].open), (Some("Searched 2 times"), true));
 }
 
@@ -2151,4 +2145,71 @@ fn many_kinds_are_two_named_and_a_count() {
     assert_eq!(super::summary(&[Search, Read, Web, Page, Other]), "Searched once, read a note and 3 more steps");
     assert_eq!(super::summary(&[Search, Search, Read, Web, Web, Page, Edit]), "Searched 2 times, read a note and 3 more steps", "by steps, edits not counted");
     assert_eq!(super::spoken_fold(&super::summary(&[Search, Read, Web, Page]), false), "Searched once, read a note and 2 more steps, closed. Shows the steps");
+}
+
+/// What an Ollama turn left out is a line of the app's own on the Mac, and
+/// reaches the phone, which has no such line, under the answer.
+#[gpui::test]
+fn what_ollama_left_out_reaches_the_phone_too(cx: &mut TestAppContext) {
+    use crate::ollama::OllamaEvent;
+    let _g = guard("ollama-left-out");
+    let (ws, cx) = open(cx);
+    use crate::ollama::Phase;
+    let left = || OllamaEvent::Note("Left out: the end.".into());
+    let done = || OllamaEvent::Done(Vec::new());
+    for (sent, want) in [
+        (vec![OllamaEvent::AssistantText("Snails.".into()), left(), done()], vec![TurnEvent::Text("Snails.".into()), TurnEvent::Text("\n\nLeft out: the end.".into()), TurnEvent::Done]),
+        (vec![OllamaEvent::Error("It stopped.".into()), left(), done()], vec![TurnEvent::Error("It stopped.".into()), TurnEvent::Error("Left out: the end.".into()), TurnEvent::Done]),
+    ] {
+        let (tx, rx) = async_channel::unbounded();
+        let events = ws.update(cx, |ws, cx| {
+            ws.chat.update(cx, |c, _| {
+                c.provider = crate::app::Provider::Ollama;
+                c.fake_ollama.push_back(rx);
+                c.subscribe()
+            })
+        });
+        ws.update_in(cx, |ws, window, cx| {
+            ws.set_agent_text("What is this?", cx);
+            ws.send_agent_message(window, cx);
+        });
+        cx.run_until_parked();
+        // What it's doing is shown here, and isn't the phone's to hear.
+        for (p, words) in [(Phase::Loading, "Waking up the model\u{2026}"), (Phase::Reading { note: true }, "Reading your note\u{2026}"), (Phase::Thinking, "Thinking\u{2026}")] {
+            tx.send_blocking(OllamaEvent::Phase(p)).unwrap();
+            cx.run_until_parked();
+            assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).activity.line()), words);
+        }
+        for ev in sent {
+            tx.send_blocking(ev).unwrap();
+        }
+        cx.run_until_parked();
+        let got: Vec<TurnEvent> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert_eq!(got, want);
+        let log = ws.read_with(cx, |ws, cx| ws.chat.read(cx).agent_log.clone());
+        assert!(matches!(log.last(), Some(crate::agent_panel::Line::System(t)) if t == "Left out: the end."), "{log:?}");
+    }
+}
+
+/// The Mac's words changed on 2026-12-30; the iPhone is told those it had.
+#[test]
+fn the_iphone_is_told_the_words_it_had() {
+    let (a, note) = (|| Activity::Working, || Activity::Writing(Some("Tuning".into())));
+    for (tool, args, activity, told) in [
+        ("search", json!({ "query": "x" }), a(), "Searching for \u{201C}x\u{201D}\u{2026}"),
+        ("search", json!({}), a(), "Searching\u{2026}"),
+        ("list_notes", json!({}), a(), "Listing notes\u{2026}"),
+        ("get_context", json!({}), a(), "Checking what\u{2019}s open\u{2026}"),
+        ("practice_history", json!({}), a(), "Looking at past practice\u{2026}"),
+        ("create_note", json!({ "title": "x" }), a(), "Making a note \u{201C}x\u{201D}\u{2026}"),
+        ("create_note", json!({}), a(), "Making a note\u{2026}"),
+        ("write_note", json!({}), a(), "Writing a note\u{2026}"),
+        ("write_note", json!({}), note(), "Writing \u{201C}Tuning\u{201D}\u{2026}"),
+        ("append_to_note", json!({}), note(), "Adding to \u{201C}Tuning\u{201D}\u{2026}"),
+        ("add_svg", json!({}), a(), "Adding a drawing\u{2026}"),
+        ("run_command", json!({}), a(), "Running a command\u{2026}"),
+        ("add_page", json!({}), a(), "Making a page\u{2026}"),
+    ] {
+        assert_eq!(step(tool, args, activity).for_phone(), told, "{tool}");
+    }
 }

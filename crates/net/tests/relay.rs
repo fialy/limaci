@@ -259,10 +259,10 @@ fn the_macs_refusals_of_a_line_have_their_own_answers() {
         assert_eq!((got, b["error"].as_str()), (status, Some(code)), "{e:?}");
         assert!(b["message"].as_str().is_some_and(|m| m.len() > 20), "{e:?}: {b}");
         if e == (StartError::NotForPhone { local: false }) {
-            assert_eq!(b["message"], "Your Mac's AI is OpenRouter, which can't answer for the iPhone yet. To use it from the phone, choose Claude or Ollama in Settings \u{203A} AI.");
+            assert_eq!(b["message"], "Your Mac's AI is OpenRouter, which can't answer for the iPhone yet. To use it from the phone, choose Claude Code or Ollama in Settings \u{203A} AI.");
         }
         if e == (StartError::NotForPhone { local: true }) {
-            assert_eq!(b["message"], "Your Mac's AI runs only on the Mac, and can't answer for the iPhone yet. To use it from the phone, choose Claude or Ollama in Settings \u{203A} AI.");
+            assert_eq!(b["message"], "Your Mac's AI runs only on the Mac, and can't answer for the iPhone yet. To use it from the phone, choose Claude Code or Ollama in Settings \u{203A} AI.");
         }
     }
 }
@@ -457,4 +457,37 @@ fn a_mailbox_answer_in_time_is_used() {
         l.answer(q * 2);
     });
     assert_eq!(mailbox.ask(21, Duration::from_secs(2)), Ok(42));
+}
+
+/// The library moved to an account (`hub::moving`): the Mac's AI still
+/// answers a paired phone, and nothing of sync does, notes or pictures,
+/// up or down.
+#[test]
+fn a_mac_that_moved_its_library_answers_ai_and_no_sync() {
+    let h = hub("moved", LONG);
+    let t = token(&h, "phone");
+    let conn = open_at(&h.path).unwrap();
+    learning_skills_hub::moving::close(&conn, "https://sync.example").unwrap();
+    learning_skills_hub::moving::moved(&conn).unwrap();
+    let before: i64 = conn.query_row("SELECT count(*) FROM hub_log", [], |r| r.get(0)).unwrap();
+
+    let n = turn(&h, &t, "SYNC TEST question");
+    log_of(&h, n).push(RelayEvent::Text("SYNC TEST answer".into()));
+    log_of(&h, n).push(RelayEvent::Done);
+    let (st, events) = call(&h, "GET", &format!("/v1/ai/turns/{n}/events?after=0"), Some(&t), None);
+    assert_eq!(st, 200);
+    assert_eq!(events["events"][0]["text"], "SYNC TEST answer");
+
+    for (method, path, body) in [
+        ("POST", "/v1/changes", Some(json!({ "changes": [] }))),
+        ("GET", "/v1/changes?after=0&limit=10", None),
+        ("GET", "/v1/assets", None),
+        ("GET", "/v1/assets/oak.png", None),
+        ("PUT", "/v1/assets/oak.png", Some(json!({}))),
+    ] {
+        let (st, b) = call(&h, method, path, Some(&t), body);
+        assert_eq!((st, b["error"].as_str(), b["to"].as_str()), (409, Some("moved"), Some("https://sync.example")), "{method} {path}: {b}");
+        assert!(b.get("changes").is_none() && b.get("assets").is_none(), "{b}");
+    }
+    assert_eq!(conn.query_row("SELECT count(*) FROM hub_log", [], |r| r.get::<_, i64>(0)).unwrap(), before);
 }

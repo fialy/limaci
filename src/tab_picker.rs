@@ -36,6 +36,9 @@ struct Row {
 }
 
 fn title_of(ws: &Workspace, id: DocId, cx: &App) -> String {
+    if id == crate::tabs::NEW_TAB || (ws.current == Some(id) && ws.shows_new_tab(cx)) {
+        return ws.tab_title(id, cx);
+    }
     let t = ws.lib(cx).get(id).map(|d| learning_skills_core::format::markdown::strip_markdown(&d.title.text)).unwrap_or_default();
     if t.is_empty() { "Untitled".into() } else { t }
 }
@@ -48,7 +51,7 @@ fn rows(ws: &Workspace, p: &TabPicker, cx: &App) -> Vec<Row> {
         .tabs()
         .iter()
         .enumerate()
-        .filter(|(_, t)| ws.lib(cx).contains(t.id))
+        .filter(|(_, t)| t.is_new() || ws.lib(cx).contains(t.id))
         .map(|(i, t)| (i, t.id, title_of(ws, t.id, cx)))
         .filter(|(_, _, title)| {
             let l = title.to_lowercase();
@@ -72,6 +75,19 @@ fn rows(ws: &Workspace, p: &TabPicker, cx: &App) -> Vec<Row> {
 pub(crate) fn listed(ws: &Workspace, cx: &App) -> Option<(Vec<DocId>, Option<DocId>)> {
     let p = ws.tab_picker.as_ref()?;
     Some((rows(ws, p, cx).iter().map(|r| r.id).collect(), p.picked))
+}
+
+/// The rows' titles, for the tests.
+#[cfg(test)]
+pub(crate) fn titles(ws: &Workspace, cx: &App) -> Vec<String> {
+    ws.tab_picker.as_ref().map_or(Vec::new(), |p| rows(ws, p, cx).into_iter().map(|r| r.title).collect())
+}
+
+impl TabPicker {
+    /// Where it takes the keys.
+    pub(crate) fn keys_at(&self, cx: &App) -> FocusHandle {
+        self.field.focus_handle(cx)
+    }
 }
 
 impl Workspace {
@@ -100,10 +116,12 @@ impl Workspace {
                 cx.notify();
             }
         });
-        window.focus(&field.focus_handle(cx), cx);
+        let (front, mine) = (self.front_keys(window, cx), field.focus_handle(cx));
+        window.focus(&mine, cx);
         let keys = ListKeys::new(&field, cx);
         let events = Subscription::join(events, keys.watch(window, cx));
         self.tab_picker = Some(TabPicker { field, keys, picked, scroll: ScrollHandle::new(), _events: events });
+        self.keep_front(front, &mine, window, cx);
         cx.notify();
     }
 
@@ -159,7 +177,7 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
                 .rounded(px(ROW_R))
                 .text_size(px(TEXT))
                 .cursor_control()
-                .when(picked, |d| d.bg(color::sidebar_selected()).text_color(color::sidebar_text_on()))
+                .when(picked, |d| d.bg(color::menu_selected()).text_color(color::sidebar_text_on()))
                 .when(!picked, |d| d.text_color(color::sidebar_text()).hover(|s| s.bg(color::sidebar_hover())))
                 .child(div().size(px(20.)).flex_none().flex().items_center().justify_center().child(icon("file-text", ROW_ICON, color::sidebar_text())))
                 .child(

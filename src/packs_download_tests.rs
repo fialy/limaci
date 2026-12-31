@@ -67,6 +67,7 @@ fn summary() -> Summary {
         version: 3,
         updated_at: 1_797_000_000,
         downloads: 12,
+        author_id: None,
     }
 }
 
@@ -94,6 +95,7 @@ fn detail(p: &Pack) -> Detail {
         updated_at: 1_797_000_000,
         listed: true,
         downloads_by_version: None,
+        author_id: None,
     }
 }
 
@@ -150,8 +152,8 @@ impl PacksApi for Fake {
     fn unpublish(&self, _: &str, _: &str) -> Result<(), PackError> {
         Err(PackError::NotFound)
     }
-    fn mine(&self, _: &str) -> Result<Vec<learning_skills_net::packs::MyPack>, PackError> {
-        Ok(vec![])
+    fn mine(&self, _: &str) -> Result<learning_skills_net::packs::Mine, PackError> {
+        Ok(Default::default())
     }
     fn report(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), PackError> {
         Err(PackError::NotFound)
@@ -171,6 +173,7 @@ fn open_with(cx: &mut TestAppContext, pack: Pack) -> (Entity<Workspace>, Arc<Fak
         crate::editor::init(cx);
         let tokens = Arc::new(crate::account_client::MemoryTokens::default());
         let api = Arc::new(learning_skills_net::account::HttpAccount::new("https://packs.invalid"));
+        cx.set_global(crate::packs_ui::FindPacksOn);
         cx.set_global(Backend { server: Some("https://api.example.test".into()), api, tokens, packs: f });
     });
     let (ws, cx) = cx.add_window_view(|window, cx| Workspace::new_in(window, cx));
@@ -286,6 +289,151 @@ fn a_picked_note_gets_the_copy_and_the_way_to_it_opens(cx: &mut TestAppContext) 
     assert_eq!(parent, Some(algebra));
     assert!(open, "the sidebar shows the copy");
     assert_eq!(ws.read_with(cx, |ws, _| ws.packs.toast_text()).as_deref(), Some("Downloaded to Algebra. 3 notes."));
+}
+
+fn locked(id: DocId) -> bool {
+    let mut l = false;
+    crate::persistence::with_conn(|c| l = crate::ai_lock::access_in(c).unwrap().is_locked(id));
+    l
+}
+
+fn move_to_the_top(ws: &Entity<Workspace>, id: DocId, cx: &mut VisualTestContext) {
+    ws.update(cx, |ws, cx| {
+        ws.shared.update(cx, |sh, _| {
+            assert!(sh.library.move_doc(id, None, 0));
+            crate::persistence::save_changes(&mut sh.library);
+        })
+    });
+}
+
+/// "Private", locked from the AI, picked in the sheet as the place.
+fn under_a_locked_note(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> DocId {
+    let private = note(ws, "Private", None, cx);
+    ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| crate::persistence::save_changes(&mut sh.library)));
+    crate::persistence::with_conn(|c| {
+        crate::ai_lock_ui::toggle_in(c, private).expect("locked");
+    });
+    to_the_sheet(cx);
+    click(cx, &format!("download-row-{}", private.0));
+    private
+}
+
+/// Every note of the copy has its own lock: moved out, one at a time, each
+/// is still not the AI's to read. A copy anywhere else has none.
+#[gpui::test]
+fn a_copy_under_a_locked_note_stays_locked_when_its_moved_out(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("packs-download-locked");
+    let (ws, _, cx) = open(cx);
+    under_a_locked_note(&ws, cx);
+    click(cx, "download-go");
+    let copy: Vec<DocId> = ["Thirds", "Halves", "Fractions"].iter().map(|t| ws.read_with(cx, |ws, cx| titled(ws.lib(cx), t)[0])).collect();
+    // The badges read them at once.
+    crate::persistence::with_conn(|c| assert!(copy.iter().all(|id| crate::ai_lock_ui::list_in(c, crate::ai_lock::List::Locked).contains(id))));
+    for &id in &copy {
+        move_to_the_top(&ws, id, cx);
+        assert!(locked(id), "{id:?} is locked itself");
+    }
+
+    to_the_sheet(cx);
+    click(cx, "download-go");
+    let open = ws.read_with(cx, |ws, cx| titled(ws.lib(cx), "Fractions").into_iter().find(|id| !copy.contains(id)).unwrap());
+    assert!(!locked(open), "at the top, not under a locked note");
+}
+
+/// The biggest pack there can be, under a locked note, in a library whose
+/// locks are marks: the window waits for this save. (Reading the whole
+/// library's locks again for each note took half a minute.)
+#[test]
+fn the_biggest_copy_is_locked_in_a_moment() {
+    let _dir = crate::persistence::TestDir::new("packs-lock-biggest");
+    let mut lib = Library::new();
+    let private = lib.create_note("Private", None).unwrap();
+    crate::persistence::save_changes(&mut lib);
+    crate::persistence::with_conn(|c| {
+        learning_skills_store::write_meta_in(c, learning_skills_store::ai_marks::META_MOVED, "1").unwrap();
+        crate::ai_lock_ui::toggle_in(c, private).expect("locked");
+    });
+    let slug = lib.slug(private).unwrap().to_string();
+    let mut ids = vec![lib.create_note("Big", Some(private)).unwrap()];
+    for i in 1..learning_skills_packs::MAX_NOTES {
+        ids.push(lib.create_note(format!("Note {i}"), Some(ids[0])).unwrap());
+    }
+    let mut took = std::time::Duration::MAX;
+    crate::persistence::save_changes_then(&mut lib, |c| {
+        let start = std::time::Instant::now();
+        assert!(crate::ai_lock_ui::lock_under_in(c, Some((private, &slug)), &ids)?);
+        took = start.elapsed();
+        Ok(())
+    })
+    .unwrap();
+    // Well under a second; the slack is for a busy Mac.
+    assert!(took.as_secs() < 10, "{took:?}");
+    let last = *ids.last().unwrap();
+    assert!(lib.move_doc(last, None, 0));
+    crate::persistence::save_changes(&mut lib);
+    assert!(locked(last), "its own lock");
+}
+
+/// The lock can't be read or written: no copy, on screen or saved, the
+/// sheet says so and can be tried again.
+#[gpui::test]
+fn a_copy_whose_lock_cant_be_saved_isnt_added(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("packs-download-lock-fails");
+    let (ws, _, cx) = open(cx);
+    under_a_locked_note(&ws, cx);
+    let before = note_count(&ws, cx);
+    for fail in [&crate::ai_lock::FAIL_WRITES, &crate::ai_lock::FAIL_READS] {
+        fail.with(|f| f.set(true));
+        click(cx, "download-go");
+        fail.with(|f| f.set(false));
+        assert_eq!(ws.read_with(cx, |ws, _| ws.packs.download_error()).as_deref(), Some("The pack couldn't be added, so nothing was changed. Try again."));
+        assert!(cx.debug_bounds("download-sheet").is_some(), "still asking");
+        assert_eq!(note_count(&ws, cx), before);
+        // A later save doesn't bring it back.
+        ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| crate::persistence::save_changes(&mut sh.library)));
+        let saved = crate::persistence::load_at(&crate::persistence::db_path()).unwrap();
+        assert!(titled(&saved, "Fractions").is_empty());
+    }
+    click(cx, "download-go");
+    assert_eq!(note_count(&ws, cx), before + 3);
+    assert!(locked(ws.read_with(cx, |ws, cx| titled(ws.lib(cx), "Fractions")[0])));
+}
+
+/// The locked note was deleted on another device and a sync round has
+/// taken it out of the database, though the window still shows it: no
+/// copy, never one without the lock. So too if a new note has its id by
+/// then, or if it has words not saved yet (a save would put it back, open).
+#[gpui::test]
+fn a_copy_under_a_locked_note_deleted_meanwhile_isnt_added(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("packs-download-lock-gone");
+    let (ws, _, cx) = open(cx);
+    let private = under_a_locked_note(&ws, cx);
+    let before = note_count(&ws, cx);
+    let refused = |cx: &mut VisualTestContext, what: &str| {
+        click(cx, "download-go");
+        let said = ws.read_with(cx, |ws, _| ws.packs.download_error());
+        assert_eq!(said.as_deref(), Some("That note isn't there any more. Choose another place."), "{what}");
+        assert_eq!(note_count(&ws, cx), before, "{what}");
+        let saved = crate::persistence::load_at(&crate::persistence::db_path()).unwrap();
+        assert!(titled(&saved, "Fractions").is_empty(), "{what}");
+    };
+    let id = private.0 as i64;
+    crate::persistence::with_conn(|c| {
+        assert_eq!(c.execute("DELETE FROM cards WHERE id = ?", [id]).unwrap(), 1);
+    });
+    refused(cx, "gone");
+    ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| _ = sh.library.get_mut(private)));
+    refused(cx, "gone, with words not saved");
+    crate::persistence::with_conn(|c| {
+        c.execute("INSERT INTO cards(id, position, slug, title, created_at, modified_at, uid) VALUES (?, 0, 'another', 'Another', 1, 1, 'another-uid')", [id]).unwrap();
+        // The save's own check, for a round that ends between the two.
+        let slug = ws.read_with(cx, |ws, cx| ws.lib(cx).slug(private).unwrap().to_string());
+        assert!(crate::ai_lock_ui::lock_under_in(c, Some((private, &slug)), &[]).is_err());
+    });
+    refused(cx, "another note has its id");
 }
 
 #[gpui::test]

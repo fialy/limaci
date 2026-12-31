@@ -29,8 +29,11 @@ pub const MAX_DESCRIPTION: usize = 500;
 pub const MAX_AUTHOR: usize = 60;
 pub const MAX_EXAM: usize = 100;
 pub const MAX_NOTES: usize = 2000;
+/// The most authors an account can hide, as the server has it.
+pub const MAX_HIDDEN: usize = 1000;
 /// Short fields: a subject, a language, a licence, a tag, a note's key.
 const MAX_SHORT: usize = 60;
+const MAX_REASON: usize = 300;
 /// The first notes' text in a pack's facts.
 const MAX_FIRST_NOTES_BYTES: usize = 2 * 1024 * 1024;
 
@@ -39,7 +42,11 @@ const MAX_FIRST_NOTES_BYTES: usize = 2 * 1024 * 1024;
 pub enum PackError {
     /// No answer: no network, no DNS, nothing listening.
     Offline,
-    /// The server is taking all the uploads it can (503 `busy`).
+    /// A pack was sent, and nothing says whether it was taken: the
+    /// connection ended, or the server had trouble of its own.
+    NoAnswer,
+    /// The server is taking all the uploads it can (503 `busy`), or can't
+    /// check a pack's drawings just now (503 `try_later`).
     Busy,
     /// Too many requests, or the server's own trouble: try again later.
     RetryLater,
@@ -49,6 +56,9 @@ pub enum PackError {
     Limit { which: String, message: String },
     /// The server found something private (400 `private_data`).
     PrivateData(String),
+    /// A line everyone sees has a word a public pack can't have (400
+    /// `refused_word`): the line's name in `Meta`, and the server's words.
+    Word { field: String, message: String },
     /// The pack isn't the one that was previewed (409 `changed`).
     Changed,
     /// A display name is needed, or this one can't be used.
@@ -73,6 +83,7 @@ impl std::fmt::Display for PackError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PackError::Offline => write!(f, "can't reach the server"),
+            PackError::NoAnswer => write!(f, "no answer came from the server"),
             PackError::Busy => write!(f, "the server is busy"),
             PackError::RetryLater => write!(f, "try again later"),
             PackError::SignedOut => write!(f, "sign in again"),
@@ -80,6 +91,7 @@ impl std::fmt::Display for PackError {
             PackError::NotFound => write!(f, "no such pack"),
             PackError::Limit { message: m, .. }
             | PackError::PrivateData(m)
+            | PackError::Word { message: m, .. }
             | PackError::DisplayName(m)
             | PackError::NotYours(m)
             | PackError::Gone(m)
@@ -133,6 +145,18 @@ pub struct Summary {
     /// Unix seconds.
     pub updated_at: i64,
     pub downloads: u64,
+    /// The same on all an author's packs, under any name; an older server
+    /// doesn't say.
+    pub author_id: Option<String>,
+}
+
+/// An author the signed-in account hides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hidden {
+    pub author_id: String,
+    pub name: String,
+    /// Unix seconds.
+    pub at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -158,6 +182,52 @@ pub struct MyPack {
     pub downloads: u64,
     /// Of the latest version.
     pub downloads_latest: u64,
+    /// The latest version's hash; an older server doesn't say.
+    pub sha256: Option<String>,
+    pub state: PackState,
+    /// A newer version that waits for a check; `version` stays up.
+    pub waiting: Option<u32>,
+    /// The newest version wasn't accepted.
+    pub refused: Option<NotAccepted>,
+}
+
+/// A version that was checked and isn't public.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotAccepted {
+    pub version: u32,
+    pub reason: String,
+    /// The author was told by email too.
+    pub mailed: bool,
+}
+
+/// Where a pack of the account's own stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PackState {
+    #[default]
+    Live,
+    /// The account was stopped from publishing: others can't see it.
+    Stopped,
+    /// A person looks at it before others can see it.
+    Held,
+    /// It was checked and isn't public (`MyPack::refused`).
+    Refused,
+    /// A state this app doesn't know: never said to be public.
+    Other,
+}
+
+/// The account's own packs, and whether it may publish.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mine {
+    pub packs: Vec<MyPack>,
+    pub stopped: Option<Stopped>,
+}
+
+/// The account can't publish any more.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stopped {
+    pub reason: String,
+    /// It was told by email too (the account has an address).
+    pub mailed: bool,
 }
 
 /// A note in a pack's tree.
@@ -203,6 +273,8 @@ pub struct Detail {
     pub listed: bool,
     /// Downloads by version: only for its author.
     pub downloads_by_version: Option<BTreeMap<u32, u64>>,
+    /// As in `Summary`.
+    pub author_id: Option<String>,
 }
 
 /// A downloaded zip, its size checked. Read it with `Pack::from_zip` and
@@ -226,6 +298,12 @@ pub struct Published {
     pub id: String,
     pub version: u32,
     pub sha256: String,
+    /// A person looks at it before others can see it.
+    pub held: bool,
+    /// Held, and the author hears by email (the account has an address).
+    pub mailed: bool,
+    /// Held, and the version before it is up meanwhile.
+    pub up: bool,
 }
 
 /// The pack calls the screens make; `HttpPacks` speaks them to the
@@ -236,8 +314,19 @@ pub trait PacksApi: Send + Sync {
     fn download(&self, id: &str, version: u32, token: Option<&str>) -> Result<Downloaded, PackError>;
     fn publish(&self, token: &str, into: Option<&str>, zip: &[u8], sha256: &str) -> Result<Published, PackError>;
     fn unpublish(&self, token: &str, id: &str) -> Result<(), PackError>;
-    fn mine(&self, token: &str) -> Result<Vec<MyPack>, PackError>;
+    fn mine(&self, token: &str) -> Result<Mine, PackError>;
     fn report(&self, id: &str, reason: &str, email: &str, what: &str) -> Result<(), PackError>;
+    /// Whom the account hides, and one more or one less. By default there's
+    /// no such list, as on an older server.
+    fn hidden(&self, _token: &str) -> Result<Vec<Hidden>, PackError> {
+        Err(PackError::NotFound)
+    }
+    fn hide(&self, _token: &str, _author: &Hidden) -> Result<(), PackError> {
+        Err(PackError::NotFound)
+    }
+    fn unhide(&self, _token: &str, _author_id: &str) -> Result<(), PackError> {
+        Err(PackError::NotFound)
+    }
 }
 
 impl PacksApi for HttpPacks {
@@ -256,11 +345,20 @@ impl PacksApi for HttpPacks {
     fn unpublish(&self, token: &str, id: &str) -> Result<(), PackError> {
         HttpPacks::unpublish(self, token, id)
     }
-    fn mine(&self, token: &str) -> Result<Vec<MyPack>, PackError> {
+    fn mine(&self, token: &str) -> Result<Mine, PackError> {
         HttpPacks::mine(self, token)
     }
     fn report(&self, id: &str, reason: &str, email: &str, what: &str) -> Result<(), PackError> {
         HttpPacks::report(self, id, reason, email, what)
+    }
+    fn hidden(&self, token: &str) -> Result<Vec<Hidden>, PackError> {
+        HttpPacks::hidden(self, token)
+    }
+    fn hide(&self, token: &str, author: &Hidden) -> Result<(), PackError> {
+        HttpPacks::hide(self, token, author)
+    }
+    fn unhide(&self, token: &str, author_id: &str) -> Result<(), PackError> {
+        HttpPacks::unhide(self, token, author_id)
     }
 }
 
@@ -351,7 +449,8 @@ impl HttpPacks {
     }
 
     /// Publish `zip` (whose pack hash is `sha256`, the one previewed): a
-    /// new pack, or a new version of pack `into`.
+    /// new pack, or a new version of pack `into`. `NoAnswer` and
+    /// `BadAnswer`: it may be online.
     pub fn publish(&self, token: &str, into: Option<&str>, zip: &[u8], sha256: &str) -> Result<Published, PackError> {
         if token.is_empty() {
             return Err(PackError::SignedOut);
@@ -371,8 +470,17 @@ impl HttpPacks {
             .set("Content-Type", "application/zip")
             .set("x-pack-sha256", sha256)
             .fetch_bytes(zip);
-        let v = json(r)?;
-        let p = Published { id: text(&v, "id", 35)?, version: number(&v, "version")?, sha256: text(&v, "sha256", 64)?.to_ascii_lowercase() };
+        // Whether it may have been taken, if this isn't an answer.
+        let sent = match &r {
+            Err(ureq::Error::Transport(t)) => !matches!(t.kind(), ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed),
+            Err(ureq::Error::Status(code, _)) => *code >= 500,
+            Ok(_) => true,
+        };
+        let v = json(r).map_err(|e| match e {
+            PackError::Offline | PackError::RetryLater if sent => PackError::NoAnswer,
+            e => e,
+        })?;
+        let p = Published { id: text(&v, "id", 35)?, version: number(&v, "version")?, sha256: text(&v, "sha256", 64)?.to_ascii_lowercase(), held: yes(&v, "held"), mailed: yes(&v, "mailed"), up: yes(&v, "up") };
         check_id(&p.id).map_err(|_| bad("a bad pack id"))?;
         if !is_sha(&p.sha256) {
             return Err(bad("a bad hash"));
@@ -391,7 +499,7 @@ impl HttpPacks {
     }
 
     /// The account's own packs, the latest change first.
-    pub fn mine(&self, token: &str) -> Result<Vec<MyPack>, PackError> {
+    pub fn mine(&self, token: &str) -> Result<Mine, PackError> {
         if token.is_empty() {
             return Err(PackError::SignedOut);
         }
@@ -400,7 +508,11 @@ impl HttpPacks {
         if rows.len() > MAX_MINE {
             return Err(bad("more packs than an account may have"));
         }
-        rows.iter().map(my_pack).collect()
+        let stopped = match v.get("stopped") {
+            None | Some(Value::Null) => None,
+            Some(s) => Some(Stopped { reason: text(s, "reason", MAX_REASON)?, mailed: yes(s, "mailed") }),
+        };
+        Ok(Mine { packs: rows.iter().map(my_pack).collect::<Result<_, _>>()?, stopped })
     }
 
     /// Report pack `id` (no account): a reason from the server's list, an
@@ -409,6 +521,47 @@ impl HttpPacks {
         check_id(id)?;
         json(self.request("POST", &format!("/v1/packs/{}/report", segment(id)), None)?.fetch_json(json!({ "reason": reason, "email": email, "text": what })))?;
         Ok(())
+    }
+
+    /// Whom the account hides.
+    pub fn hidden(&self, token: &str) -> Result<Vec<Hidden>, PackError> {
+        if token.is_empty() {
+            return Err(PackError::SignedOut);
+        }
+        let v = json(self.request("GET", "/v1/packs/hidden", Some(token))?.fetch())?;
+        let rows = v.get("hidden").and_then(Value::as_array).ok_or_else(|| bad("no list of hidden authors"))?;
+        if rows.len() > MAX_HIDDEN {
+            return Err(bad("more hidden authors than there can be"));
+        }
+        rows.iter()
+            .map(|r| {
+                let author_id = author_id(r).ok_or_else(|| bad("a bad author id"))?;
+                Ok(Hidden { author_id, name: text(r, "name", MAX_AUTHOR)?, at: time(r, "at")? })
+            })
+            .collect()
+    }
+
+    /// Add `author` to them; again changes nothing.
+    pub fn hide(&self, token: &str, author: &Hidden) -> Result<(), PackError> {
+        let r = self.hidden_author("PUT", token, &author.author_id)?;
+        json(r.fetch_json(json!({ "name": author.name, "at": author.at })))?;
+        Ok(())
+    }
+
+    /// Take `author_id` out; one that isn't there is fine.
+    pub fn unhide(&self, token: &str, author_id: &str) -> Result<(), PackError> {
+        json(self.hidden_author("DELETE", token, author_id)?.fetch())?;
+        Ok(())
+    }
+
+    fn hidden_author(&self, method: &str, token: &str, author_id: &str) -> Result<ureq::Request, PackError> {
+        if token.is_empty() {
+            return Err(PackError::SignedOut);
+        }
+        if !learning_skills_packs::is_author_id(author_id) {
+            return Err(PackError::NotFound);
+        }
+        self.request(method, &format!("/v1/packs/hidden/{author_id}"), Some(token))
     }
 }
 
@@ -420,6 +573,11 @@ fn bad(what: &str) -> PackError {
 /// pack, and is never put in a path.
 fn check_id(id: &str) -> Result<(), PackError> {
     if learning_skills_packs::is_pack_id(id) { Ok(()) } else { Err(PackError::NotFound) }
+}
+
+/// Who made a pack, if the answer says it in the server's form.
+fn author_id(v: &Value) -> Option<String> {
+    v.get("author_id").and_then(Value::as_str).filter(|a| learning_skills_packs::is_author_id(a)).map(str::to_string)
 }
 
 fn is_sha(s: &str) -> bool {
@@ -437,9 +595,10 @@ fn error_of(e: ureq::Error) -> PackError {
             let msg = field("message").unwrap_or_else(|| format!("the server said no ({code})"));
             match (code, field("error").as_deref()) {
                 (401, _) => PackError::SignedOut,
-                (503, Some("busy")) => PackError::Busy,
+                (503, Some("busy" | "try_later")) => PackError::Busy,
                 (_, Some("pack_limit")) => PackError::Limit { which: field("limit").unwrap_or_default(), message: msg },
                 (_, Some("private_data")) => PackError::PrivateData(msg),
+                (400, Some("refused_word")) => PackError::Word { field: field("field").unwrap_or_default(), message: msg },
                 (409, Some("changed")) => PackError::Changed,
                 (_, Some("display_name")) => PackError::DisplayName(msg),
                 (403, Some("not_yours")) => PackError::NotYours(msg),
@@ -456,6 +615,11 @@ fn error_of(e: ureq::Error) -> PackError {
 /// `s` cut to at most `max` characters.
 fn capped(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+/// Field `k` is there and true.
+fn yes(v: &Value, k: &str) -> bool {
+    v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// A body of at most `max` bytes, or a bad answer: refused on its
@@ -518,6 +682,7 @@ fn summary(v: &Value) -> Result<Summary, PackError> {
         version: number(v, "version")?,
         updated_at: time(v, "updated_at")?,
         downloads: number(v, "downloads")?,
+        author_id: author_id(v),
     })
 }
 
@@ -527,6 +692,10 @@ const MAX_MINE: usize = 1000;
 fn my_pack(v: &Value) -> Result<MyPack, PackError> {
     let id = text(v, "id", 35)?;
     check_id(&id).map_err(|_| bad("a bad pack id"))?;
+    let sha256 = match v.get("sha256") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(text(v, "sha256", 64)?.to_ascii_lowercase()).filter(|s| is_sha(s)).map(Some).ok_or_else(|| bad("a bad pack hash"))?,
+    };
     Ok(MyPack {
         id,
         title: text(v, "title", MAX_TITLE)?,
@@ -537,6 +706,24 @@ fn my_pack(v: &Value) -> Result<MyPack, PackError> {
         listed_from: time(v, "listed_from")?,
         downloads: number(v, "downloads")?,
         downloads_latest: number(v, "downloads_latest")?,
+        sha256,
+        // An older server lists only the packs that are up, and says nothing.
+        state: match v.get("state") {
+            None => PackState::Live,
+            Some(s) if s == "live" => PackState::Live,
+            Some(s) if s == "stopped" => PackState::Stopped,
+            Some(s) if s == "held" => PackState::Held,
+            Some(s) if s == "refused" => PackState::Refused,
+            Some(_) => PackState::Other,
+        },
+        waiting: match v.get("waiting") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(number(v, "waiting")?),
+        },
+        refused: match v.get("refused") {
+            None | Some(Value::Null) => None,
+            Some(r) => Some(NotAccepted { version: number(r, "version")?, reason: text(r, "reason", MAX_REASON)?, mailed: yes(r, "mailed") }),
+        },
     })
 }
 
@@ -611,6 +798,7 @@ fn detail(v: &Value, asked: &str) -> Result<Detail, PackError> {
         updated_at: time(v, "updated_at")?,
         listed: v.get("listed").and_then(Value::as_bool).unwrap_or(false),
         downloads_by_version,
+        author_id: author_id(v),
     })
 }
 

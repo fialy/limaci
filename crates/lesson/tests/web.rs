@@ -88,6 +88,14 @@ mod mac {
                  <style>@import url(\"{u}/b.css\"); body {{ background: url(\"{u}/c.png\") }}</style><img src=\"{u}/d.png\"><iframe src=\"{u}/e\"></iframe><object data=\"{u}/f\"></object><video src=\"{u}/g\"></video>\
                  <script src=\"{u}/h.js\"></script><form id=f action=\"{u}/form\" method=post></form><a id=a href=\"{u}/link\">a</a><a id=b target=_blank href=\"{u}/blank\" ping=\"{u}/ping\">b</a><a id=d download href=\"{u}/down\">d</a>"
             );
+            // The same from drawings in the page, and from one as a picture.
+            h += &format!(
+                "<svg xmlns:xlink=\"http://www.w3.org/1999/xlink\" onload=\"fetch('{u}/s1')\"><image href=\"{u}/s2.png\"/><image xlink:href=\"{u}/s3.svg\"/><use href=\"{u}/s4.svg#a\"/><use xlink:href=\"{u}/s5.svg#a\"/>\
+                 <filter id=ff><feImage href=\"{u}/s6.png\"/></filter><rect width=9 height=9 filter=\"url(#ff)\" fill=\"url({u}/s7.svg#p)\" style=\"mask:url({u}/s8.svg#m)\"/>\
+                 <style>@import url(\"{u}/s9.css\"); @font-face {{ font-family: zz; src: url(\"{u}/s10.woff\") }}</style><text y=9 font-family=zz>x</text><script href=\"{u}/s11.js\"></script>\
+                 <foreignObject width=9 height=9><img src=\"{u}/s12.png\"><iframe src=\"{u}/s13\"></iframe></foreignObject></svg>\
+                 <img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'%3E%3Cimage href='{u}/s14.png'/%3E%3Cscript%3Efetch('{u}/s15')%3C/script%3E%3C/svg%3E\">"
+            );
         }
         h + &format!(
             "<iframe id=blank></iframe><iframe id=lazy loading=lazy srcdoc=x></iframe><iframe id=data src='data:text/html,x'></iframe><iframe srcdoc=\"<script>parent.inner=1;webkit.messageHandlers.ask.postMessage('from inside')</script>\"></iframe><script>
@@ -163,7 +171,7 @@ mod mac {
     }
 
     /// What WebKit's rules leave open goes to the dead end, by its name,
-    /// so it isn't even looked up; the fonts' hosts don't.
+    /// so it isn't even looked up: Google's fonts too.
     fn what_is_left_goes_nowhere(mtm: MainThreadMarker) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -179,11 +187,75 @@ mod mac {
             }
         });
         let pages = Pages::new("left");
-        let html = "<a id=a href='https://words.example.invalid/x'>a</a><script>a.click()</script>";
+        let html = "<a id=a href='https://words.example.invalid/x'>a</a><a id=b href='https://fonts.googleapis.com/x'>b</a><script>a.click(); setTimeout(() => b.click(), 500)</script>";
         let _page = Page::with_ways_out(mtm, pages.page(html), |_| (), port, |_| panic!("a script's click opened the browser")).unwrap();
-        wait("the dead end", || !names.lock().unwrap().is_empty());
-        assert!(names.lock().unwrap().iter().all(|n| n.contains("words.example.invalid")));
+        wait("the dead end", || ["words.example.invalid", "fonts.googleapis.com"].iter().all(|h| names.lock().unwrap().iter().any(|n| n.contains(h))));
         println!("ok: what is left goes nowhere");
+    }
+
+    /// A page written for Google Fonts opens, asks for nothing outside, and
+    /// has our fonts: under their own names, and in place of one like them.
+    /// One it carries itself stays its own.
+    fn an_old_page_has_our_fonts(mtm: MainThreadMarker) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || for _ in l.incoming().flatten() { h.fetch_add(1, Ordering::SeqCst); });
+        let pages = Pages::new("fonts");
+        let html = r#"<!DOCTYPE html><html><head><title>Old</title>
+            <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+            <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700&family=Poppins&display=swap" rel="stylesheet">
+            <style>@import url("https://fonts.googleapis.com/css2?family=Caveat"); @font-face { font-family: "Lora"; src: local("Courier"), local("Courier New"); }
+            @font-face { font-family: "far"; src: url("https://fonts.gstatic.com/s/inter/v1/a.woff2"); }</style></head><body><p>made up</p><script>
+            const wide = f => { const s = document.createElement('span'); s.style.cssText = 'position:absolute;white-space:nowrap;font:100px ' + f; s.textContent = 'Willimantic Mississippi 0'; document.body.append(s); return s.getBoundingClientRect().width; };
+            const names = ['Inter', 'Playfair Display', 'Nunito', 'Caveat', 'JetBrains Mono', 'Poppins', 'Merriweather', 'far', 'Nobody Sans'];
+            Promise.all(names.map(n => document.fonts.load('100px "' + n + '"').then(f => n + ':' + f.length, () => n + ':none'))).then(async r => {
+              await document.fonts.load('100px "Lora"');
+              const same = (a, b) => wide(a) === wide(b);
+              r.push('poppins is inter:' + same('"Poppins", monospace', '"Inter", monospace'), 'inter is itself:' + !same('"Inter", monospace', 'monospace') + !same('"Inter", sans-serif', 'sans-serif'), 'own lora:' + same('"Lora", serif', 'Courier'), 'weights:' + !same('"Nunito", serif', '"Nunito", serif; font-weight:200') + !same('"Playfair Display", serif', '"Playfair Display", serif; font-weight:900'), 'sheets:' + document.querySelectorAll('style').length, 'nobody:' + same('"Nobody Sans", serif', 'serif'));
+              localStorage.setItem('fonts', r.join(' | ')); localStorage.setItem('quirks', document.compatMode); });
+            </script></body></html>"#;
+        let page = Page::with_ways_out(mtm, pages.page(html), |_| (), port, |_| ()).unwrap();
+        wait("the fonts", || {
+            page.keep();
+            spin(0.05);
+            text(&pages.file()).contains("quirks")
+        });
+        spin(0.5);
+        let got = text(&pages.file());
+        println!("{got}");
+        for good in ["Inter:1", "Playfair Display:1", "Nunito:1", "Caveat:1", "JetBrains Mono:1", "Poppins:1", "Merriweather:1", "Nobody Sans:0", "poppins is inter:true", "inter is itself:truetrue", "own lora:true", "weights:truetrue", "sheets:1", "nobody:true", "CSS1Compat"] {
+            assert!(got.contains(good), "{good}: {got}");
+        }
+        assert!(!got.contains("far:1"), "{got}");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "no connection was even tried");
+        assert_eq!(text(&pages.0.join("madeUpPage1/page.html")), html, "the saved page is as it was");
+        println!("ok: an old page has our fonts");
+    }
+
+    /// Asked for now, it says when the words are on disk: also a page that
+    /// was asked a moment ago, or isn't up yet.
+    fn the_last_words_are_said_to_be_kept(mtm: MainThreadMarker) {
+        let pages = Pages::new("now");
+        let (page, asked) = open(mtm, pages.page("<script>const s = claude.use('sample'); setTimeout(async () => { localStorage.setItem('n', 'last words'); (await s).json('stored'); }, 200)</script>"));
+        wait("the words stored", || !asked.borrow().is_empty());
+        let done = Rc::new(std::cell::Cell::new(0));
+        for n in 1..=2 {
+            page.keep();
+            let d = done.clone();
+            let file = pages.file();
+            page.keep_now(move || {
+                assert!(text(&file).contains("last words"));
+                d.set(d.get() + 1);
+            });
+            wait("kept", || done.get() == n);
+        }
+        let (page, _) = open(mtm, pages.page("<p>not up yet</p>"));
+        let d = done.clone();
+        page.keep_now(move || d.set(9));
+        wait("the page not up yet", || done.get() == 9);
+        println!("ok: the last words are said to be kept");
     }
 
     fn what_is_typed_comes_back(mtm: MainThreadMarker) {
@@ -202,9 +274,11 @@ mod mac {
             let all: Vec<(String, String)> = serde_json::from_str(&text(&pages.file())).unwrap();
             assert_eq!(all.iter().filter(|(_, v)| v == odd).count(), 2, "{all:?}");
         }
-        // Closed at once after a change: the last words are kept too.
-        let (page, _) = open(mtm, pages.page("<script>setTimeout(() => localStorage.setItem('n', 'last words'), 200)</script>"));
-        spin(1.);
+        // Closed at once after a change: the last words are kept too. The
+        // page says when they're stored (its question): no fixed wait.
+        let (page, asked) = open(mtm, pages.page("<script>const s = claude.use('sample'); setTimeout(async () => { localStorage.setItem('n', 'last words'); (await s).json('stored'); }, 200)</script>"));
+        wait("the words stored", || !asked.borrow().is_empty());
+        assert!(!text(&pages.file()).contains("last words"), "only closing keeps them here");
         drop(page);
         wait("the last words", || text(&pages.file()).contains("last words"));
 
@@ -379,10 +453,12 @@ mod mac {
         let mtm = MainThreadMarker::new().unwrap();
         NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
         what_is_typed_comes_back(mtm);
+        the_last_words_are_said_to_be_kept(mtm);
         a_question_goes_out_and_its_answer_back_as_data(mtm);
         only_a_link_that_was_pressed_leaves(mtm);
         a_made_page_asks_before_a_link(mtm);
         a_key_never_says_yes(mtm);
+        an_old_page_has_our_fonts(mtm);
         it_reaches_nothing(mtm);
         what_is_left_goes_nowhere(mtm);
     }

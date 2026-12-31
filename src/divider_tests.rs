@@ -132,6 +132,70 @@ fn the_right_divider_drags_off_its_strip_keeps_its_limits_and_is_remembered(cx: 
     check(cx, &RIGHT);
 }
 
+/// One point wide, grey, darker while dragged; beside the sheet, in the
+/// middle of the gap, and as far in from it on the sidebar's side.
+#[gpui::test]
+fn the_line_is_thin_and_stands_off_the_sheet(cx: &mut TestAppContext) {
+    use crate::divider::{Lit, lit};
+    let _held = crate::persistence::held_test_dir("divider-place");
+    let (ws, cx) = open(cx);
+    cx.simulate_resize(gpui::size(px(1600.), px(900.)));
+    cx.run_until_parked();
+    let sheet = bounds(cx, "note-sheet");
+    assert_eq!(bounds(cx, "sidebar-resize").center().x, sheet.left() - px(4.));
+    assert_eq!(bounds(cx, "right-resize").center().x, sheet.right() + px(4.));
+    ws.update_in(cx, |ws, window, cx| ws.toggle_agent(window, cx));
+    cx.run_until_parked();
+    let (sheet, ai) = (bounds(cx, "note-sheet"), bounds(cx, "agent-panel"));
+    assert_eq!(bounds(cx, "agent-resize").center().x, sheet.right() + px(4.));
+    assert_eq!(bounds(cx, "right-resize").center().x, ai.right() + px(4.));
+    ws.update(cx, |ws, cx| crate::divider::hover(ws, "agent-resize", true, cx));
+    cx.run_until_parked();
+    let line = bounds(cx, "agent-resize-lit");
+    assert_eq!((line.size.width, line.center().x), (px(1.), sheet.right() + px(4.)));
+    ws.read_with(cx, |ws, _| {
+        let [rest, on, drag] = [lit(ws, "right-resize", false), lit(ws, "agent-resize", false), lit(ws, "agent-resize", true)];
+        assert_eq!([rest, on, drag], [Lit::No, Lit::Pointed, Lit::Dragged]);
+        assert!(rest.color().is_none() && on.color() != drag.color());
+    });
+}
+
+/// The strip lies over the sidebar's scroll bar: its thumb still drags the
+/// list, and beside the thumb the strip drags the panel.
+#[gpui::test]
+fn the_sidebars_scroll_bar_keeps_its_thumb(cx: &mut TestAppContext) {
+    let _held = crate::persistence::held_test_dir("divider-thumb");
+    let (ws, cx) = open(cx);
+    ws.update(cx, |ws, cx| {
+        ws.shared.update(cx, |sh, cx| {
+            for i in 0..80 {
+                sh.library.create_note(format!("SYNC TEST row {i}"), None).unwrap();
+            }
+            crate::persistence::save_changes(&mut sh.library);
+            cx.notify();
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let tab = bounds(cx, "notes-tab");
+    let press = |y: f32, cx: &mut VisualTestContext| {
+        let at = point(tab.right() - px(6.), tab.top() + px(y));
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let on = ws.read_with(cx, |ws, _| ws.sidebar_drag.is_some());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        on
+    };
+    let list = ws.read_with(cx, |ws, _| ws.sidebar_list_scroll.0.borrow().base_handle.bounds());
+    let top = f32::from(list.top() - tab.top());
+    assert!(!press(top + 12., cx), "on the thumb");
+    assert!(press(f32::from(tab.size.height) - 8., cx), "under it");
+}
+
 /// The owner, on 1029: "the dragging don't colour when hovering like the
 /// ai chat panel". All three dividers light the same line, hovered or
 /// dragged, at once, with the same grab width; nothing at rest.

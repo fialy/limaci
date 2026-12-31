@@ -35,6 +35,10 @@ pub struct Library {
     saved: HashMap<DocId, CardState>,
     /// The last revision handed out; see `rev`.
     last_rev: u64,
+    /// Titles made from a note's words, not given by anyone: a save logs
+    /// one at a clock any title given since is later than
+    /// (`learning_skills_store::log`). In memory only.
+    automatic: HashMap<DocId, String>,
 }
 
 struct Entry {
@@ -58,6 +62,7 @@ impl Library {
             dirty: HashSet::new(),
             saved: HashMap::new(),
             last_rev: 0,
+            automatic: HashMap::new(),
         }
     }
 
@@ -118,6 +123,29 @@ impl Library {
     /// `id`'s title and blocks are saved.
     pub fn mark_clean(&mut self, id: DocId) {
         self.dirty.remove(&id);
+        // Named since: the same words again would be someone's title.
+        let title = self.docs.get(&id).map_or("", |e| e.doc.title.text.as_str());
+        if self.automatic.get(&id).is_some_and(|a| a != title && !title.is_empty()) {
+            self.automatic.remove(&id);
+        }
+    }
+
+    /// `title` of note `id` is made from its words; the next save of it
+    /// says so (`automatic_title`).
+    pub fn set_automatic_title(&mut self, id: DocId, title: impl Into<String>) {
+        self.automatic.insert(id, title.into());
+    }
+
+    /// Someone names `id`, or clears its title: that's not made from its
+    /// words, even when it reads the same.
+    pub fn title_given(&mut self, id: DocId) {
+        self.automatic.remove(&id);
+    }
+
+    /// The last title of `id` made from its words, unless it was named
+    /// since.
+    pub fn automatic_title(&self, id: DocId) -> Option<&str> {
+        self.automatic.get(&id).map(String::as_str)
     }
 
     /// Every note to be written by the next save (an import's library).

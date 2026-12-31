@@ -11,7 +11,7 @@ mod read;
 mod tidy;
 mod write;
 
-pub use read::{InlineRead, audio_line, from_markdown, lone_image, read_inline};
+pub use read::{InlineRead, audio_line, from_markdown, from_markdown_within, lone_image, read_inline};
 pub use tidy::tidy;
 pub use write::{leaves_blocks_out, to_markdown};
 pub(crate) use write::plain_markdown;
@@ -325,6 +325,99 @@ fn strip_paired(s: &str, delim: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// (kind, depth, text) of each block.
+    fn seen(md: &str) -> Vec<(BlockKind, u8, String)> {
+        from_markdown(md).into_iter().map(|b| (b.kind, b.depth, b.text.text)).collect()
+    }
+
+    /// `[TODO]: revise` is a link definition to CommonMark, which shows
+    /// nowhere. With no link to it, it's words.
+    #[test]
+    fn a_definition_no_link_uses_stays_as_words() {
+        let t = |d, s: &str| (BlockKind::Text, d, s.to_string());
+        let b = |d, s: &str| (BlockKind::Bullet, d, s.to_string());
+        for (md, want) in [
+            ("[TODO]: revise", vec![t(0, "[TODO]: revise")]),
+            ("One.\n\n[TODO]: revise\n\nTwo.", vec![t(0, "One."), t(0, "[TODO]: revise"), t(0, "Two.")]),
+            ("[a]: x\n[b]: y\nand on", vec![t(0, "[a]: x"), t(0, "[b]: y"), t(0, "and on")]),
+            ("One.\r\n\r\n[TODO]: revise\r\n", vec![t(0, "One."), t(0, "[TODO]: revise")]),
+            ("[^1]: https://example.com \"A title\"", vec![t(0, "[^1]: https://example.com \"A title\"")]),
+            ("[a]:\n  https://example.com", vec![t(0, "[a]:\nhttps://example.com")]),
+            ("> [a]:\n> https://example.com", vec![(BlockKind::Quote, 0, "[a]:\nhttps://example.com".into())]),
+            // The same label twice: the second is never used.
+            ("[a]: x\n\n[a]: y", vec![t(0, "[a]: x"), t(0, "[a]: y")]),
+            ("[a]: x\n\n[a]:\n  https://y\n  \"A title\"\n\nAfter.", vec![t(0, "[a]: x"), t(0, "[a]:\nhttps://y\n\"A title\""), t(0, "After.")]),
+            ("[a]: x\r\n\r\n[a]:\r\n  https://y\r\n", vec![t(0, "[a]: x"), t(0, "[a]:\nhttps://y")]),
+            ("[a]: x\n\n[a]:\n2024", vec![t(0, "[a]: x"), t(0, "[a]:\n2024")]),
+            ("[a]: x\n\n[a]: y\n-", vec![t(0, "[a]: x"), t(0, "[a]: y"), t(0, "-")]),
+            // Used only in a picture's words, which stay as written.
+            ("![see [x]][c]\n\n[x]: u\n\n[c]: c.png", vec![t(0, "![see [x]][c]"), t(0, "[x]: u"), t(0, "[c]: c.png")]),
+            ("- [TODO]: revise\n- next", vec![b(0, "[TODO]: revise"), b(0, "next")]),
+            ("- one\n\n  [TODO]: revise\n- next", vec![b(0, "one"), t(1, "[TODO]: revise"), b(0, "next")]),
+            ("- one\n  - [TODO]: revise\n\nAfter.", vec![b(0, "one"), b(1, "[TODO]: revise"), t(0, "After.")]),
+            ("> said\n>\n> [TODO]: revise", vec![(BlockKind::Quote, 0, "said\n[TODO]: revise".into())]),
+            ("> [TODO]: revise", vec![(BlockKind::Quote, 0, "[TODO]: revise".into())]),
+            ("# Head\n[TODO]: revise", vec![(BlockKind::Heading { level: 1 }, 0, "Head".into()), t(0, "[TODO]: revise")]),
+            // A picture by reference stays as written, so its address does.
+            ("![cat][c]\n\n[c]: cat.png", vec![t(0, "![cat][c]"), t(0, "[c]: cat.png")]),
+            // Not definitions, or not outside code.
+            ("- [ ] do\n- [x] done", vec![(BlockKind::Todo { done: false }, 0, "do".into()), (BlockKind::Todo { done: true }, 0, "done".into())]),
+            ("```\n[a]: x\n```", vec![(BlockKind::Code { lang: None }, 0, "[a]: x".into())]),
+            ("words\n[a]: x", vec![t(0, "words\n[a]: x")]),
+        ] {
+            assert_eq!(seen(md), want, "{md:?}");
+            // And it comes back from its own Markdown.
+            let blocks = from_markdown(md);
+            let back = from_markdown(&to_markdown(&Document { blocks, ..Document::default() }));
+            assert_eq!(back.iter().map(|b| b.text.text.as_str()).collect::<Vec<_>>(), want.iter().map(|w| w.2.as_str()).collect::<Vec<_>>(), "{md:?} written and read");
+        }
+    }
+
+    /// One a link uses is that link, and shows nowhere else.
+    #[test]
+    fn a_definition_a_link_uses_is_the_link() {
+        for md in ["See [the page][1].\n\n[1]: https://example.com", "See [1].\n\n[1]: https://example.com", "[1]: https://example.com\n\nSee [1][].", "[TODO]: revise\n[1]: https://example.com\n\nSee [1]."] {
+            let blocks = from_markdown(md);
+            assert!(blocks.iter().any(|b| b.text.runs.iter().any(|r| r.marks.link.as_deref() == Some("https://example.com"))), "{md:?}");
+            assert_eq!(blocks.iter().filter(|b| b.text.text.contains("example.com")).count(), 0, "{md:?}");
+            assert_eq!(blocks.iter().filter(|b| b.text.text == "[TODO]: revise").count(), md.matches("TODO").count(), "{md:?}");
+        }
+    }
+
+    /// What isn't a definition reads the same with one in the text.
+    #[test]
+    fn a_definition_changes_nothing_around_it() {
+        for md in [
+            "- [page](u)\n- **[page](u)** and *[more](v)*\n- [ ] [task](u)\n  - [under](u)",
+            "- [page][1]\n- [page]\n\n[1]: https://e.com\n[page]: https://p.com",
+            "> - [page](u)\n>   1. [two](u)\n>\n> [three](u)",
+            "1. [[note]]\n2. `[a]: x`\n3. ![[pic.png]]\n4. ~~[x](u)~~",
+            "| [a](u) | b |\n|---|---|\n| [c](u) | [[d]] |",
+            "# [head](u)\n\n[para](u) and on\n[second line](u)\n\n---\n\n<div>\n[in html]\n</div>",
+            "- one\n\n  [two](u)\n\n      [code]\n\n-\n- [x] done\n\n[plain]\n\n\\[escaped]",
+        ] {
+            let alone = seen(md);
+            let mut with = seen(&format!("{md}\n\n[TODO]: revise\n"));
+            // (After a list it may be read as the last item's; its words count.)
+            assert_eq!(with.pop().map(|b| b.2).as_deref(), Some("[TODO]: revise"), "{md:?}");
+            assert_eq!(with, alone, "{md:?}");
+            let mut first = seen(&format!("[TODO]: revise\n\n{md}"));
+            assert_eq!(first.remove(0).2, "[TODO]: revise", "{md:?}");
+            assert_eq!(first, alone, "{md:?}");
+        }
+    }
+
+    /// Many of them are read as fast as other lines.
+    #[test]
+    fn many_definitions_are_read_in_one_go() {
+        for one in ["[a]: x\n", "[a]: x\n\n", "> - [a]: x\n"] {
+            let t = std::time::Instant::now();
+            let n: usize = from_markdown(&one.repeat(20_000)).iter().map(|b| b.text.text.matches("[a]: x").count()).sum();
+            assert_eq!(n, 20_000, "{one:?}");
+            assert!(t.elapsed().as_secs() < 5, "{one:?}: {:?}", t.elapsed());
+        }
+    }
+
     /// What `to_markdown` writes of nested blocks: a quote's own blocks,
     /// and nothing else.
     #[test]

@@ -837,3 +837,26 @@ fn aliased_note_links_in_table_cells_round_trip() {
     assert_eq!(t3.rows[1][0].text, rich(&[("Shown", link("note:a"))]));
     assert_eq!(t3.rows[1][1].text, rich(&[("b", link("note:b"))]));
 }
+
+/// A picture keeps being one whatever its file is called; what wasn't a
+/// picture before still isn't.
+#[test]
+fn a_picture_comes_back_whatever_its_name() {
+    for name in [
+        "1a2b3c4d-Why?.png", "1a2b3c4d-Song #3.jpg", "1a2b3c4d-Why? #2 (old).webp", "1a2b3c4d-#1.PNG", "1a2b3c4d-50% off.JpEg",
+        "1a2b3c4d-a%20b.gif", "1a2b3c4d-two  spaces.svg", "1a2b3c4d-plain.png", "1a2b3c4d-v1.2?.png", "https://example.org/a.png?w=20#top",
+    ] {
+        let md = format!("![A picture](<{name}>)");
+        let blocks = from_markdown(&md);
+        let BlockKind::Image { src, alt, .. } = &blocks[0].kind else { panic!("{name} came back as {:?}", blocks[0].kind) };
+        assert_eq!((src.as_str(), alt.as_deref()), (name, Some("A picture")));
+        // Written out and read back, once more the same.
+        let out = to_markdown(&doc(blocks.clone()));
+        let again = from_markdown(&out);
+        assert_eq!(again.len(), 1, "{out}");
+        assert_eq!(again[0].kind, blocks[0].kind, "{out}");
+    }
+    for md in ["![a](notes.txt)", "![a](notes.txt#part)", "![a](<Why?.mp3>)", "![[Note#Heading]]", "![[Note#a.png]]", "![a](png)"] {
+        assert!(from_markdown(md).iter().all(|b| !matches!(b.kind, BlockKind::Image { .. })), "{md}");
+    }
+}

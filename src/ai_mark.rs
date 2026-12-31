@@ -1,12 +1,13 @@
-//! The AI's working mark, from the app's icon (owner, 2026-12-21): rings
-//! with an opening turn round its heart, each against the next. From Send
-//! until the turn is over it's at the transcript's end, beside the state's
-//! words, also under a reply being written; above the message field, and
-//! smaller, only while that one can't be seen. Live's sign is the same.
+//! Live's sign, from the app's old icon (owner, 2026-12-21): rings with an
+//! opening turn round its heart, each against the next. And when the
+//! assistant's mark is shown: from Send until the turn is over, at the
+//! transcript's end, beside the state's words, also under a reply being
+//! written; above the message field only while that one can't be seen. That
+//! mark is a line that draws itself (`line_mark`, 2026-12-29).
 //!
 //! Every ring is a `TimedTransformation` on its own layer, so it moves in
 //! the scene: the window is never rendered again for it. Under Reduce
-//! Motion the mark is still, and its words stay.
+//! Motion the rings are still.
 
 use crate::agent_panel::Line;
 use crate::chat::{Activity, Chat};
@@ -21,8 +22,7 @@ use std::time::Duration;
 thread_local! {
     /// When the scene's animation clock started: GPUI counts every
     /// `TimedTransformation` from the app's start, and that isn't public,
-    /// so `init` notes it as the app starts (a few ms after; too little
-    /// to see).
+    /// so `main` notes it as it makes the app (`init` in the tests).
     static EPOCH: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
 }
 
@@ -37,12 +37,18 @@ pub fn init(cx: &App) {
     EPOCH.with(|e| e.set(Some(cx.background_executor().now())));
 }
 
+/// The scene's clock started then: before the app was launched, which can
+/// take long enough to see (`line_mark`).
+pub fn started_at(at: std::time::Instant) {
+    EPOCH.with(|e| e.set(Some(at)));
+}
+
 /// How long the scene's clock has run, if it's known.
 pub(crate) fn elapsed(cx: &App) -> Option<Duration> {
     EPOCH.with(|e| e.get()).map(|epoch| cx.background_executor().now().saturating_duration_since(epoch))
 }
 
-/// How a layer moves.
+/// How a layer of the rings moves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Move {
     Still,
@@ -50,7 +56,7 @@ pub(crate) enum Move {
     Turn(i32),
 }
 
-/// One layer of the mark: its file (`icons/<file>.svg`), its colour, where
+/// One layer of the rings: its file (`icons/<file>.svg`), its colour, where
 /// its middle is in the icon, and how it moves.
 #[derive(Clone, Copy)]
 pub(crate) struct Layer {
@@ -79,38 +85,37 @@ pub(crate) const LAYERS: [Layer; 5] = [
     on("log-open-heart", Tone::Heart, Move::Still),
 ];
 
-/// How often the scene moves the mark.
+/// How often the scene moves them.
 const FPS: f32 = 60.;
 
 impl Move {
     pub(crate) fn timed(self) -> Option<TimedTransformation> {
         let Move::Turn(ms) = self else { return None };
-        let whole = gpui::radians(std::f32::consts::TAU * ms.signum() as f32);
-        let t = TimedTransformation::new(Duration::from_millis(ms.unsigned_abs().into())).to(Transformation::rotate(whole));
+        let whole = std::f32::consts::TAU * ms.signum() as f32;
+        let t = TimedTransformation::new(Duration::from_millis(ms.unsigned_abs().into())).to(Transformation::rotate(gpui::radians(whole)));
         Some(t.with_max_fps(FPS))
     }
 }
 
-/// The mark, `side` points square: turning if `moving` (never under Reduce
+/// Nothing draws them since Live's signs left the header (2026-12-30); they
+/// stay while "Rings in the accent colour" does, which the owner is asked about.
+/// The rings, `side` points square: turning if `moving` (never under Reduce
 /// Motion).
-pub fn mark(side: f32, moving: bool, cx: &App) -> AnyElement {
+#[allow(dead_code)]
+fn rings(side: f32, moving: bool, cx: &App) -> AnyElement {
     let moving = moving && !cx.reduce_motion();
     let drawn = LAYERS.iter().map(|l| {
         let at = |x: f32, middle: f32| px((x - middle) * side / WIDE);
-        let t = l.moves.timed().filter(|_| moving);
-        layer(l.file, side, tone(l.tone), t).left(at(l.middle.0, MIDDLE.0)).top(at(l.middle.1, MIDDLE.1))
+        layer(l.file, side, tone(l.tone), l.moves.timed().filter(|_| moving)).left(at(l.middle.0, MIDDLE.0)).top(at(l.middle.1, MIDDLE.1))
     });
     div()
-        .debug_selector(|| "working-mark".into())
+        .debug_selector(|| "live-rings".into())
         .relative()
         .flex_none()
         .size(px(side))
         .children(drawn)
-        .when(moving, |d| {
-            // For the tests: which one moves.
-            let which = if side == LIVE { "live-sign-moving" } else { "mark-moving" };
-            d.child(div().absolute().size_full().debug_selector(move || which.into()))
-        })
+        // For the tests: whether they move.
+        .when(moving, |d| d.child(div().absolute().size_full().debug_selector(|| "live-sign-moving".into())))
         .into_any_element()
 }
 
@@ -137,7 +142,7 @@ pub fn set_rings_accent(on: bool) {
 fn tone(t: Tone) -> Hsla {
     let dark = crate::theme::dark();
     if RINGS_ACCENT.get() {
-        accent_tone(t, crate::theme::accent(), dark, crate::design::color::agent_surface())
+        pair_tone(t, crate::design::color::accent_pair(), dark, crate::design::color::agent_surface())
     } else if t == Tone::Outer && dark {
         let white = gpui::rgb(0xffffff).into();
         stand_out(gpui::rgb(icon_tone(t, dark)).into(), white, crate::design::color::agent_surface())
@@ -164,9 +169,15 @@ pub(crate) fn icon_tone(t: Tone, dark: bool) -> u32 {
 /// colour, halved toward black on a light page, then darkened or
 /// lightened just enough to stand 3:1 against `surface`. With Purpleheart
 /// this is the icon's, within a hair (a brighter outer ring on dark).
+#[cfg(test)]
 pub(crate) fn accent_tone(t: Tone, accent: crate::theme::Accent, dark: bool, surface: Hsla) -> Hsla {
-    use crate::design::mix;
     let (light, lighter, _) = accent.colors();
+    pair_tone(t, (light, lighter), dark, surface)
+}
+
+/// `accent_tone` with the accent's (light, dark).
+fn pair_tone(t: Tone, (light, lighter): (u32, u32), dark: bool, surface: Hsla) -> Hsla {
+    use crate::design::mix;
     let (light, lighter): (Hsla, Hsla) = (gpui::rgb(light).into(), gpui::rgb(lighter).into());
     let (white, black): (Hsla, Hsla) = (gpui::rgb(0xffffff).into(), gpui::rgb(0x000000).into());
     match t {
@@ -207,7 +218,7 @@ pub(crate) fn contrast(a: Hsla, b: Hsla) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
-/// One layer, `side` points square, at the mark's origin.
+/// One layer, `side` points square, at the rings' origin.
 fn layer(name: &'static str, side: f32, color: Hsla, t: Option<TimedTransformation>) -> gpui::Div {
     let svg = icon(name, side, color);
     let svg = match t {
@@ -237,15 +248,9 @@ pub fn spoken(a: &Activity) -> String {
     a.line().trim_end_matches('\u{2026}').replace("Searching", "Searching your notes")
 }
 
-/// How wide the mark is: at the transcript's end, above the message field,
-/// and as Live's sign.
-pub const SIDE: f32 = 26.;
-pub const SMALL: f32 = 14.;
-const LIVE: f32 = 16.;
-
 /// At the transcript's end: the mark and the state's words (`words`:
 /// the running step's own, `Chat::state_words`).
-pub fn placeholder(a: &Activity, words: &str, cx: &App) -> AnyElement {
+pub fn placeholder(a: &Activity, words: &str, mark: AnyElement) -> AnyElement {
     div()
         .id("agent-working")
         .debug_selector(|| "agent-working".into())
@@ -253,7 +258,7 @@ pub fn placeholder(a: &Activity, words: &str, cx: &App) -> AnyElement {
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(div().flex_none().debug_selector(|| "agent-working-mark".into()).child(mark(SIDE, true, cx)))
+        .child(div().flex_none().debug_selector(|| "agent-working-mark".into()).child(mark))
         .child(
             div()
                 .debug_selector(|| "agent-working-words".into())
@@ -276,7 +281,7 @@ pub enum LiveSign {
 }
 
 impl LiveSign {
-    fn words(self) -> &'static str {
+    pub fn words(self) -> &'static str {
         match self {
             LiveSign::Listening => "Listening",
             LiveSign::Thinking => "Thinking",
@@ -299,24 +304,6 @@ pub fn live_sign(live_on: bool, chat: &Chat) -> Option<LiveSign> {
     } else {
         LiveSign::Listening
     })
-}
-
-/// Live's sign: the mark, still while it listens, and its state in a word
-/// if there's room (`word`). VoiceOver has it always.
-pub fn live_sign_view(s: LiveSign, word: bool, cx: &App) -> AnyElement {
-    div()
-        .id("agent-live-sign")
-        .debug_selector(|| "agent-live-sign".into())
-        .aria_label(s.words())
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .text_size(px(crate::design::shape::ui_caption()))
-        .text_color(crate::design::color::muted_foreground())
-        .child(mark(LIVE, s != LiveSign::Listening, cx))
-        .when(word, |d| d.child(div().debug_selector(move || format!("live-sign-{}", s.words())).child(s.words())))
-        .into_any_element()
 }
 
 #[cfg(test)]

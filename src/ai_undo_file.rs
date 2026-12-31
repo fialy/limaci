@@ -11,10 +11,12 @@
 //! commits, so a crash between them loses that one entry's Undo (as
 //! today), and never makes an Undo for an edit that didn't land.
 
-use crate::ai_journal::{Entry, Place, Touched};
+use crate::ai_journal::{Entry, Place, Redo, Touched};
 use learning_skills_core::{DocId, Document, RichText};
+use learning_skills_store::chat_steps::StepPlace;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "ai-undo.db";
@@ -25,14 +27,14 @@ pub const KEEP_SECS: i64 = 30 * 24 * 3600;
 pub const KEEP_BYTES: i64 = 50 * 1024 * 1024;
 /// Said once when the file can't be read.
 /// A newer version's file, left as it is: said once at launch.
-pub const NEWER: &str = "The AI\u{2019}s Undo list was saved by a newer version of Robora, so it\u{2019}s left as it is; earlier AI changes can\u{2019}t be undone from the panel in this version.";
+pub const NEWER: &str = "The AI\u{2019}s Undo list was saved by a newer version of Limaci, so it\u{2019}s left as it is; earlier AI changes can\u{2019}t be undone from the panel in this version.";
 
 pub const UNREADABLE: &str = "The AI\u{2019}s Undo list couldn\u{2019}t be read; earlier AI changes can\u{2019}t be undone from the panel.";
 /// After an entry made by `--mcp-server`, in the list.
 /// Settings › Privacy: what the file keeps, and where it never goes.
 pub const PRIVACY_LINE: &str = "The AI\u{2019}s Undo list keeps the text of notes the AI changed, on this Mac only, for up to 30 days or its last 200 changes. It\u{2019}s never synced or backed up, and the AI can\u{2019}t read it. A list that couldn\u{2019}t be read is kept aside next to the library until you remove it.";
 
-pub const WHILE_CLOSED: &str = " while Robora was closed";
+pub const WHILE_CLOSED: &str = " while Limaci was closed";
 /// An entry's note that was deleted for good: its text is gone from the
 /// file, and it can't be undone for that note.
 pub const GONE_FOR_GOOD: &str = "a note that was deleted for good";
@@ -65,15 +67,66 @@ pub fn open_at(p: &Path) -> Result<Connection, String> {
            outcome TEXT,
            closed  INTEGER NOT NULL DEFAULT 0,
            notes   TEXT NOT NULL,
-           bytes   INTEGER NOT NULL
+           bytes   INTEGER NOT NULL,
+           redo    TEXT NOT NULL DEFAULT ''
+         );
+         CREATE TABLE IF NOT EXISTS chat_steps (
+           chat_id      INTEGER NOT NULL,
+           chat_created INTEGER NOT NULL,
+           chat_uid     TEXT,
+           turn         TEXT NOT NULL,
+           place        INTEGER NOT NULL,
+           line_uid     TEXT,
+           entry        INTEGER NOT NULL,
+           at           INTEGER NOT NULL,
+           PRIMARY KEY (chat_id, turn, place)
          );
          PRAGMA user_version = 1;",
     )
     .map_err(|e| e.to_string())?;
+    add_redo(&conn).map_err(|e| e.to_string())?;
     if fresh {
         exclude_from_backups(p);
     }
     Ok(conn)
+}
+
+/// A file from before Redo gets its column: `redo`, the notes as they were
+/// around an entry's Undo (`Redo`), '' when there are none. The format's
+/// number stays: an older Limaci reads and writes the other columns by
+/// name and never looks at it (`drop_stale_redo` for what that leaves).
+fn add_redo(conn: &Connection) -> rusqlite::Result<()> {
+    let has = |c: &Connection| c.prepare("SELECT 1 FROM pragma_table_info('entries') WHERE name = 'redo'")?.exists([]);
+    if has(conn)? {
+        return Ok(());
+    }
+    match conn.execute_batch("ALTER TABLE entries ADD COLUMN redo TEXT NOT NULL DEFAULT '';") {
+        // (The app and `--mcp-server` may both be opening it.)
+        Err(_) if has(conn)? => Ok(()),
+        done => done,
+    }
+}
+
+/// An older Limaci doesn't know `redo`: a note deleted for good there left
+/// `notes`, and its text here has to go too. At launch.
+fn drop_stale_redo(conn: &Connection) -> Result<(), String> {
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare("SELECT id, notes, redo FROM entries WHERE redo != ''")
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+        .map_err(|e| e.to_string())?;
+    let mut dropped = false;
+    for (id, notes, redo) in rows {
+        let ids = |s: &str| -> Vec<u64> { serde_json::from_str::<Value>(s).ok().and_then(|v| Some(v.as_array()?.iter().filter_map(|t| t["id"].as_u64()).collect())).unwrap_or_default() };
+        let kept = ids(&notes);
+        if ids(&redo).iter().any(|n| !kept.contains(n)) {
+            conn.execute("UPDATE entries SET redo = '', bytes = ? WHERE id = ?", params![notes.len() as i64, id]).map_err(|e| e.to_string())?;
+            dropped = true;
+        }
+    }
+    if dropped {
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The mark Time Machine and iCloud read to leave a file out
@@ -172,19 +225,41 @@ fn touched_of(v: &Value) -> Option<Touched> {
     })
 }
 
+fn redo_json(redo: &[Redo]) -> String {
+    if redo.is_empty() {
+        return String::new();
+    }
+    let one = |r: &Redo| {
+        let mut v = touched_json(&r.note, Some(&r.uid));
+        v["under"] = json!(r.under);
+        v["gone"] = json!(r.gone);
+        v
+    };
+    Value::Array(redo.iter().map(one).collect()).to_string()
+}
+
+/// What `redo_json` wrote; one that can't be read is no Redo.
+fn redo_of(s: &str) -> Vec<Redo> {
+    let Ok(Value::Array(list)) = serde_json::from_str::<Value>(s) else { return Vec::new() };
+    list.iter().map(|v| Some(Redo { uid: v["uid"].as_str()?.to_string(), note: touched_of(v)?, under: serde_json::from_value(v["under"].clone()).ok()?, gone: v["gone"].as_str().map(str::to_string) })).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
 /// Note `id`'s uid in the library, if it has one.
-fn uid_in(lib: &Connection, id: DocId) -> Option<String> {
+pub(crate) fn uid_in(lib: &Connection, id: DocId) -> Option<String> {
     lib.query_row("SELECT uid FROM cards WHERE id = ?", [id.0 as i64], |r| r.get::<_, String>(0)).ok().filter(|u| !u.is_empty())
 }
 
 /// Entry `e` written (or written again), then the file pruned. `lib`:
 /// the library, for the notes' uids. `closed`: made by `--mcp-server`.
 pub fn save_in(conn: &Connection, lib: &Connection, e: &Entry, closed: bool, now: i64) -> Result<(), String> {
-    let notes = Value::Array(e.notes.iter().map(|t| touched_json(t, uid_in(lib, t.id).as_deref())).collect()).to_string();
+    // (One its Undo removed isn't in the library: Redo has its uid.)
+    let uid = |id: DocId| e.redo.iter().find(|r| r.note.id == id).map(|r| r.uid.clone()).or_else(|| uid_in(lib, id));
+    let notes = Value::Array(e.notes.iter().map(|t| touched_json(t, uid(t.id).as_deref())).collect()).to_string();
+    let redo = redo_json(&e.redo);
     conn.execute(
-        "INSERT INTO entries(id, turn, at, what, undone, outcome, closed, notes, bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET what = excluded.what, undone = excluded.undone, outcome = excluded.outcome, notes = excluded.notes, bytes = excluded.bytes",
-        params![e.id as i64, e.turn.map(|t| t as i64), e.at, e.what, e.undone, e.outcome, closed, notes, notes.len() as i64],
+        "INSERT INTO entries(id, turn, at, what, undone, outcome, closed, notes, bytes, redo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET what = excluded.what, undone = excluded.undone, outcome = excluded.outcome, notes = excluded.notes, bytes = excluded.bytes, redo = excluded.redo",
+        params![e.id as i64, e.turn.map(|t| t as i64), e.at, e.what, e.undone, e.outcome, closed, notes, (notes.len() + redo.len()) as i64, redo],
     )
     .map_err(|e| e.to_string())?;
     prune_in(conn, now)
@@ -201,9 +276,111 @@ pub fn save_closed_in(conn: &Connection, lib: &Connection, mut e: Entry, now: i6
     Ok(e.id)
 }
 
-/// Entry `id`'s undone and outcome, as they changed.
-pub fn set_state_in(conn: &Connection, id: u64, undone: bool, outcome: Option<&str>) -> Result<(), String> {
-    conn.execute("UPDATE entries SET undone = ?, outcome = ? WHERE id = ?", params![undone, outcome, id as i64]).map(drop).map_err(|e| e.to_string())
+/// Which entry each step of a saved chat made (its line, the entry's id),
+/// so the step still has its Undo when the chat is opened again. `places`:
+/// the chat's steps as they stand now (`step_places_in`); what's kept for
+/// a turn that isn't there as it was goes. No words are kept, and a row
+/// goes with its entry (`prune_in`).
+pub fn save_steps_in(conn: &mut Connection, chat: i64, places: &HashMap<usize, StepPlace>, made: &[(usize, u64)]) -> Result<(), String> {
+    let mut run = || -> rusqlite::Result<()> {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let turns: HashSet<&str> = places.values().map(|p| p.turn.as_str()).collect();
+        let kept: Vec<String> = tx.prepare("SELECT DISTINCT turn FROM chat_steps WHERE chat_id = ?")?.query_map([chat], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        for turn in kept.iter().filter(|t| !turns.contains(t.as_str())) {
+            tx.execute("DELETE FROM chat_steps WHERE chat_id = ? AND turn = ?", params![chat, turn])?;
+        }
+        for (line, entry) in made {
+            let Some(p) = places.get(line) else { continue };
+            // (An entry that wasn't saved has none: its change isn't either.)
+            tx.execute(
+                "INSERT OR REPLACE INTO chat_steps(chat_id, chat_created, chat_uid, turn, place, line_uid, entry, at)
+                 SELECT ?, ?, ?, ?, ?, ?, id, at FROM entries WHERE id = ?",
+                params![chat, p.created, p.chat_uid, p.turn, p.place, p.line_uid, *entry as i64],
+            )?;
+        }
+        tx.commit()
+    };
+    run().map_err(|e| e.to_string())
+}
+
+/// The chats whose steps made something that's still kept.
+pub fn chats_in(conn: &Connection) -> Result<HashSet<i64>, String> {
+    conn.prepare("SELECT DISTINCT chat_id FROM chat_steps")
+        .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| e.to_string())
+}
+
+/// The entries the steps of `chat` made, by their line now. Only a step
+/// that's surely the one it was kept for has one, and only while that
+/// very entry (its id and its time: ids start again after an empty list)
+/// is in the file.
+pub fn steps_in(conn: &Connection, chat: i64, places: &HashMap<usize, StepPlace>) -> Result<HashMap<usize, u64>, String> {
+    type Row = (StepPlace, u64);
+    let rows: Vec<Row> = conn
+        .prepare("SELECT s.chat_created, s.chat_uid, s.turn, s.place, s.line_uid, s.entry FROM chat_steps s JOIN entries e ON e.id = s.entry AND e.at = s.at WHERE s.chat_id = ?")
+        .and_then(|mut q| {
+            q.query_map([chat], |r| Ok((StepPlace { created: r.get(0)?, chat_uid: r.get(1)?, turn: r.get(2)?, place: r.get(3)?, line_uid: r.get(4)? }, r.get::<_, i64>(5)? as u64)))?.collect()
+        })
+        .map_err(|e| e.to_string())?;
+    let same = |kept: &StepPlace, now: &StepPlace| {
+        (kept.created, &kept.turn, kept.place) == (now.created, &now.turn, now.place)
+            && (kept.chat_uid.is_none() || kept.chat_uid == now.chat_uid)
+            && (kept.line_uid.is_none() || kept.line_uid == now.line_uid)
+    };
+    Ok(places.iter().filter_map(|(&line, now)| Some((line, rows.iter().find(|r| same(&r.0, now))?.1))).collect())
+}
+
+/// Entry `e`'s undone, outcome and Redo, and its notes' places, as they
+/// changed; then the file pruned, since Redo's copies count.
+pub fn set_state_in(conn: &Connection, e: &Entry, now: i64) -> Result<(), String> {
+    use rusqlite::OptionalExtension;
+    let id = e.id as i64;
+    let notes: Option<String> = conn.query_row("SELECT notes FROM entries WHERE id = ?", [id], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let Some(mut notes) = notes else { return Ok(()) };
+    if let Ok(Value::Array(mut list)) = serde_json::from_str::<Value>(&notes) {
+        for t in &mut list {
+            if let Some(now) = e.notes.iter().find(|n| t["id"].as_u64() == Some(n.id.0)) {
+                t["place_before"] = place_json(now.place_before);
+                t["place_after"] = place_json(now.place_after);
+            }
+        }
+        notes = Value::Array(list).to_string();
+    }
+    let redo = redo_json(&e.redo);
+    conn.execute(
+        "UPDATE entries SET undone = ?, outcome = ?, notes = ?, redo = ?, bytes = ? WHERE id = ?",
+        params![e.undone, e.outcome, notes, redo, (notes.len() + redo.len()) as i64, id],
+    )
+    .map_err(|e| e.to_string())?;
+    prune_in(conn, now)
+}
+
+/// Note `uid` is back with the id `new`, in all its copies. The entries
+/// that had it in their notes, with the id it had there.
+pub fn renumber_in(conn: &Connection, uid: &str, new: DocId) -> Result<Vec<(u64, DocId)>, String> {
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare("SELECT id, notes, redo FROM entries")
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (id, notes, redo) in rows {
+        let again = |s: &str| -> Option<(String, DocId)> {
+            let Ok(Value::Array(mut list)) = serde_json::from_str::<Value>(s) else { return None };
+            let mut old = None;
+            for t in list.iter_mut().filter(|t| t["uid"].as_str() == Some(uid)) {
+                old = t["id"].as_u64().filter(|&n| n != new.0).map(DocId).or(old);
+                t["id"] = json!(new.0);
+            }
+            Some((Value::Array(list).to_string(), old?))
+        };
+        let (n, r) = (again(&notes), again(&redo));
+        out.extend(n.as_ref().map(|n| (id as u64, n.1)));
+        if n.is_some() || r.is_some() {
+            let (notes, redo) = (n.map_or(notes, |n| n.0), r.map_or(redo, |r| r.0));
+            conn.execute("UPDATE entries SET notes = ?, redo = ?, bytes = ? WHERE id = ?", params![notes, redo, (notes.len() + redo.len()) as i64, id]).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(out)
 }
 
 /// The last `KEEP`, none older than `KEEP_SECS`, and the oldest out until
@@ -215,6 +392,7 @@ pub fn prune_in(conn: &Connection, now: i64) -> Result<(), String> {
         loop {
             let total: i64 = conn.query_row("SELECT coalesce(sum(bytes), 0) FROM entries", [], |r| r.get(0))?;
             if total <= KEEP_BYTES {
+                conn.execute("DELETE FROM chat_steps WHERE NOT EXISTS (SELECT 1 FROM entries e WHERE e.id = chat_steps.entry AND e.at = chat_steps.at)", [])?;
                 return Ok(gone);
             }
             gone += conn.execute("DELETE FROM entries WHERE id = (SELECT min(id) FROM entries)", [])?;
@@ -232,7 +410,7 @@ pub fn prune_in(conn: &Connection, now: i64) -> Result<(), String> {
 /// closed says so. `None` from a row that can't be read: the whole file
 /// is unreadable then (`load_at`).
 pub fn read_in(conn: &Connection) -> Result<Vec<Entry>, String> {
-    let mut stmt = conn.prepare("SELECT id, turn, at, what, undone, outcome, closed, notes FROM entries ORDER BY id").map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT id, turn, at, what, undone, outcome, closed, notes, redo FROM entries ORDER BY id").map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |r| {
             Ok((
@@ -244,16 +422,17 @@ pub fn read_in(conn: &Connection) -> Result<Vec<Entry>, String> {
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, bool>(6)?,
                 r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, turn, at, what, undone, outcome, closed, notes) = row.map_err(|e| e.to_string())?;
+        let (id, turn, at, what, undone, outcome, closed, notes, redo) = row.map_err(|e| e.to_string())?;
         let notes: Value = serde_json::from_str(&notes).map_err(|e| e.to_string())?;
         let notes = notes.as_array().ok_or("an entry's notes aren't a list")?.iter().map(touched_of).collect::<Option<Vec<_>>>().ok_or("an entry's note can't be read")?;
         let what = if closed { format!("{what}{WHILE_CLOSED}") } else { what };
-        out.push(Entry { id: id as u64, what, at, notes, undone, outcome, turn: turn.map(|t| t as u64) });
+        out.push(Entry { id: id as u64, what, at, notes, undone, outcome, redo: redo_of(&redo), turn: turn.map(|t| t as u64) });
     }
     Ok(out)
 }
@@ -282,7 +461,7 @@ pub fn load_at(p: &Path) -> Loaded {
     if version.is_ok_and(|v| v > VERSION) {
         return Loaded::Newer;
     }
-    match open_at(p).and_then(|c| read_in(&c)) {
+    match open_at(p).and_then(|c| drop_stale_redo(&c).and_then(|()| read_in(&c))) {
         Ok(entries) => Loaded::Entries(entries),
         Err(e) => {
             eprintln!("learning-skills-app: the AI's Undo list couldn't be read: {e}");
@@ -308,24 +487,30 @@ fn side(p: &Path, suffix: &str) -> PathBuf {
 /// note was deleted for good. The ids it had, for the list in memory.
 pub fn strip_in(conn: &Connection, uids: &[String]) -> Result<Vec<(u64, DocId)>, String> {
     let mut stripped = Vec::new();
-    let rows: Vec<(i64, String, String)> = conn
-        .prepare("SELECT id, what, notes FROM entries")
-        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+    let rows: Vec<(i64, String, String, String)> = conn
+        .prepare("SELECT id, what, notes, redo FROM entries")
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect())
         .map_err(|e| e.to_string())?;
-    for (id, what, notes) in rows {
+    let mut any = false;
+    for (id, what, notes, redo) in rows {
         let Ok(Value::Array(list)) = serde_json::from_str::<Value>(&notes) else { continue };
         let (gone, kept): (Vec<Value>, Vec<Value>) = list.into_iter().partition(|t| t["uid"].as_str().is_some_and(|u| uids.iter().any(|x| x == u)));
-        if gone.is_empty() {
+        // Redo's copies of it too.
+        let mut left = redo_of(&redo);
+        let had = left.len();
+        left.retain(|r| !uids.contains(&r.uid));
+        if gone.is_empty() && left.len() == had {
             continue;
         }
+        any = true;
         stripped.extend(gone.iter().filter_map(|t| t["id"].as_u64()).map(|n| (id as u64, DocId(n))));
-        let what = gone_words(&what, kept.is_empty());
-        let notes = Value::Array(kept).to_string();
-        conn.execute("UPDATE entries SET what = ?, notes = ?, bytes = ? WHERE id = ?", params![what, notes, notes.len() as i64, id]).map_err(|e| e.to_string())?;
+        let what = if gone.is_empty() { what } else { gone_words(&what, kept.is_empty()) };
+        let (notes, redo) = (Value::Array(kept).to_string(), redo_json(&left));
+        conn.execute("UPDATE entries SET what = ?, notes = ?, bytes = ?, redo = ? WHERE id = ?", params![what, notes, (notes.len() + redo.len()) as i64, redo, id]).map_err(|e| e.to_string())?;
     }
     // The old text out of the write-ahead log too (`secure_delete`
     // zeroes it in the file's own pages).
-    if !stripped.is_empty() {
+    if any {
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").map_err(|e| e.to_string())?;
     }
     Ok(stripped)

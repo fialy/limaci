@@ -7,21 +7,17 @@ pub(crate) const ADDRESS: &str = "robora-page://page/";
 /// What it kept last time, as data; asked for by our own script.
 pub(crate) const SAVED: &str = "robora-page://page/saved";
 
-/// The two hosts the page may load fonts from.
-pub(crate) const FONTS: [&str; 2] = ["fonts.googleapis.com", "fonts.gstatic.com"];
-
-/// Sent as a header with the page, so nothing in it can loosen it. Only
-/// the two font hosts; no request, frame, form or worker of any kind.
-pub(crate) const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+/// Sent as a header with the page, so nothing in it can loosen it. No
+/// host at all: the fonts are ours (`fonts.rs`), under the page's own
+/// address; no request, frame, form or worker of any kind.
+pub(crate) const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src robora-page://page/fonts/ data:; img-src data:; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 
 /// The same again under the page, as WebKit's own rules: the policy says
 /// nothing about connections opened ahead (`preconnect`), and a host's
 /// name alone can carry words out.
 pub(crate) const RULES: &str = r#"[
 {"trigger":{"url-filter":".*"},"action":{"type":"block"}},
-{"trigger":{"url-filter":"^robora-page://page/"},"action":{"type":"ignore-previous-rules"}},
-{"trigger":{"url-filter":"^https://fonts\\.googleapis\\.com/","resource-type":["style-sheet"]},"action":{"type":"ignore-previous-rules"}},
-{"trigger":{"url-filter":"^https://fonts\\.gstatic\\.com/","resource-type":["font"]},"action":{"type":"ignore-previous-rules"}}
+{"trigger":{"url-filter":"^robora-page://page/"},"action":{"type":"ignore-previous-rules"}}
 ]"#;
 
 /// Which frame a load is for.
@@ -88,10 +84,13 @@ mod tests {
     }
 
     #[test]
-    fn the_policy_names_only_the_two_font_hosts() {
-        let hosts: Vec<_> = CSP.split([' ', ';']).filter(|w| w.contains("://")).collect();
-        assert_eq!(hosts, FONTS.map(|h| format!("https://{h}")));
-        assert!(serde_json::from_str::<serde_json::Value>(RULES).is_ok());
+    fn the_policy_names_no_website() {
+        let hosts: Vec<_> = CSP.split([' ', ';']).filter(|w| w.contains("//")).collect();
+        assert_eq!(hosts, [format!("{ADDRESS}fonts/")]);
+        assert!(!CSP.contains("http"));
+        let rules: serde_json::Value = serde_json::from_str(RULES).unwrap();
+        let let_through: Vec<_> = rules.as_array().unwrap().iter().filter(|r| r["action"]["type"] != "block").map(|r| r["trigger"]["url-filter"].as_str().unwrap()).collect();
+        assert_eq!(let_through, ["^robora-page://page/"]);
         assert!(CSP.starts_with("default-src 'none';") && !CSP.contains('*') && !CSP.contains("unsafe-eval"));
     }
 }

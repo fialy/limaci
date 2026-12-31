@@ -13,6 +13,11 @@
 
 use learning_skills_core::{DocId, Library};
 
+/// An empty new tab's place for a note (`new_tab`): no note ever has this
+/// id (the library counts up from 1, and SQLite's ids end below it). At
+/// most one in a group. Never saved, and never reopened.
+pub const NEW_TAB: DocId = DocId(u64::MAX);
+
 /// Closed tabs ⌘⇧T can bring back, newest last.
 pub const MAX_CLOSED: usize = 10;
 
@@ -69,7 +74,7 @@ pub const PLUS_GAP: f32 = 6.;
 /// space after it), measured on the row, not on what's left after the
 /// tabs, which shrinks as they grow.
 pub fn strip_avail(row_w: f32) -> f32 {
-    (row_w - PLUS_W - 2. * PLUS_GAP).max(0.)
+    (row_w - PLUS_W - 2. * PLUS_GAP - crate::flat::lead()).max(0.)
 }
 
 /// Which cut edges fade: the left one while tabs are scrolled out that
@@ -103,7 +108,17 @@ pub struct Tab {
 impl Tab {
     /// A tab on `id` with nothing to go back to.
     pub fn on(id: DocId) -> Self {
-        Tab { id, history: vec![id], cursor: 0 }
+        Tab { id, history: if id == NEW_TAB { Vec::new() } else { vec![id] }, cursor: 0 }
+    }
+
+    /// An empty new tab.
+    pub fn is_new(&self) -> bool {
+        self.id == NEW_TAB
+    }
+
+    /// Whether it still has something to show.
+    fn lives(&self, lib: &Library) -> bool {
+        self.is_new() || lib.contains(self.id)
     }
 }
 
@@ -119,6 +134,15 @@ impl Tabs {
     /// One tab on `id` (none when there's no note at all).
     pub fn new(id: Option<DocId>) -> Self {
         Tabs { list: id.map(Tab::on).into_iter().collect(), active: 0, closed: Vec::new() }
+    }
+
+    /// Notes that are now others (`made`: old to new).
+    pub fn follow_notes(&mut self, made: &std::collections::HashMap<DocId, DocId>) {
+        let to = |d: &mut DocId| *d = made.get(d).copied().unwrap_or(*d);
+        for t in self.list.iter_mut().chain(self.closed.iter_mut().map(|(t, _)| t)) {
+            to(&mut t.id);
+            t.history.iter_mut().for_each(to);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -169,10 +193,10 @@ impl Tabs {
         // The active tab keeps its place: it moves left only for tabs
         // removed before it; if it went itself, the one to its right (or
         // the last) takes its place.
-        let before = self.list[..self.active.min(self.list.len())].iter().filter(|t| !lib.contains(t.id)).count();
-        self.list.retain(|t| lib.contains(t.id));
+        let before = self.list[..self.active.min(self.list.len())].iter().filter(|t| !t.lives(lib)).count();
+        self.list.retain(|t| t.lives(lib));
         self.active = self.active.saturating_sub(before).min(self.list.len().saturating_sub(1));
-        for t in &mut self.list {
+        for t in self.list.iter_mut().filter(|t| !t.is_new()) {
             t.history.retain(|&d| lib.contains(d));
             if t.history.is_empty() {
                 t.history.push(t.id);
@@ -223,7 +247,10 @@ impl Tabs {
             return false;
         }
         let t = self.list.remove(i);
-        self.closed.push((t, i));
+        // An empty new tab has nothing to bring back.
+        if !t.is_new() {
+            self.closed.push((t, i));
+        }
         let over = self.closed.len().saturating_sub(MAX_CLOSED);
         self.closed.drain(..over);
         if i < self.active || (i == self.active && i == self.list.len()) {
@@ -279,6 +306,21 @@ impl Tabs {
         }
         self.active = self.active.min(self.list.len().saturating_sub(1));
         Some(t)
+    }
+
+    /// The empty new tab gone, if there's one: a note was gone to instead.
+    pub fn drop_new(&mut self) {
+        if let Some(i) = self.index_of(NEW_TAB) {
+            self.take(i);
+        }
+    }
+
+    /// The tabs as they're saved: without an empty new tab. If that's the
+    /// one shown, the tab after it is (or the last).
+    pub fn kept(&self) -> Tabs {
+        let mut t = Tabs { list: self.list.clone(), active: self.active, closed: Vec::new() };
+        t.drop_new();
+        t
     }
 
     /// `tab` in at gap `at` (a tab moved from another pane), history and
@@ -349,8 +391,9 @@ impl Tabs {
 
     /// As kept in `META_KEY`.
     pub fn to_meta(&self) -> String {
-        let ids: Vec<String> = self.list.iter().map(|t| t.id.0.to_string()).collect();
-        format!("{}|{}", ids.join(","), self.active)
+        let kept = self.kept();
+        let ids: Vec<String> = kept.list.iter().map(|t| t.id.0.to_string()).collect();
+        format!("{}|{}", ids.join(","), kept.active)
     }
 
     /// The tabs kept in `META_KEY`, without notes no longer in `lib` (or
@@ -413,6 +456,9 @@ impl Tabs {
 
 /// A tab's title: the note's, plain ("Untitled" when it has none).
 pub fn title(lib: &Library, id: DocId) -> String {
+    if id == NEW_TAB {
+        return "New tab".into();
+    }
     lib.get(id)
         .map(|d| learning_skills_core::format::markdown::strip_markdown(&d.title.text))
         .filter(|s| !s.trim().is_empty())

@@ -273,9 +273,10 @@ impl Editor {
     /// A Vim key in Normal: K previews the link under the caret; while a
     /// K- or menu-opened preview is open j/k and ⌃D/⌃U scroll it and
     /// Escape closes it. A hover-opened one closes, and the key is Vim's.
-    /// True when it was used (Vim doesn't see it).
+    /// True when it was used (Vim doesn't see it). While the leader waits,
+    /// every key is the leader's.
     pub(super) fn preview_vim_key(&mut self, key: &VimKey, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.vim.on || self.vim.mode != VimMode::Normal || self.read_only {
+        if !self.vim.on || self.vim.mode != VimMode::Normal || self.read_only || self.vim.leader_typed().is_some() {
             return false;
         }
         if showing(window, cx) && !takes_keys(window, cx) {
@@ -400,7 +401,7 @@ fn show_note(target: &str, at: Point<Pixels>, from: WeakEntity<Editor>, behind: 
         let to = i.map_or(ListOffset { item_ix: 0, offset_in_item: px(0.) }, |i| ListOffset { item_ix: i + 1, offset_in_item: px(-8.) });
         ed.list.scroll_to(to);
         if let Some(id) = i.map(|i| ed.core.doc.blocks[i].id)
-            && !crate::design::motion::reduced()
+            && !crate::design::motion::system_reduced()
         {
             ed.tint_blocks(vec![id], super::wikilink::FLASH, cx);
         }
@@ -500,7 +501,7 @@ fn menu(at: Point<Pixels>, target: &str, cx: &mut Context<crate::app::Workspace>
         .child(open("preview-menu-open-tab", "Open in New Tab", LinkOpen::Background, cx))
         .child(open("preview-menu-open-right", "Open to the Right", LinkOpen::ToTheRight, cx))
         .child(MenuSeparator::new())
-        .child(MenuItem::new("preview-menu-copy", "Copy Link to Note").on_click(cx.listener(
+        .child(MenuItem::new("preview-menu-copy", "Copy Link to Note").icon("link").on_click(cx.listener(
             move |ws, _, window, cx| {
                 let s = state(window, cx);
                 s.menu = None;

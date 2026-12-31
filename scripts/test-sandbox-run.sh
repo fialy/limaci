@@ -68,8 +68,8 @@ mkdir -p "$T/wrap"
 app=$("$RUN" --wrap "$T/old" "$T/wrap")
 pl="$app/Contents/Info.plist"
 check "the throwaway app's Info.plist is valid" 'plutil -lint "$pl" >/dev/null'
-check "its name says it's a test run" '[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$pl")" = "Robora (test)" ]'
-check "its bundle ID is its own" '[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$pl")" = "io.github.fialy.robora.sandbox" ]'
+check "its name says it's a test run" '[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleName" "$pl")" = "Limaci (test)" ]'
+check "its bundle ID is its own" '[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$pl")" = "com.limaci.mac.sandbox" ]'
 check "it holds a copy of the binary" 'cmp -s "$app/Contents/MacOS/old" "$T/old"'
 check "and its executable is named for it" '[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$pl")" = "old" ]'
 check "making it started nothing" '[ ! -e "$T/started" ]'
@@ -82,9 +82,9 @@ if [ -f "$built" ] && LC_ALL=C grep -qa "a test copy keeps to its own notes" "$b
     copy=$("$RUN" --wrap "$built" "$T/wrap")
     says() { env -u LSKILLS_SANDBOX HOME="$home" "$copy/Contents/MacOS/learning-skills-app" --clean-thumbs --dry-run 2>/dev/null; }
     set_id() { /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $1" "$copy/Contents/Info.plist"; }
-    check "a test copy opened directly goes to its own folder" 'says | grep -qF "$support/Robora test copies/io.github.fialy.robora.sandbox/"'
+    check "a test copy opened directly goes to its own folder" 'says | grep -qF "$support/Robora test copies/com.limaci.mac.sandbox/"'
     check "and leaves the real one as it is" '[ -z "$(ls -A "$support/learning-skills-app")" ]'
-    set_id io.github.fialy.robora
+    set_id com.limaci.mac
     check "Robora itself goes to the real one" 'says | grep -qF "$support/learning-skills-app/"'
     ln -s "$copy/Contents/MacOS/learning-skills-app" "$T/robora"
     check "also when it is started through a link" 'env -u LSKILLS_SANDBOX HOME="$home" "$T/robora" --clean-thumbs --dry-run 2>/dev/null | grep -qF "$support/learning-skills-app/"'

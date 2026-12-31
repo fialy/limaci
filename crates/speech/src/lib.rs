@@ -1,4 +1,4 @@
-//! Dictation via `SFSpeechRecognizer`. macOS-only. Non-macOS targets get
+//! Dictation via `SFSpeechRecognizer`, or Whisper (`whisper`). macOS-only. Non-macOS targets get
 //! `SpeechError::Unsupported` from every entry point.
 //!
 //! The macOS backend wires `AVAudioEngine` (input tap) to
@@ -64,6 +64,52 @@ pub struct Transcript {
     pub is_final: bool,
 }
 
+/// How the text of a recognizer's error ends when macOS refuses to
+/// listen because Dictation and Siri are both off, as on a new account.
+const DICTATION_OFF: &str = " [kLSRErrorDomain 201])";
+
+/// A recognizer's error as a transcript's text. `message` is in the Mac's
+/// language, so the error's domain and code are in it too. That nothing was
+/// said keeps its one fixed text.
+#[cfg(any(target_os = "macos", test))]
+fn error_text(domain: &str, code: isize, message: &str) -> String {
+    const SILENCE: &str = "No speech detected";
+    if message == SILENCE || (domain == "kAFAssistantErrorDomain" && code == 1110) {
+        return format!("(recognition error: {SILENCE})");
+    }
+    format!("(recognition error: {message} [{domain} {code}])")
+}
+
+/// `text` is the error of a Mac with Dictation off (`error_text`).
+pub fn is_dictation_off(text: &str) -> bool {
+    text.starts_with("(recognition error: ") && text.ends_with(DICTATION_OFF)
+}
+
+#[cfg(test)]
+mod error_text_tests {
+    use super::{error_text, is_dictation_off};
+
+    /// Known by its code, whatever the Mac's language.
+    #[test]
+    fn dictation_off_is_known_by_its_code() {
+        for message in ["Siri and Dictation are disabled", "Siri en Dicteren zijn uitgeschakeld", ""] {
+            assert!(is_dictation_off(&error_text("kLSRErrorDomain", 201, message)), "{message}");
+        }
+        for (domain, code) in [("kLSRErrorDomain", 102), ("kLSRErrorDomain", 1201), ("kAFAssistantErrorDomain", 201)] {
+            assert!(!is_dictation_off(&error_text(domain, code, "Siri and Dictation are disabled")), "{domain} {code}");
+        }
+        assert!(!is_dictation_off("what does [kLSRErrorDomain 201])"), "words said aren't an error");
+    }
+
+    #[test]
+    fn an_error_keeps_its_message_and_code_and_a_silence_its_text() {
+        assert_eq!(error_text("kLSRErrorDomain", 102, "No asset"), "(recognition error: No asset [kLSRErrorDomain 102])");
+        for message in ["No speech detected", "Geen spraak"] {
+            assert_eq!(error_text("kAFAssistantErrorDomain", 1110, message), "(recognition error: No speech detected)");
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SpeechError {
     Unsupported,
@@ -72,6 +118,8 @@ pub enum SpeechError {
     UnsupportedLanguage(String),
     /// This language can't be recognised on the device alone (its tag).
     NotOnDevice(String),
+    /// Whisper's model isn't in its folder (`whisper_state`).
+    NoModel,
     Backend(String),
 }
 
@@ -101,6 +149,52 @@ pub fn system_locale() -> Option<String> {
 mod analyzer;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+mod mic;
+#[cfg(target_os = "macos")]
+mod whisper;
+
+mod whisper_files;
+pub use whisper_files::{WHISPER_DETECTOR, WHISPER_MODELS, WhisperFile, WhisperState};
+
+/// Whether Whisper's model and its voice detector are in `folder`, by a
+/// quick look at each.
+pub fn whisper_state(folder: &std::path::Path) -> WhisperState {
+    whisper_files::state(folder)
+}
+
+/// The names of what's in `folder` and isn't one of Whisper's files.
+pub fn whisper_others(folder: &std::path::Path) -> Vec<String> {
+    whisper_files::others(folder)
+}
+
+/// A word of a recording, as Whisper wrote it (`transcribe`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeardWord {
+    /// With the comma or stop after it.
+    pub text: String,
+    /// No space before it: a language written without them.
+    pub glued: bool,
+    /// Where it's said, in seconds.
+    pub start: f32,
+    pub end: f32,
+    /// How sure Whisper was of its least sure part, 0 to 1.
+    pub sure: f32,
+}
+
+/// The words of the recording at `path`, in the language `locale`, with
+/// Whisper on this Mac, its files in `folder`: as they were said, with
+/// nothing tidied. `progress` is told how much is done (0 to 1). `None`:
+/// `stop` was set meanwhile. Slow: never on the main thread.
+pub fn transcribe(path: &std::path::Path, locale: &str, folder: &std::path::Path, stop: &std::sync::atomic::AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<Option<Vec<HeardWord>>, SpeechError> {
+    #[cfg(target_os = "macos")]
+    return whisper::transcribe(path, locale, folder, stop, progress);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, locale, folder, stop, progress);
+        Err(SpeechError::Unsupported)
+    }
+}
 
 /// Whether this build has SpeechAnalyzer (macOS 26+, `swift/`); without
 /// it (swiftc missing or failed at build time), SFSpeechRecognizer only.
@@ -230,9 +324,12 @@ pub struct Recognizer {
     /// SpeechAnalyzer, when the language's model is installed.
     #[cfg(all(target_os = "macos", lsk_analyzer))]
     analyzer: Option<analyzer::Session>,
+    /// Whisper, when it was asked for (`start_whisper`).
+    #[cfg(target_os = "macos")]
+    whisper: Option<whisper::Session>,
     /// `stop()` has ended the audio.
     ended: std::cell::Cell<bool>,
-    /// SFSpeechRecognizer's mic level (the analyzer keeps its own).
+    /// The mic level, SFSpeechRecognizer's or Whisper's (the analyzer keeps its own).
     level: Level,
     /// Tests: how many times the audio was ended.
     #[cfg(test)]
@@ -254,7 +351,7 @@ impl Recognizer {
             && mac::speech_allowed()
             && let Some(s) = analyzer::Session::start(locale, tx.clone())
         {
-            return Ok((Self { backend: None, analyzer: Some(s), ended: Default::default(), level: Level::default(), #[cfg(test)] ended_for_test: Default::default() }, rx));
+            return Ok((Self { backend: None, analyzer: Some(s), whisper: None, ended: Default::default(), level: Level::default(), #[cfg(test)] ended_for_test: Default::default() }, rx));
         }
         let level = Level::default();
         let backend = mac::Backend::start(locale, on_device, tx, level.clone())?;
@@ -263,6 +360,30 @@ impl Recognizer {
                 backend: Some(backend),
                 #[cfg(lsk_analyzer)]
                 analyzer: None,
+                whisper: None,
+                ended: Default::default(),
+                level,
+                #[cfg(test)]
+                ended_for_test: Default::default(),
+            },
+            rx,
+        ))
+    }
+
+    /// Start listening with Whisper, its files in `folder`: always on this
+    /// Mac. The same `Transcript`s come, each partial the whole text so
+    /// far, about once a second; earlier words may still change in it.
+    #[cfg(target_os = "macos")]
+    pub fn start_whisper(locale: &str, folder: &std::path::Path) -> Result<(Self, Receiver<Transcript>), SpeechError> {
+        let (tx, rx) = async_channel::unbounded::<Transcript>();
+        let level = Level::default();
+        let session = whisper::Session::start(locale, folder, tx, level.clone())?;
+        Ok((
+            Self {
+                backend: None,
+                #[cfg(lsk_analyzer)]
+                analyzer: None,
+                whisper: Some(session),
                 ended: Default::default(),
                 level,
                 #[cfg(test)]
@@ -273,20 +394,29 @@ impl Recognizer {
     }
 
     #[cfg(not(target_os = "macos"))]
+    pub fn start_whisper(_locale: &str, _folder: &std::path::Path) -> Result<(Self, Receiver<Transcript>), SpeechError> {
+        Err(SpeechError::Unsupported)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn start(_locale: &str, _on_device: bool) -> Result<(Self, Receiver<Transcript>), SpeechError> {
         Err(SpeechError::Unsupported)
     }
 
-    /// A session with no backend, counting its ends (tests).
-    #[cfg(test)]
-    fn idle_for_test() -> Self {
+    /// A session with no backend, counting its ends (tests, also the
+    /// app's: it hears nothing and opens no microphone).
+    #[cfg(any(test, feature = "idle"))]
+    pub fn idle_for_test() -> Self {
         Self {
             #[cfg(target_os = "macos")]
             backend: None,
             #[cfg(all(target_os = "macos", lsk_analyzer))]
             analyzer: None,
+            #[cfg(target_os = "macos")]
+            whisper: None,
             ended: Default::default(),
             level: Level::default(),
+            #[cfg(test)]
             ended_for_test: Default::default(),
         }
     }
@@ -308,6 +438,10 @@ impl Recognizer {
         if let Some(a) = &self.analyzer {
             a.stop();
         }
+        #[cfg(target_os = "macos")]
+        if let Some(w) = &self.whisper {
+            w.stop();
+        }
     }
 
     /// The mic's loudness now, in dB (its last ~0.1 s); `None` when it
@@ -328,6 +462,14 @@ impl Recognizer {
         #[cfg(all(target_os = "macos", lsk_analyzer))]
         return self.analyzer.is_some();
         #[cfg(not(all(target_os = "macos", lsk_analyzer)))]
+        false
+    }
+
+    /// Whether this session is Whisper's.
+    pub fn is_whisper(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.whisper.is_some();
+        #[cfg(not(target_os = "macos"))]
         false
     }
 }
@@ -408,8 +550,20 @@ impl Player {
     /// Play the clip at `path` from `at` seconds.
     #[cfg(target_os = "macos")]
     pub fn play(path: &std::path::Path, at: f32) -> Result<Self, SpeechError> {
-        let backend = mac::PlayerBackend::play(path, at)?;
+        Self::play_at(path, at, 1.)
+    }
+
+    /// `play`, at `rate` times the speed it was said (0.5 to 2), the voice
+    /// as high as it was.
+    #[cfg(target_os = "macos")]
+    pub fn play_at(path: &std::path::Path, at: f32, rate: f32) -> Result<Self, SpeechError> {
+        let backend = mac::PlayerBackend::play(path, at, rate)?;
         Ok(Self { backend: Some(backend) })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn play_at(_path: &std::path::Path, _at: f32, _rate: f32) -> Result<Self, SpeechError> {
+        Err(SpeechError::Unsupported)
     }
 
     #[cfg(not(target_os = "macos"))]

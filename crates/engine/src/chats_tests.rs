@@ -271,3 +271,9 @@ fn a_relay_turn_is_one_question_and_one_reply_everywhere() {
         assert!(matches!(third.open_chat(chat.clone()), Err(EngineError::NotFound)), "mac_first {mac_first}: not stale, so deleted there too");
     }
 }
+
+/// The Mac's own words for it (`src/live_steps.rs`), never the tool's name.
+#[test]
+fn looking_at_past_practice_has_words() {
+    assert_eq!(step_label("practice_history"), "Looked at past practice");
+}

@@ -2,7 +2,7 @@
 //! the one way to ask it, which reaches only this Mac. Fake servers on
 //! 127.0.0.1 with free ports (never 1234, 8080, 9931 or 11434).
 
-use super::{MAX_ANSWER, check_address, get, loopback, models, read_answer};
+use super::{MAX_ANSWER, check, check_address, get, loopback, model_for, models, read_answer};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -85,7 +85,8 @@ fn every_other_form_is_refused_in_plain_words() {
 fn the_models_are_listed() {
     let (port, got) = server(Box::leak(json(r#"{"object":"list","data":[{"id":"qwen3-8b","object":"model"},{"id":"gemma-3"}]}"#).into_boxed_str()));
     assert_eq!(models(&format!("http://127.0.0.1:{port}")).unwrap(), ["qwen3-8b", "gemma-3"]);
-    assert_eq!(got.load(Ordering::SeqCst), 1);
+    // Once for the list, once for each of the two lists with kinds.
+    assert_eq!(got.load(Ordering::SeqCst), 3);
 }
 
 /// A redirect isn't followed: the other server gets nothing.
@@ -135,7 +136,7 @@ fn a_proxy_in_the_environment_is_not_used() {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success() && text.contains("1 passed"), "{text}");
-    assert_eq!(got.load(Ordering::SeqCst), 1, "the program was asked");
+    assert!(got.load(Ordering::SeqCst) > 0, "the program was asked");
     assert_eq!(got_proxy.load(Ordering::SeqCst), 0, "the proxy wasn't");
 }
 
@@ -173,4 +174,65 @@ fn a_failure_to_answer_says_what_to_check() {
         assert!(e.ends_with(ASK), "port {port}: {e}");
         assert!(e.contains(&format!("127.0.0.1:{port}")), "{e}");
     }
+}
+
+/// A program answering each path in `lists` with its body, any other with
+/// what LM Studio says to one it doesn't know.
+fn program(lists: Vec<(&'static str, serde_json::Value)>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { break };
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = lists.iter().find(|(p, _)| head.starts_with(&format!("GET {p} "))).map_or(r#"{"error":"Unexpected endpoint or method."}"#.to_string(), |(_, b)| b.to_string());
+            let _ = s.write_all(json(&body).as_bytes());
+        }
+    });
+    base
+}
+
+/// Models for searching aren't in the list, as they can't chat: by the kind
+/// the program gives them, in LM Studio's list of today or the one before.
+/// What it doesn't call that stays, whatever its name.
+#[test]
+fn search_models_are_left_out_by_what_the_program_says() {
+    use serde_json::json;
+    let all = |ids: &[&str]| json!({ "data": ids.iter().map(|i| json!({ "id": i })).collect::<Vec<_>>() });
+    let ids = ["qwen/qwen3.5-9b", "text-embedding-nomic-embed-text-v1.5", "nomic-loaded", "embedding-chatter", "not-in-the-list"];
+    let today = json!({ "models": [
+        { "type": "llm", "key": "qwen/qwen3.5-9b", "loaded_instances": [{ "id": "qwen/qwen3.5-9b" }] },
+        { "type": "embedding", "key": "text-embedding-nomic-embed-text-v1.5", "loaded_instances": [{ "id": "nomic-loaded" }] },
+        { "type": "llm", "key": "embedding-chatter" },
+    ] });
+    let base = program(vec![("/v1/models", all(&ids)), ("/api/v1/models", today)]);
+    assert_eq!(models(&base).unwrap(), ["qwen/qwen3.5-9b", "embedding-chatter", "not-in-the-list"]);
+    // The older list.
+    let before = json!({ "data": [{ "id": "a", "type": "vlm" }, { "id": "b", "type": "embeddings" }, { "id": "c" }] });
+    let base = program(vec![("/v1/models", all(&["a", "b", "c"])), ("/api/v0/models", before)]);
+    assert_eq!(models(&base).unwrap(), ["a", "c"]);
+    // It doesn't say, or says something else: the list stays as it is.
+    for other in [json!({ "models": "none" }), json!({ "models": [{ "key": "text-embedding-x" }, 3] }), json!([])] {
+        let base = program(vec![("/v1/models", all(&["m", "text-embedding-x"])), ("/api/v1/models", other)]);
+        assert_eq!(models(&base).unwrap(), ["m", "text-embedding-x"]);
+    }
+}
+
+/// A new LM Studio has its own search model: with one chat model beside
+/// it, that's the only one, used without choosing; alone, there's none.
+#[test]
+fn the_only_model_that_chats_is_the_only_one() {
+    use crate::helper_check::Helper;
+    use serde_json::json;
+    let kinds = json!({ "models": [{ "type": "llm", "key": "chat" }, { "type": "embedding", "key": "search" }] });
+    let base = program(vec![("/v1/models", json!({ "data": [{ "id": "chat" }, { "id": "search" }] })), ("/api/v1/models", kinds.clone())]);
+    assert_eq!(model_for("", &base).as_deref(), Some("chat"));
+    assert_eq!((check(&base, ""), check(&base, "chat"), check(&base, "search")), (Helper::Ready, Helper::Ready, Helper::LocalNoModel));
+    let base = program(vec![("/v1/models", json!({ "data": [{ "id": "search" }] })), ("/api/v1/models", kinds)]);
+    assert_eq!(models(&base).unwrap(), Vec::<String>::new());
+    assert_eq!((model_for("", &base), check(&base, "")), (None, Helper::LocalNoModel));
+    // One that's chosen is used without asking what else there is.
+    assert_eq!(model_for("mine", "http://127.0.0.1:1").as_deref(), Some("mine"));
 }

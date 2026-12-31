@@ -13,6 +13,7 @@
 //! paragraph with line breaks, a code block), and motions run across
 //! blocks as they do across lines in Vim.
 
+use super::clip::{Clip, only_words, whole_lines, words};
 use super::sel::{clamp_boundary, step_back, step_forward};
 use super::{Core, Pos, Sel};
 use crate::{Block, BlockId, BlockKind, RichText};
@@ -175,11 +176,6 @@ impl VimKey {
 /// The most keys after Space in a leader sequence.
 const LEADER_MAX: usize = 3;
 
-/// How long the leader waits for its next key: his Neovim's `timeoutlen`.
-/// Then a Space alone is Vim's Space (a step right), and a sequence not
-/// finished is dropped. The editor keeps the time (`leader_waiting`).
-pub const LEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
-
 /// What a leader sequence does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaderDo {
@@ -237,6 +233,32 @@ pub const LEADER_KEYS: &[LeaderKey] = &[
     LeaderKey { keys: "zl", title: "Copy a link to this block", does: LeaderDo::View(ViewCmd::CopyBlockLink) },
 ];
 
+/// What the leader can take next: one line of the list the editor shows.
+#[derive(Clone, Copy, Debug)]
+pub struct LeaderNext {
+    /// What's still to type: the next key, or all the keys left where only
+    /// one sequence goes on with it.
+    pub keys: &'static str,
+    /// The first sequence that goes on with it.
+    pub first: &'static LeaderKey,
+    /// How many others do.
+    pub more: usize,
+}
+
+/// The keys that may follow `typed`, in the table's order.
+pub fn leader_next(typed: &str) -> Vec<LeaderNext> {
+    let mut out: Vec<LeaderNext> = Vec::new();
+    for k in LEADER_KEYS {
+        // The table's keys are ASCII (a test checks it).
+        let Some(left) = k.keys.strip_prefix(typed).filter(|l| !l.is_empty()) else { continue };
+        match out.iter_mut().find(|n| n.keys.as_bytes()[0] == left.as_bytes()[0]) {
+            Some(n) => (n.keys, n.more) = (&n.keys[..1], n.more + 1),
+            None => out.push(LeaderNext { keys: left, first: k, more: 0 }),
+        }
+    }
+    out
+}
+
 const fn leader(keys: &'static str, title: &'static str, id: &'static str, arg: Option<u32>) -> LeaderKey {
     LeaderKey { keys, title, does: LeaderDo::Run { id, arg } }
 }
@@ -274,6 +296,8 @@ pub enum ViewCmd {
     ScrollCursor(Place),
     /// `H` `M` `L`: the cursor to the top, middle, bottom row on screen.
     ScreenRow(Place),
+    /// Nothing was deleted: a recording in the way isn't finished. Say so.
+    UnfinishedRecording,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,9 +334,11 @@ pub struct Register {
     /// As plain text (what goes to the clipboard); linewise ends in `\n`.
     pub text: String,
     pub linewise: bool,
-    /// Linewise: the lines as blocks, kinds and marks kept (a list item
-    /// pastes as a list item).
+    /// The lines, or characters across blocks, as blocks: kinds, marks and
+    /// what's nested kept (a list item pastes as a list item).
     pub blocks: Vec<Block>,
+    /// Characters: the last block ended partway (`Clip::open_end`).
+    pub open_end: bool,
     /// Linewise lines from inside one code block: they paste as lines
     /// when the cursor is in a code block.
     pub code_lines: bool,
@@ -417,9 +443,6 @@ pub struct VimState {
     pub on: bool,
     /// When the last text typed in Insert ended in a `j` (for `jk`).
     j_at: Option<std::time::Instant>,
-    /// Counts the leader's keys: a wait the editor started ends only if
-    /// no key came since (`expire_leader`).
-    leader_step: u64,
     pub mode: Mode,
     count: Option<usize>,
     /// The operator waiting for a motion, and the count typed before it.
@@ -435,6 +458,8 @@ pub struct VimState {
     /// The keys of the command being typed, and of the last change.
     keys: Vec<VimKey>,
     last_change: Option<Change>,
+    /// The operator deleted nothing: `ViewCmd::UnfinishedRecording`.
+    refused: bool,
     /// In Insert: the keys that opened it, what's typed, and its count.
     insert: Option<(Vec<VimKey>, Vec<Typed>, usize)>,
     replaying: bool,
@@ -963,6 +988,21 @@ fn word_from(s: &str, f: usize) -> Option<(usize, String)> {
     Some((a, s[a..b].to_string()))
 }
 
+/// Whether the lines `a..=b` hold a recording that isn't finished.
+fn unfinished_in_lines(core: &Core, fl: &Flat, a: usize, b: usize) -> bool {
+    core.has_unfinished(&core.doc.blocks[fl.block_at(a)..=fl.block_at(b)])
+}
+
+/// The characters `[a, b)` as a register: across blocks, those too.
+fn chars_register(core: &Core, fl: &Flat, a: usize, b: usize) -> Register {
+    let (pa, pb) = (fl.pos(a), fl.pos(b));
+    if pa.block == pb.block {
+        return Register { text: fl.text[a..b].to_string(), ..Register::default() };
+    }
+    let Clip { text, blocks, open_end } = core.clip(Sel { anchor: pa, caret: pb });
+    Register { text, blocks, open_end, ..Register::default() }
+}
+
 /// Fresh ids for a block (and anything nested in it) about to be pasted.
 fn renumber(core: &mut Core, b: &mut Block) {
     b.id = core.fresh_id();
@@ -1307,6 +1347,7 @@ impl VimState {
         let fl = Flat::new(core);
         let (a, c) = (fl.at(sel.anchor), fl.at(sel.caret));
         let head = if c > a { step_back(&fl.text, c) } else { c };
+        self.cancel_leader();
         self.mode = Mode::Visual;
         self.anchor = Some(sel.anchor);
         self.head = Some(fl.pos(head));
@@ -1495,6 +1536,10 @@ impl VimState {
             return self.cmdline_key(core, key);
         }
         if key.is_esc() {
+            // Only the leader's sequence: a selection stays.
+            if self.cancel_leader() {
+                return Outcome::took(false);
+            }
             if !self.is_pending() && !self.is_visual() {
                 self.highlight = false;
             }
@@ -1621,6 +1666,12 @@ impl VimState {
     }
 
     fn prefixed(&mut self, core: &mut Core, p: Prefix, key: VimKey) -> Outcome {
+        // Backspace takes back the leader's last key, the Space itself last.
+        if let Prefix::Leader { typed, len } = p
+            && key.name() == Some("backspace")
+        {
+            return if len == 0 { Outcome::took(false) } else { self.wait(Prefix::Leader { typed, len: len - 1 }) };
+        }
         let Some(c) = key.ch.filter(|_| !key.ctrl) else {
             self.clear_pending();
             return Outcome::took(false);
@@ -1678,7 +1729,7 @@ impl VimState {
                     return Outcome { consumed: true, view, ..Outcome::default() };
                 }
                 if LEADER_KEYS.iter().any(|k| k.keys.starts_with(so_far)) {
-                    return self.wait_leader(typed, len + 1);
+                    return self.wait(Prefix::Leader { typed, len: len as u8 + 1 });
                 }
                 // Not a leader sequence: dropped, as after an unknown `z` key.
                 self.clear_pending();
@@ -1762,7 +1813,7 @@ impl VimState {
         // Space with nothing pending leads the app's commands (`<space>zc`);
         // after a count or an operator it's still a step right.
         if c == ' ' && !self.is_pending() {
-            return self.wait_leader([0; LEADER_MAX], 0);
+            return self.wait(Prefix::Leader { typed: [0; LEADER_MAX], len: 0 });
         }
         // `]n` `[n` `]N` `[N`: the plugin's sibling notes.
         if (c == ']' || c == '[') && !self.is_pending() {
@@ -1928,36 +1979,24 @@ impl VimState {
         word_from(&fl.text, f).map(|(_, w)| w)
     }
 
-    /// The leader waits for its next key, its wait started again.
-    fn wait_leader(&mut self, typed: [u8; LEADER_MAX], len: usize) -> Outcome {
-        self.leader_step += 1;
-        self.wait(Prefix::Leader { typed, len: len as u8 })
+    /// What's typed after the leader's Space, while it waits for its next
+    /// key: however long that takes (the owner, 2026-12-27).
+    pub fn leader_typed(&self) -> Option<&str> {
+        match &self.prefix {
+            Some(Prefix::Leader { typed, len }) => std::str::from_utf8(&typed[..*len as usize]).ok(),
+            _ => None,
+        }
     }
 
-    /// The leader is waiting: this wait's number, for `expire_leader`. The
-    /// editor ends it `LEADER_TIMEOUT` after the last key.
-    pub fn leader_waiting(&self) -> Option<u64> {
-        matches!(self.prefix, Some(Prefix::Leader { .. })).then_some(self.leader_step)
-    }
-
-    /// The leader's wait `step` is over. If no key came since: a Space alone
-    /// is Vim's Space (a step right); what was typed after it is dropped.
-    /// Not consumed if another key came first (its own wait goes on).
-    pub fn expire_leader(&mut self, core: &mut Core, step: u64) -> Outcome {
-        let Some(Prefix::Leader { len, .. }) = self.prefix else { return Outcome::ignored() };
-        if step != self.leader_step {
-            return Outcome::ignored();
+    /// The leader's sequence is dropped, and nothing else. Whether one
+    /// was waiting.
+    pub fn cancel_leader(&mut self) -> bool {
+        let waiting = self.leader_typed().is_some();
+        if waiting {
+            self.clear_pending();
+            self.keys.clear();
         }
-        self.clear_pending();
-        self.keys.clear();
-        if len == 0 {
-            let out = self.motion(core, Motion::Right);
-            if self.is_visual() {
-                self.show_visual(core);
-            }
-            return out;
-        }
-        Outcome::took(false)
+        waiting
     }
 
     fn motion_for(&self, c: char) -> Option<Motion> {
@@ -2242,6 +2281,10 @@ impl VimState {
     }
 
     fn finish_op(&mut self, core: &mut Core, op: Op, changed: bool) -> Outcome {
+        if std::mem::take(&mut self.refused) {
+            self.clamp(core);
+            return Outcome { view: Some(ViewCmd::UnfinishedRecording), ..Outcome::took(false) };
+        }
         let clipboard = matches!(op, Op::Delete | Op::Change | Op::Yank).then(|| self.register.text.clone());
         if self.mode != Mode::Insert {
             self.clamp(core);
@@ -2258,9 +2301,13 @@ impl VimState {
     fn apply_chars(&mut self, core: &mut Core, fl: &Flat, op: Op, a: usize, b: usize) -> bool {
         let s = &fl.text;
         let (pa, pb) = (fl.pos(a), fl.pos(b));
+        if matches!(op, Op::Delete | Op::Change) && core.unfinished_recording_in(Sel { anchor: pa, caret: pb }) {
+            self.refused = true;
+            return false;
+        }
         match op {
             Op::Yank => {
-                self.register = Register { text: s[a..b].to_string(), ..Register::default() };
+                self.register = chars_register(core, fl, a, b);
                 core.sel = Some(Sel::caret(pa));
                 false
             }
@@ -2269,10 +2316,10 @@ impl VimState {
                     core.begin_group();
                 }
                 if a < b {
-                    self.register = Register { text: s[a..b].to_string(), ..Register::default() };
+                    self.register = chars_register(core, fl, a, b);
                     core.reset_coalesce();
                     core.checkpoint();
-                    let at = core.apply_delete_range(Sel { anchor: pa, caret: pb });
+                    let at = core.delete_clip(Sel { anchor: pa, caret: pb });
                     core.sel = Some(Sel::caret(at));
                 }
                 if op == Op::Change {
@@ -2288,6 +2335,10 @@ impl VimState {
     fn apply_lines(&mut self, core: &mut Core, fl: &Flat, op: Op, l1: usize, l2: usize) -> bool {
         let s = &fl.text;
         let (a, b) = (line_at(s, l1), line_end(s, line_at(s, l2)));
+        if matches!(op, Op::Delete | Op::Change) && unfinished_in_lines(core, fl, a, b) {
+            self.refused = true;
+            return false;
+        }
         match op {
             Op::Yank => {
                 self.register = self.lines_register(core, fl, l1, l2);
@@ -2352,11 +2403,14 @@ impl VimState {
             } else {
                 let mut part = block.clone();
                 part.text = block.text.slice(x - bs..y - bs);
+                // They stay with the lines left.
+                part.children.clear();
                 code_lines = b1 == b2 && matches!(block.kind, BlockKind::Code { .. });
                 blocks.push(part);
             }
         }
-        Register { text: format!("{}\n", &s[a..b]), linewise: true, blocks, code_lines }
+        let text = if only_words(&blocks) { s[a..b].to_string() } else { words(&blocks) };
+        Register { text: format!("{text}\n"), linewise: true, blocks, code_lines, open_end: false }
     }
 
     // ---- simple changes ----
@@ -2582,6 +2636,12 @@ impl VimState {
         let at = if after && f < line_end(s, f) { step_forward(s, f) } else { f };
         let text = reg.text.repeat(n);
         core.sel = Some(Sel::caret(fl.pos(at)));
+        if !reg.blocks.is_empty() {
+            core.paste_clip(&Clip { text: reg.text, blocks: reg.blocks, open_end: reg.open_end }, n);
+            core.sel = Some(Sel::caret(Flat::new(core).pos(at)));
+            self.clamp(core);
+            return true;
+        }
         if text.contains('\n') {
             core.paste(&text);
             core.sel = Some(Sel::caret(fl.pos(at)));
@@ -2634,9 +2694,9 @@ impl VimState {
     fn visual_key(&mut self, core: &mut Core, c: char) -> Outcome {
         // Space leads here too, as his Neovim's Visual-mode leader maps do
         // (␣zp asks about the selection): the selection stays for the
-        // command. Alone, once the wait is over, it's still a step right.
+        // command.
         if c == ' ' && !self.is_pending() {
-            return self.wait_leader([0; LEADER_MAX], 0);
+            return self.wait(Prefix::Leader { typed: [0; LEADER_MAX], len: 0 });
         }
         if let Some(m) = self.motion_for(c) {
             return self.motion(core, m);
@@ -2670,6 +2730,9 @@ impl VimState {
             } else {
                 self.apply_chars(core, &fl, op, a, b)
             };
+            if self.refused {
+                core.sel = Some(Sel::caret(fl.pos(a)));
+            }
             if op == Op::Indent || op == Op::Outdent {
                 core.sel = Some(Sel::caret(fl.pos(line_start(&fl.text, a))));
                 // `count>` indents count times
@@ -2717,10 +2780,21 @@ impl VimState {
                 // in Neovim).
                 self.count = None;
                 let st = &fl.text;
+                let refused = if lines {
+                    unfinished_in_lines(core, &fl, line_start(st, a), line_end(st, b))
+                } else {
+                    core.unfinished_recording_in(Sel { anchor: fl.pos(a), caret: fl.pos(b) })
+                };
+                if refused {
+                    leave(self, core);
+                    core.sel = Some(Sel::caret(fl.pos(a)));
+                    self.clamp(core);
+                    return Outcome { view: Some(ViewCmd::UnfinishedRecording), ..Outcome::took(false) };
+                }
                 let replaced = if lines {
                     self.lines_register(core, &fl, line_no(st, a), line_no(st, b))
                 } else {
-                    Register { text: st[a..b].to_string(), ..Register::default() }
+                    chars_register(core, &fl, a, b)
                 };
                 let mut reg = self.register.clone();
                 if reg.text.is_empty() && reg.blocks.is_empty() {
@@ -2730,7 +2804,7 @@ impl VimState {
                 core.begin_group();
                 if lines {
                     if !reg.linewise {
-                        reg = Register { text: format!("{}\n", reg.text), linewise: true, blocks: vec![], code_lines: false };
+                        reg = Register { text: format!("{}\n", reg.text), linewise: true, blocks: reg.blocks, code_lines: false, open_end: false };
                     }
                     let (l1, l2) = (line_no(st, a), line_no(st, b));
                     let whole = l1 == 0 && l2 == line_count(st) - 1;
@@ -2753,7 +2827,7 @@ impl VimState {
                     }
                 } else {
                     core.checkpoint();
-                    let at = core.apply_delete_range(Sel { anchor: fl.pos(a), caret: fl.pos(b) });
+                    let at = core.delete_clip(Sel { anchor: fl.pos(a), caret: fl.pos(b) });
                     core.sel = Some(Sel::caret(at));
                     self.register = reg.clone();
                     self.paste(core, false, n);
@@ -2821,11 +2895,33 @@ impl VimState {
     /// The system clipboard changed (another app copied): `p` puts that.
     pub fn sync_clipboard(&mut self, text: Option<String>) {
         let Some(text) = text else { return };
-        if text.is_empty() || text == self.register.text {
+        if text.is_empty() || (text == self.register.text && self.register.blocks.is_empty()) {
             return;
         }
         let linewise = text.ends_with('\n');
-        self.register = Register { text, linewise, blocks: vec![], code_lines: false };
+        self.register = Register { text, linewise, ..Register::default() };
+    }
+
+    /// What this app last copied is still on the clipboard: `p` puts that,
+    /// blocks and all.
+    pub fn sync_clip(&mut self, clip: &Clip) {
+        if *clip == self.register_clip() {
+            return;
+        }
+        let lines = whole_lines(clip);
+        self.register = Register {
+            text: clip.text.clone(),
+            linewise: lines.is_some(),
+            open_end: clip.open_end && lines.is_none(),
+            blocks: lines.unwrap_or_else(|| clip.blocks.clone()),
+            code_lines: false,
+        };
+    }
+
+    /// The register, as the clipboard keeps it.
+    pub fn register_clip(&self) -> Clip {
+        let r = &self.register;
+        Clip { text: r.text.clone(), blocks: r.blocks.clone(), open_end: r.open_end }
     }
 }
 

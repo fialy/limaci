@@ -8,6 +8,9 @@
 //! A panel with the keys holds `Workspace::panel_focus` (an empty box in
 //! the window, key context `PanelKeys`), so j / k / Return / h / l / ⇧F10
 //! / Escape are its own only then and never reach the editor's Vim keys.
+//!
+//! ⌥L goes between the note and the right side (the right panel, the AI
+//! panel) and back, in every mode (`option_l`).
 
 use crate::app::Workspace;
 use crate::sidebar::{RowKey, Slot};
@@ -16,6 +19,21 @@ use learning_skills_core::DocId;
 
 /// The key context while a panel has the keys.
 pub const CONTEXT: &str = "PanelKeys";
+
+/// The key context around everything on the note's right: the right panel
+/// and the AI panel with its header, their text fields included.
+pub const RIGHT_SIDE: &str = "RightSide";
+/// The AI panel's part of it: ⌘N is a new chat there, and Esc stops the AI.
+pub const AI_PANEL: &str = "AgentPanel";
+
+/// Within it, the right panel's own (its rows' name field).
+pub const RIGHT_COLUMN: &str = "RightColumn";
+
+thread_local! {
+    /// The last ⌥L types a letter or a sign on this keyboard layout
+    /// (German's @, Polish's ł; "¬" on US and Dutch is neither).
+    static OPTION_L_TYPES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Which panel has the keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +96,8 @@ actions!(
         FocusLeft,
         /// Ctrl+W l: one place right.
         FocusRight,
+        /// ⌥L: from the note to the right side, and from there back.
+        ToggleRightSide,
         /// Ctrl+W w: the next place, round again after the last.
         FocusNext,
         /// Ctrl+W k: up from the note to the tab bar.
@@ -122,7 +142,7 @@ pub(crate) const SHOWN_KEYS: &[crate::shortcuts::Shown] = {
     Shown { group: Group::Panels, name: "The keys one place right (Vim Normal mode)", keys: &["ctrl-w l"], action: "panel_keys::FocusRight", context: Some(crate::editor::vim::CONTEXT) },
     Shown { group: Group::Panels, name: "The keys to the next place (Vim Normal mode)", keys: &["ctrl-w w"], action: "panel_keys::FocusNext", context: Some(crate::editor::vim::CONTEXT) },
     Shown { group: Group::Panels, name: "The keys one place left (Vim Normal mode)", keys: &["alt-h"], action: "panel_keys::FocusLeft", context: Some(crate::editor::vim::CONTEXT) },
-    Shown { group: Group::Panels, name: "The keys one place right (Vim Normal mode)", keys: &["alt-l"], action: "panel_keys::FocusRight", context: Some(crate::editor::vim::CONTEXT) },
+    Shown { group: Group::Panels, name: "From the note to the right panel or the AI panel, and back", keys: &["alt-l"], action: "panel_keys::ToggleRightSide", context: Some("Workspace") },
     ]
 };
 
@@ -171,14 +191,25 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("ctrl-w w", FocusNext, Some(c)),
             KeyBinding::new("ctrl-w k", FocusUp, Some(c)),
             KeyBinding::new("ctrl-w j", FocusDown, Some(c)),
-            // His Neovim's ⌥h / ⌥l (mapped there to Ctrl+W h / l). gpui
+            // His Neovim's ⌥h (mapped there to Ctrl+W h). gpui
             // reads ⌥h as h with ⌥ held, not as the "˙" it types, on US
             // and Dutch alike. Not in Insert or a text field: there ⌥
             // types its character as always.
             KeyBinding::new("alt-h", FocusLeft, Some(c)),
-            KeyBinding::new("alt-l", FocusRight, Some(c)),
         ]);
     }
+    // ⌥l everywhere in the window, Insert and the AI field too (the owner,
+    // 2026-12-27): there and back, not one place right as Ctrl+W l.
+    cx.bind_keys([KeyBinding::new("alt-l", ToggleRightSide, Some("Workspace"))]);
+    // An action isn't told what its key would type: seen here, before it.
+    cx.intercept_keystrokes(|ev, _, _| {
+        let k = &ev.keystroke;
+        if k.key == "l" && k.modifiers.alt {
+            let types = k.key_char.as_ref().is_some_and(|c| c.chars().any(|c| c.is_ascii() || c.is_alphabetic()));
+            OPTION_L_TYPES.with(|t| t.set(types));
+        }
+    })
+    .detach();
 }
 
 /// `]n` `[n` (`edge` false) or `]N` `[N` from `id`: by the tree, as the
@@ -222,7 +253,7 @@ impl Workspace {
     fn panel_rows(&self, p: PanelKeys, cx: &App) -> Vec<DocId> {
         match p {
             PanelKeys::Sidebar => self.sidebar_flat(cx),
-            PanelKeys::Subtree => match self.current {
+            PanelKeys::Subtree => match self.subtree_root(cx) {
                 Some(root) => crate::subtree::flat_descendants(self.lib(cx), &self.sh(cx).subtree_collapsed, root).into_iter().map(|(id, _, _)| id).collect(),
                 None => Vec::new(),
             },
@@ -230,21 +261,21 @@ impl Workspace {
         }
     }
 
-    /// The right panel's row `id` is where its keys were for the open
+    /// The right panel's row `id` is where its keys were for the listed
     /// note (highlighted, opened or clicked): they come back to it.
-    pub(crate) fn remember_subtree_row(&mut self, id: DocId) {
-        let Some(root) = self.current else { return };
+    pub(crate) fn remember_subtree_row(&mut self, id: DocId, cx: &App) {
+        let Some(root) = self.subtree_root(cx) else { return };
         self.subtree_rows.retain(|&(r, _)| r != root);
         self.subtree_rows.push((root, id));
         let over = self.subtree_rows.len().saturating_sub(REMEMBERED_ROWS);
         self.subtree_rows.drain(..over);
     }
 
-    /// Where the right panel's keys start among `rows` (the open note's):
+    /// Where the right panel's keys start among `rows` (the listed note's):
     /// the row they were on last time; hidden in a folded row, that row;
     /// gone or none, the first.
     fn subtree_start(&self, rows: &[DocId], cx: &App) -> Option<DocId> {
-        let root = self.current?;
+        let root = self.subtree_root(cx)?;
         let mut at = self.subtree_rows.iter().find(|&&(r, _)| r == root).map(|&(_, id)| id);
         while let Some(id) = at {
             if rows.contains(&id) {
@@ -268,14 +299,12 @@ impl Workspace {
     fn panel_takes_keys(&mut self, p: PanelKeys, by_click: bool, window: &mut Window, cx: &mut Context<Self>) {
         match p {
             PanelKeys::Sidebar => {
-                if !self.sidebar_open {
-                    self.toggle_sidebar(window, cx);
-                }
+                self.show_sidebar(cx);
                 self.sidebar_tab = crate::sidebar::SidebarTab::Notes;
                 self.sidebar_highlight = self.current;
             }
             PanelKeys::Subtree => {
-                if !self.subtree_open {
+                if !self.fit().list {
                     self.toggle_subtree(window, cx);
                 }
                 // On the row it was on, else its first, so the ring shows
@@ -292,7 +321,10 @@ impl Workspace {
                 self.outline_highlight = crate::outline::current(self, cx);
             }
             // On the open tab.
-            PanelKeys::Tabs => self.tab_highlight = self.tabs.active_tab().map(|t| t.id),
+            PanelKeys::Tabs => {
+                self.note_to_front();
+                self.tab_highlight = self.tabs.active_tab().map(|t| t.id);
+            }
         }
         self.panel_keys = Some(p);
         self.panel_keys_by_click = by_click;
@@ -313,12 +345,20 @@ impl Workspace {
     /// goes to the panel's keys, as after ⌘⌥L, until Escape, ⌘0 or a
     /// click in the note.
     pub fn clicked_in_panel(&mut self, p: PanelKeys, window: &mut Window, cx: &mut Context<Self>) {
-        if self.renaming.is_some()
+        if self.renaming.is_some() && !self.new_tab_title_waits()
             || self.chat_renaming.is_some()
-            || self.session_renaming.is_some()
             || self.row_menu.is_some()
             || self.row_drag.as_ref().is_some_and(|d| d.started)
         {
+            return;
+        }
+        // The click's own work put the note in its place (`narrow`).
+        let gone = match p {
+            PanelKeys::Sidebar => !self.sidebar_shown(),
+            PanelKeys::Subtree => !self.fit().list,
+            PanelKeys::Tabs => false,
+        };
+        if gone {
             return;
         }
         self.panel_takes_keys(p, true, window, cx);
@@ -327,6 +367,7 @@ impl Workspace {
     /// ⌘0: the note has the keys, from anywhere. The panels stay open.
     pub fn keys_to_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.panel_keys_gone(cx);
+        self.note_to_front();
         self.refocus_editor(window, cx);
         cx.notify();
     }
@@ -340,6 +381,10 @@ impl Workspace {
             self.sidebar_highlight = self.current;
             self.subtree_highlight = None;
             self.tab_highlight = None;
+            // Not while their own menu, Move to… or drag has the keys.
+            if self.row_menu.is_none() && self.move_picker.is_none() && self.row_drag.is_none() {
+                self.unpick(cx);
+            }
             cx.notify();
         }
     }
@@ -349,14 +394,15 @@ impl Workspace {
             PanelKeys::Sidebar => {
                 self.sidebar_highlight = Some(id);
                 // Its row in view (the list is virtual: off screen it isn't drawn).
-                if let Some(i) = crate::sidebar::flat_rows(self, cx).iter().position(|r| r.0 == id) {
-                    self.sidebar_list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+                let rows = crate::sidebar::flat_rows(self, cx);
+                if let Some(i) = rows.iter().position(|r| r.0 == id) {
+                    self.reveal_tree_row(&rows, i);
                 }
             }
             PanelKeys::Subtree => {
                 self.subtree_highlight = Some(id);
-                self.remember_subtree_row(id);
-                if let Some(root) = self.current
+                self.remember_subtree_row(id, cx);
+                if let Some(root) = self.subtree_root(cx)
                     && let Some(i) = crate::subtree::flat_descendants(self.lib(cx), &self.sh(cx).subtree_collapsed, root).iter().position(|r| r.0 == id)
                 {
                     self.subtree_list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
@@ -378,6 +424,12 @@ impl Workspace {
         self.panel_step(if last { FAR } else { -FAR }, cx);
     }
 
+    /// The keys are on the line over the right panel's list, not on a row
+    /// of it: the listed note is then what's highlighted.
+    fn on_way_back(&self, p: PanelKeys, cx: &App) -> bool {
+        p == PanelKeys::Subtree && self.subtree_highlight.is_some() && self.subtree_highlight == self.subtree_root(cx)
+    }
+
     /// The right panel's keys on its outline (headings, not notes).
     fn on_outline(&self, p: PanelKeys) -> bool {
         p == PanelKeys::Subtree && self.subtree_outline
@@ -392,6 +444,28 @@ impl Workspace {
             return self.outline_step(dir, cx);
         }
         let rows = self.panel_rows(p, cx);
+        // Over the right panel's first row is its line (`subtree::header`),
+        // while that has somewhere to go.
+        if p == PanelKeys::Subtree
+            && self.subtree_back(cx).is_some()
+            && let Some(back) = self.subtree_root(cx)
+        {
+            let first = rows.first().copied();
+            if self.subtree_highlight == Some(back) && dir > 0 {
+                self.subtree_highlight = None;
+                cx.notify();
+                match first {
+                    // (G: the last.)
+                    Some(id) => return self.set_panel_row(p, if dir == 1 { id } else { rows[rows.len() - 1] }, cx),
+                    None => return,
+                }
+            }
+            if self.subtree_highlight == Some(back) || dir == -1 && self.subtree_highlight == first {
+                self.subtree_highlight = Some(back);
+                cx.notify();
+                return;
+            }
+        }
         if rows.is_empty() {
             return;
         }
@@ -425,7 +499,7 @@ impl Workspace {
                 // No row yet (Return first after a click): the ring on
                 // the start row, as j and k put it. Nothing opens.
                 self.panel_step(0, cx);
-            } else if let Some(parent) = self.current {
+            } else if let Some(parent) = self.subtree_root(cx) {
                 // A note with no children: the ring is on the +, so
                 // Return adds one (named in its row).
                 self.panel_keys_gone(cx);
@@ -433,8 +507,17 @@ impl Workspace {
             }
             return;
         };
+        if self.on_way_back(p, cx) {
+            let to = self.subtree_back(cx);
+            self.panel_keys_gone(cx);
+            if let Some(to) = to {
+                self.go_back_to(to, window, cx);
+            }
+            self.refocus_editor(window, cx);
+            return;
+        }
         if p == PanelKeys::Subtree {
-            self.remember_subtree_row(id);
+            self.remember_subtree_row(id, cx);
         }
         if p == PanelKeys::Tabs {
             self.panel_keys_gone(cx);
@@ -463,7 +546,7 @@ impl Workspace {
             }
             return;
         }
-        let Some(id) = self.panel_row(p) else { return };
+        let Some(id) = self.panel_row(p).filter(|_| !self.on_way_back(p, cx)) else { return };
         let has_children = !self.lib(cx).children(id).is_empty();
         let folded = match p {
             PanelKeys::Sidebar => self.sh(cx).collapsed.contains(&id),
@@ -491,7 +574,7 @@ impl Workspace {
     /// the highlight stays (unlike h, which goes up to the parent).
     fn panel_toggle_fold(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.panel_keys.filter(|&p| p != PanelKeys::Tabs && !self.on_outline(p)) else { return };
-        let Some(id) = self.panel_row(p) else { return };
+        let Some(id) = self.panel_row(p).filter(|_| !self.on_way_back(p, cx)) else { return };
         if self.lib(cx).children(id).is_empty() {
             return;
         }
@@ -521,7 +604,12 @@ impl Workspace {
     /// ⇧F10: the highlighted row's menu, at its row.
     fn panel_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.panel_keys.filter(|&p| !self.on_outline(p)) else { return };
-        let Some(id) = self.panel_row(p) else { return };
+        // The picked rows' menu, if any are.
+        if let Some(key) = self.first_pick(p, cx) {
+            let at = self.row_menu_buttons.borrow().get(&key).map_or(point(px(0.), px(0.)), |b| point(b.left(), b.bottom()));
+            return crate::context_menu::open_row(self, key, at, window, cx);
+        }
+        let Some(id) = self.panel_row(p).filter(|_| !self.on_way_back(p, cx)) else { return };
         let at = self.panel_key_row.get().map_or(point(px(0.), px(0.)), |b| point(b.left() + px(12.), b.bottom()));
         let key = if p == PanelKeys::Tabs { RowKey::Tab(id) } else { RowKey::Doc(id, p.slot()) };
         crate::context_menu::open_row(self, key, at, window, cx);
@@ -560,7 +648,7 @@ impl Workspace {
     /// The places that are open, left to right.
     fn places(&self) -> Vec<Place> {
         let mut v = Vec::new();
-        if self.sidebar_open {
+        if self.sidebar_shown() {
             v.push(Place::Sidebar);
         }
         v.push(Place::Note);
@@ -601,13 +689,55 @@ impl Workspace {
         }
     }
 
+    /// ⌥L: from the note (its title and find box too) or the tab bar to
+    /// the right side; from anywhere there, or the left sidebar's rows, to
+    /// the note, whose caret, selection and scroll nothing here touches.
+    /// The right side is the AI field if ⌥L last came back from there, else
+    /// the right panel, else the AI field; with neither open, the right
+    /// panel opens, as for ⌘⌥R. Anywhere else (search, Settings, a name
+    /// typed in the sidebar), and where the layout needs it for a letter
+    /// or a sign being typed, it types as always.
+    fn option_l(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let around = window.context_stack();
+        let within = |name: &str| around.iter().any(|c| c.contains(name));
+        let place = self.place(window, cx);
+        // Vim's keys are the note's own, not those of a field inside the
+        // editor (the title, the find box), whose context is around it.
+        let vim_keys = within(crate::editor::vim::CONTEXT) && self.editor.read(cx).focus.is_focused(window);
+        let typing = !within(CONTEXT) && !vim_keys;
+        if typing && OPTION_L_TYPES.with(|t| t.get()) {
+            return cx.propagate();
+        }
+        if within(RIGHT_SIDE) || matches!(place, Place::Sidebar | Place::Subtree) {
+            // The AI panel's menus go: they had the keys.
+            self.ai_header.history = None;
+            self.ai_header.models_menu = None;
+            self.ai_header.usage_menu = None;
+            if place != Place::Sidebar {
+                self.right_side_ai = place != Place::Subtree && !within(RIGHT_COLUMN);
+            }
+            return self.keys_to_note(window, cx);
+        }
+        let in_note = self.editor.read(cx).focus.contains_focused(window, cx);
+        if !in_note && place != Place::Tabs {
+            return cx.propagate();
+        }
+        if self.agent_open && (self.right_side_ai || !self.subtree_open) {
+            self.panel_keys_gone(cx);
+            self.focus_agent(window, cx);
+            cx.notify();
+        } else {
+            self.give_panel_keys(PanelKeys::Subtree, window, cx);
+        }
+    }
+
     /// ⌥← ⌥→: the sidebar with the keys `by` points wider, kept as a drag
     /// keeps it. The right panel has no width of its own: nothing.
     fn panel_resize(&mut self, by: f32, cx: &mut Context<Self>) {
         if self.panel_keys != Some(PanelKeys::Sidebar) {
             return;
         }
-        self.sidebar_width = (self.sidebar_width + by).clamp(crate::app::SIDEBAR_MIN_W, crate::app::SIDEBAR_MAX_W);
+        self.sidebar_width = (self.sidebar_width + by).clamp(crate::app::SIDEBAR_MIN_W, self.side_room(crate::divider::Side::Left));
         crate::persistence::write_meta("sidebar.width", &format!("{}", self.sidebar_width));
         cx.notify();
     }
@@ -623,7 +753,12 @@ impl Workspace {
             .on_action(cx.listener(|ws, _: &PanelUnfold, _, cx| ws.panel_fold(false, cx)))
             .on_action(cx.listener(|ws, _: &PanelToggleFold, _, cx| ws.panel_toggle_fold(cx)))
             .on_action(cx.listener(|ws, _: &PanelMenu, window, cx| ws.panel_menu(window, cx)))
-            .on_action(cx.listener(|ws, _: &PanelLeave, window, cx| ws.keys_to_note(window, cx)))
+            .on_action(cx.listener(|ws, _: &PanelLeave, window, cx| {
+                // First the picked rows, if any; the keys stay.
+                if !ws.unpick(cx) {
+                    ws.keys_to_note(window, cx)
+                }
+            }))
             .on_action(cx.listener(|ws, _: &PanelNextSibling, _, cx| ws.panel_sibling(true, false, cx)))
             .on_action(cx.listener(|ws, _: &PanelPrevSibling, _, cx| ws.panel_sibling(false, false, cx)))
             .on_action(cx.listener(|ws, _: &PanelLastSibling, _, cx| ws.panel_sibling(true, true, cx)))
@@ -632,6 +767,7 @@ impl Workspace {
             .on_action(cx.listener(|ws, _: &PanelWider, _, cx| ws.panel_resize(RESIZE_STEP, cx)))
             .on_action(cx.listener(|ws, _: &FocusLeft, window, cx| ws.focus_along(-1, false, window, cx)))
             .on_action(cx.listener(|ws, _: &FocusRight, window, cx| ws.focus_along(1, false, window, cx)))
+            .on_action(cx.listener(|ws, _: &ToggleRightSide, window, cx| ws.option_l(window, cx)))
             .on_action(cx.listener(|ws, _: &FocusNext, window, cx| ws.focus_along(1, true, window, cx)))
             .on_action(cx.listener(|ws, _: &FocusUp, window, cx| ws.give_panel_keys(PanelKeys::Tabs, window, cx)))
             .on_action(cx.listener(|ws, _: &FocusDown, window, cx| {

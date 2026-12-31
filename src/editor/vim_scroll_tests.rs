@@ -491,3 +491,33 @@ fn a_full_page_with_ctrl_f_and_ctrl_b(cx: &mut TestAppContext) {
     assert!((scrolled(&ed, cx) - from).abs() < 45., "ctrl-b: back, {} from {from}", scrolled(&ed, cx));
     assert!(cell(&ed, cx).1 >= 0., "in view");
 }
+
+/// `L` with only the top of a code block in the window, its tools: the
+/// cursor goes to a row that's seen, never to the code's first line below
+/// the window.
+#[gpui::test]
+fn l_never_leaves_the_window_for_a_code_block(cx: &mut TestAppContext) {
+    let blocks = (1..=60)
+        .map(|i| {
+            let code = i % 2 == 0;
+            let mut b = Block::new(BlockId(i), if code { BlockKind::Code { lang: None } } else { BlockKind::Text });
+            b.text = RichText::plain(if code { "let a = 1;" } else { "A line." });
+            b
+        })
+        .collect();
+    let (ed, cx) = open_blocks(blocks, 1, cx);
+    for n in 0..60 {
+        ed.update(cx, |ed, cx| {
+            ed.list.scroll_by(px(3.));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        ed.update_in(cx, |ed, window, cx| ed.run_vim(VimKey::ch('L'), window, cx));
+        let (y, bottom) = ed.read_with(cx, |ed, _| {
+            let p = ed.core.sel.unwrap().caret;
+            (ed.text_cache.borrow().get(&p.block).expect("on screen").caret_position(p.offset, false).y, ed.list.viewport_bounds().bottom())
+        });
+        assert!(y < bottom, "{n}: the cursor at {y:?}, the window ends at {bottom:?}");
+        cx.run_until_parked();
+    }
+}

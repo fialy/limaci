@@ -8,7 +8,9 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// A test's turn at the app's one question (the bridge's tests park too).
 pub(crate) fn turn() -> std::sync::MutexGuard<'static, ()> {
     let g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    *pending() = None;
+    // One an earlier test left open goes without a word: its app is gone,
+    // and what waited for the answer with it.
+    std::mem::forget(pending().take());
     g
 }
 

@@ -1,7 +1,7 @@
 //! A page saved from claude.ai (an artifact: one HTML file with its own
 //! script), opened inside the app. The page is not trusted:
 //!
-//! - it loads itself and two font hosts, nothing else (`rules::CSP`,
+//! - it loads itself and our own fonts (`fonts`), nothing else (`rules::CSP`,
 //!   `rules::decide`), and what it stores is its own (`Saved`);
 //! - the one thing it can ask of the app is a question to Claude, which
 //!   the app puts to the person first (`Asker`).
@@ -14,6 +14,7 @@
 
 mod answer;
 mod asker;
+mod fonts;
 mod rules;
 mod saved;
 
@@ -23,6 +24,7 @@ mod dead_end;
 mod mac;
 
 pub use answer::value;
+pub use fonts::names as fonts;
 pub use asker::{Asker, Refusal, Step};
 #[cfg(target_os = "macos")]
 pub use dead_end::can_open;

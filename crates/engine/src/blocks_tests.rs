@@ -20,14 +20,14 @@ pub(crate) fn engine(name: &str) -> Engine {
 }
 
 /// A note from Markdown; its uid.
-fn note(e: &Engine, md: &str) -> String {
+pub(crate) fn note(e: &Engine, md: &str) -> String {
     let uid = e.create_note(None, "SYNC TEST blocks".into()).unwrap();
     e.set_markdown(uid.clone(), md.into()).unwrap();
     uid
 }
 
 /// The note's blocks as stored (ids, kinds, texts, depths, children).
-fn blocks(e: &Engine, uid: &str) -> Vec<Block> {
+pub(crate) fn blocks(e: &Engine, uid: &str) -> Vec<Block> {
     e.with(|s| Ok(s.lib.get(s.id(uid)?).unwrap().blocks.clone())).unwrap()
 }
 
@@ -40,7 +40,7 @@ pub(crate) fn texts(e: &Engine, uid: &str) -> Vec<String> {
 }
 
 /// Replace the note's blocks as the Mac might have made them.
-fn put(e: &Engine, uid: &str, bs: Vec<Block>) {
+pub(crate) fn put(e: &Engine, uid: &str, bs: Vec<Block>) {
     e.with(|s| {
         let id = s.id(uid)?;
         s.lib.get_mut(id).unwrap().blocks = bs;
@@ -50,7 +50,7 @@ fn put(e: &Engine, uid: &str, bs: Vec<Block>) {
     .unwrap();
 }
 
-fn block(id: u64, kind: BlockKind, text: &str, depth: u8) -> Block {
+pub(crate) fn block(id: u64, kind: BlockKind, text: &str, depth: u8) -> Block {
     let mut b = Block::new(BlockId(id), kind);
     b.text = RichText::plain(text);
     b.depth = depth;
@@ -59,12 +59,12 @@ fn block(id: u64, kind: BlockKind, text: &str, depth: u8) -> Block {
 
 /// Body changes waiting to go (edits to a note whose last change is still
 /// unsent go into that change, so `sent_all` first).
-fn body_changes(e: &Engine) -> i64 {
+pub(crate) fn body_changes(e: &Engine) -> i64 {
     e.with(|s| Ok(s.conn.query_row("SELECT count(*) FROM pending_changes WHERE kind = 'body' AND sent = 0", [], |r| r.get(0))?)).unwrap()
 }
 
 /// As if everything recorded so far had gone to the hub.
-fn sent_all(e: &Engine) {
+pub(crate) fn sent_all(e: &Engine) {
     e.with(|s| Ok(s.conn.execute("UPDATE pending_changes SET sent = 1, pushed = 1", []).map(|_| ())?)).unwrap();
 }
 
@@ -409,6 +409,38 @@ fn a_phone_block_edit_and_a_mac_edit_elsewhere_merge_without_conflict() {
     assert_eq!(texts(&phone, &uid), want);
     assert_eq!(mac.texts(&uid), want);
     assert_eq!(ids(&phone, &uid)[1], b2);
+}
+
+/// Emptied on the phone while the Mac changed its words, then Backspace
+/// once more: the line goes, the Mac's words stay, on both.
+#[test]
+fn a_block_emptied_over_a_macs_edit_keeps_the_macs_words() {
+    let want = ["p1", "↳ also edited on Mac: p2 Mac", "p3", "p4", "p5", "p6"];
+    // The formatted field's save, and the Markdown field's.
+    for rich in [true, false] {
+        let (phone, mac, pt, uid) = pair();
+        let [b1, b2, ..] = ids(&phone, &uid)[..] else { panic!() };
+        let base = phone.block_markdown(uid.clone(), b2).unwrap();
+        let mut x = phone.open_block_edit(uid.clone(), b2).unwrap();
+        mac.edit(&uid, 1, "p2 Mac");
+        mac.sync();
+        phone.sync_via(&pt, true, 800).unwrap();
+        assert_eq!(texts(&phone, &uid)[1], "p2 Mac");
+        let out = if rich {
+            x.replace(0, 2, "");
+            phone.save_block_edit(&mut x).unwrap()
+        } else {
+            phone.set_block_markdown(uid.clone(), b2, String::new(), Some(base)).unwrap()
+        };
+        assert_eq!((out.len(), out[0]), (2, b2), "rich {rich}");
+        assert_eq!(texts(&phone, &uid)[1..3], ["", want[1]], "rich {rich}");
+        assert_eq!(phone.backspace_at_start(uid.clone(), b2, false).unwrap(), BackspaceDone::Joined { into: b1 });
+        assert_eq!(texts(&phone, &uid), want, "rich {rich}");
+        phone.sync_via(&pt, true, 800).unwrap();
+        mac.sync();
+        assert_eq!(mac.texts(&uid), want, "rich {rich}");
+        assert_eq!(texts(&phone, &uid), want, "rich {rich}");
+    }
 }
 
 #[test]

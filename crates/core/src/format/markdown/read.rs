@@ -27,12 +27,17 @@
 //! escapes inside it, or take `[[a]](b)` for a link, so those spans are
 //! found in the source first and copied over whole.
 //!
+//! A link definition (`[1]: https://…`) that no link uses would show
+//! nowhere, and `[TODO]: revise` is one: it stays as the text it was
+//! written as (`unused_definitions`). One a link uses is that link.
+//!
 //! A block ending in ` ^anchor` (Obsidian's block id) gets that anchor;
 //! it isn't part of the text.
 
 use crate::{Align, Block, BlockId, BlockKind, Marks, RichText, Table, TableCell};
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
+use std::time::Instant;
 
 /// A recording's line in Markdown: a comment, so other apps show nothing.
 /// `\`, `>` and line breaks in the path are escaped, so it can't end the
@@ -87,6 +92,61 @@ fn unescaped(s: &str) -> Option<String> {
 
 pub fn from_markdown(src: &str) -> Vec<Block> {
     read(src, true).0
+}
+
+/// The most text and link addresses `from_markdown_within` copies into
+/// blocks. Far more than a real note's, but one long address repeated for
+/// every word of its link would fill the memory.
+const MAX_COPIED: usize = 64 * 1024 * 1024;
+
+/// How many lists and quotes inside each other `from_markdown_within`
+/// takes. The parser looks at every open one again for every line, which
+/// no time limit here can stop.
+const MAX_NESTED: usize = 200;
+
+/// At least as many as the lists and quotes open at once anywhere in
+/// `src`: no more than its markers, nor than a line's own markers and what
+/// its indent can continue (two columns each).
+fn most_nested(src: &str) -> usize {
+    let (mut markers, mut deepest) = (0usize, 0usize);
+    // A lone `\r` ends a line for the parser too.
+    for line in src.split(['\n', '\r']).filter(|l| !l.trim().is_empty()) {
+        let (mut here, mut spaces) = (0usize, 0usize);
+        let mut rest = line;
+        loop {
+            let after = rest.trim_start_matches([' ', '\t']);
+            spaces += rest[..rest.len() - after.len()].bytes().map(|b| if b == b'\t' { 4 } else { 1 }).sum::<usize>();
+            let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+            let next = match after.as_bytes().get(digits) {
+                Some(b'>') if digits == 0 => &after[1..],
+                Some(b'-' | b'+' | b'*') if digits == 0 => &after[1..],
+                Some(b'.' | b')') if (1..10).contains(&digits) => &after[digits + 1..],
+                _ => break,
+            };
+            if !after.starts_with('>') && !next.is_empty() && !next.starts_with([' ', '\t']) {
+                break;
+            }
+            here += 1;
+            rest = next;
+        }
+        markers += here;
+        deepest = deepest.max(here + spaces / 2);
+    }
+    deepest.min(markers)
+}
+
+/// `from_markdown` for a note from someone else: `None` if it isn't read
+/// by `until`, is nested absurdly deep, or would come out far bigger than
+/// it is.
+pub fn from_markdown_within(src: &str, until: Instant) -> Option<Vec<Block>> {
+    if most_nested(src) > MAX_NESTED {
+        return None;
+    }
+    read_within(src, true, MAX_COPIED, Some(until)).map(|(blocks, _)| blocks)
+}
+
+fn late(until: Option<Instant>) -> bool {
+    until.is_some_and(|t| Instant::now() >= t)
 }
 
 /// What `read_inline` made of a block's text.
@@ -149,6 +209,11 @@ pub fn read_inline(text: &str) -> InlineRead {
 /// `wiki`: `[[…]]` becomes note links and ` ^id` blocks' anchors;
 /// otherwise both stay text.
 fn read(src: &str, wiki: bool) -> (Vec<Block>, usize) {
+    read_within(src, wiki, usize::MAX, None).unwrap_or_default()
+}
+
+/// `read`, given up (`None`) past `until` or once `room` bytes are copied.
+fn read_within(src: &str, wiki: bool, room: usize, until: Option<Instant>) -> Option<(Vec<Block>, usize)> {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_TASKLISTS);
@@ -159,12 +224,19 @@ fn read(src: &str, wiki: bool) -> (Vec<Block>, usize) {
         .into_offset_iter()
         .filter_map(|(ev, r)| matches!(ev, Event::Code(_)).then_some(r))
         .collect();
-    let spans = obsidian_spans(src)
-        .into_iter()
-        .filter(|s| !code.iter().any(|c| (c.contains(&s.start) || c.contains(&(s.end - 1))) && !(c.start <= s.start && s.end <= c.end)))
-        .collect();
+    let mut spans = Vec::new();
+    for s in obsidian_spans_within(src, until)? {
+        if late(until) {
+            return None;
+        }
+        if !code.iter().any(|c| (c.contains(&s.start) || c.contains(&(s.end - 1))) && !(c.start <= s.start && s.end <= c.end)) {
+            spans.push(s);
+        }
+    }
+    let definitions = unused_definitions(src, opts, &spans, until)?;
     let mut r = Reader {
         src,
+        definitions: definitions.into_iter().peekable(),
         spans,
         span_done: Vec::new(),
         out: Vec::new(),
@@ -183,13 +255,120 @@ fn read(src: &str, wiki: bool) -> (Vec<Block>, usize) {
         joined: 0,
         wiki,
         block_escaped: Vec::new(),
+        room,
+        until,
     };
     r.span_done = vec![false; r.spans.len()];
     for (ev, range) in Parser::new_ext(src, opts).into_offset_iter() {
+        // What stands before this event, and nothing said so.
+        let at = if matches!(ev, Event::End(_)) { range.end } else { range.start };
+        while let Some(d) = r.definitions.next_if(|d| d.start < at) {
+            r.definition(d);
+        }
         r.event(ev, range);
+        if r.stopped() {
+            return None;
+        }
+    }
+    while let Some(d) = r.definitions.next() {
+        r.definition(d);
     }
     r.flush();
-    (r.out, r.joined)
+    Some((r.out, r.joined))
+}
+
+/// Where in `src` a link definition stands that no link takes its address
+/// from: its label isn't used, or an earlier one has the same label. The
+/// parser says nothing about either. (A picture by reference stays as it
+/// was written, so it doesn't use one; nor does a link in an Obsidian
+/// span.)
+fn unused_definitions(src: &str, opts: Options, spans: &[Range<usize>], until: Option<Instant>) -> Option<Vec<Range<usize>>> {
+    if !src.contains("]:") {
+        return Some(Vec::new());
+    }
+    let parser = Parser::new_ext(src, opts);
+    let mut defs: Vec<Range<usize>> = parser.reference_definitions().iter().map(|(_, d)| d.span.clone()).collect();
+    defs.sort_by_key(|r| r.start);
+    // Every place some event stands for, in order: all but the lists,
+    // items and quotes a definition can be in. (A tight item's text is in
+    // no paragraph: what's in it counts, links and marks too.)
+    let (mut shown, mut used): (Vec<Range<usize>>, Vec<String>) = Default::default();
+    let mut picture = 0usize;
+    for (ev, range) in parser.into_offset_iter() {
+        if late(until) {
+            return None;
+        }
+        match &ev {
+            Event::Start(Tag::Link { link_type: LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut, id, .. })
+                if picture == 0 && !spans.iter().any(|s| s.contains(&range.start)) =>
+            {
+                used.push(id.to_string());
+            }
+            Event::Start(Tag::Image { .. }) => picture += 1,
+            Event::End(TagEnd::Image) => picture = picture.saturating_sub(1),
+            _ => {}
+        }
+        if !matches!(ev, Event::End(_) | Event::Start(Tag::List(_) | Tag::Item | Tag::BlockQuote(_))) {
+            shown.push(range);
+        }
+    }
+    let parser = Parser::new_ext(src, opts);
+    let used: std::collections::HashSet<usize> = used.iter().filter_map(|id| parser.reference_definitions().get(id)).map(|d| d.span.start).collect();
+    shown.sort_by_key(|r| r.start);
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let (mut line, mut next, mut covered, mut past) = (0, 0, 0, 0);
+    // The last of `out` is one whose label an earlier one has. The parser
+    // doesn't say where it ends: its lines go on while nothing shows them.
+    let mut again = false;
+    for l in src.split_inclusive(['\n', '\r']) {
+        if late(until) {
+            return None;
+        }
+        let start = line + (l.len() - l.trim_start_matches(|c: char| c.is_ascii_digit() || " \t>*+-.)".contains(c)).len());
+        line += l.len();
+        while next < shown.len() && shown[next].start <= start {
+            covered = covered.max(shown[next].end);
+            next += 1;
+        }
+        let text = src[start..line].trim_end();
+        // (The `\n` of a `\r\n` is a line of its own here.)
+        if text.is_empty() && l == "\n" && line >= 2 && src.as_bytes()[line - 2] == b'\r' {
+            continue;
+        }
+        // An address of only digits or marks isn't a list's empty item.
+        let bare = l.trim().trim_start_matches(['>', ' ', '\t']);
+        let marker = matches!(bare, "-" | "*" | "+") || bare.strip_suffix(['.', ')']).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if again && text.is_empty() && !bare.is_empty() && !marker && start >= covered {
+            if let Some(d) = out.last_mut() {
+                d.end = line - l.len() + l.trim_end().len();
+            }
+            continue;
+        }
+        if start < covered || start < past || text.is_empty() {
+            again = false;
+            continue;
+        }
+        if !text.starts_with('[') {
+            if again && let Some(d) = out.last_mut() {
+                d.end = start + text.len();
+            }
+            continue;
+        }
+        again = false;
+        match defs.binary_search_by_key(&start, |r| r.start) {
+            Ok(i) => {
+                past = defs[i].end;
+                if !used.contains(&start) {
+                    out.push(start..start + src[start..past].trim_end().len());
+                }
+            }
+            Err(_) => {
+                out.push(start..start + text.len());
+                again = true;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// An inline mark on the stack while its span is open.
@@ -232,6 +411,8 @@ struct Reader<'a> {
     /// Obsidian spans in the source, each copied as written.
     spans: Vec<Range<usize>>,
     span_done: Vec<bool>,
+    /// `unused_definitions` not come to yet.
+    definitions: std::iter::Peekable<std::vec::IntoIter<Range<usize>>>,
     out: Vec<Block>,
     next_id: u64,
     marks: Vec<Mark>,
@@ -257,9 +438,16 @@ struct Reader<'a> {
     wiki: bool,
     /// `Pending::escaped` of the block `push_block` is emitting.
     block_escaped: Vec<usize>,
+    /// How much more may be copied, and until when (`read_within`).
+    room: usize,
+    until: Option<Instant>,
 }
 
 impl<'a> Reader<'a> {
+    fn stopped(&self) -> bool {
+        self.room == 0 || late(self.until)
+    }
+
     fn push_block(&mut self, kind: BlockKind, depth: u8, text: RichText) {
         let mut b = Block::new(BlockId(self.next_id), kind);
         self.next_id += 1;
@@ -352,6 +540,7 @@ impl<'a> Reader<'a> {
     }
 
     fn push_text(&mut self, s: &str, marks: Marks) {
+        self.room = self.room.saturating_sub(s.len() + marks.link.as_ref().map_or(0, String::len));
         self.sink().push(s, marks);
     }
 
@@ -377,7 +566,7 @@ impl<'a> Reader<'a> {
         // Text as written (no escapes or entities in it): split at spans.
         if t.len() == r.len() && self.src.get(r.clone()) == Some(t) {
             let mut at = r.start;
-            while at < r.end {
+            while at < r.end && !self.stopped() {
                 match self.spans.iter().position(|s| s.start <= at && at < s.end) {
                     Some(i) => {
                         let end = self.spans[i].end.min(r.end);
@@ -543,6 +732,18 @@ impl<'a> Reader<'a> {
                 self.push_text(&s, m);
             }
         }
+    }
+
+    /// A definition nothing uses, as the paragraph it reads as.
+    fn definition(&mut self, r: Range<usize>) {
+        // Its later lines (an address or a title of its own line) without
+        // their indent and a quote's `>`, as any paragraph's.
+        let quoted = self.quote.is_some();
+        let text: Vec<&str> = self.src[r].lines().map(|l| l.trim_start_matches(|c| c == ' ' || c == '\t' || quoted && c == '>')).collect();
+        let text = text.join("\n");
+        self.start(Tag::Paragraph, 0..0);
+        self.push_text(&text, Marks::default());
+        self.end(TagEnd::Paragraph);
     }
 
     /// A line of text into the quote, on a line of its own.
@@ -781,9 +982,11 @@ impl<'a> Reader<'a> {
 /// `![alt](src)` must have to be a picture.
 const PICTURE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
+/// A file's own name may have `?` or `#` in it ("Why?.png"); in an address
+/// they end the name ("a.png?w=20").
 fn has_picture_ext(name: &str) -> bool {
-    let name = name.split(['?', '#']).next().unwrap_or(name);
-    name.rsplit_once('.').is_some_and(|(_, e)| PICTURE_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+    let ends = |n: &str| n.rsplit_once('.').is_some_and(|(_, e)| PICTURE_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)));
+    ends(name) || name.split(['?', '#']).next().is_some_and(ends)
 }
 
 /// The Image block a paragraph stands for, if its text is only one image
@@ -872,11 +1075,19 @@ fn split_alt(rest: &str) -> Option<(String, &str)> {
 /// for an embed) and `==…==`. Spans inside code are found too, but only
 /// plain text events ever use them, so code stays code.
 pub(super) fn obsidian_spans(src: &str) -> Vec<Range<usize>> {
+    obsidian_spans_within(src, None).unwrap_or_default()
+}
+
+/// `obsidian_spans`, given up (`None`) past `until`.
+fn obsidian_spans_within(src: &str, until: Option<Instant>) -> Option<Vec<Range<usize>>> {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i + 1 < b.len() {
         if b[i] == b'[' && b[i + 1] == b'[' {
+            if late(until) {
+                return None;
+            }
             // Not when another `[[` comes first: this one is a lone `[[`
             // ("type [[ and…"), and the later one gets its own chance.
             if let Some(len) = src[i + 2..].find("]]")
@@ -904,7 +1115,7 @@ pub(super) fn obsidian_spans(src: &str) -> Vec<Range<usize>> {
         }
         i += 1;
     }
-    out
+    Some(out)
 }
 
 /// `<br>`, `<br/>`, `<br />`, any case.

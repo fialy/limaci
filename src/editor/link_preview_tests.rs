@@ -245,6 +245,11 @@ fn vim_k_opens_it_and_j_k_scroll_it(cx: &mut TestAppContext) {
         ed.focus.focus(window, cx);
     });
     cx.run_until_parked();
+    // After Space, K only ends the leader's sequence.
+    cx.simulate_keystrokes("space shift-k");
+    cx.run_until_parked();
+    assert!(panel(cx).is_none());
+    assert!(ed.read_with(cx, |ed, _| ed.vim.leader_typed().is_none()));
     cx.simulate_keystrokes("shift-k");
     cx.run_until_parked();
     assert!(panel(cx).is_some(), "K opens it, no delay");

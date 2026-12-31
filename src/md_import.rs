@@ -278,6 +278,7 @@ impl Workspace {
     fn add_imported(&mut self, parent: Option<DocId>, mut r: Read, cx: &mut Context<Self>) {
         let parent = parent.filter(|&p| self.lib(cx).contains(p));
         let notes = std::mem::take(&mut r.notes);
+        self.take_given_titles(cx);
         let ids = self.shared.update(cx, |sh, cx| {
             cx.notify();
             let mut ids = Vec::new();

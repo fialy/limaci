@@ -6,7 +6,7 @@ use crate::Video;
 /// page's address (the Referer), or the player refuses with error 153
 /// (developers.google.com/youtube/terms/required-minimum-functionality).
 /// Nothing is ever loaded from it.
-pub(crate) const ORIGIN: &str = "https://io.github.fialy.robora";
+pub(crate) const ORIGIN: &str = "https://com.limaci.mac";
 
 /// The page's own address, as WebKit writes it.
 pub(crate) fn address() -> String {
@@ -92,7 +92,7 @@ mod tests {
     fn the_page_names_the_video_the_time_and_the_app() {
         let h = html(&crate::youtube("https://youtu.be/M7lc1UVf-VE?t=1m5s").unwrap());
         assert!(h.contains("videoId: 'M7lc1UVf-VE'") && h.contains("start: 65,"));
-        assert!(h.contains("origin: 'https://io.github.fialy.robora'"));
+        assert!(h.contains("origin: 'https://com.limaci.mac'"));
         assert!(h.contains(r#"href="https://www.youtube.com/watch?v=M7lc1UVf-VE&amp;t=65s""#));
         for left in ["{id}", "{start}", "{origin}", "{watch}"] {
             assert!(!h.contains(left), "{left} was filled in");
@@ -103,7 +103,7 @@ mod tests {
     fn only_the_page_and_the_players_frames_load_here() {
         use {By::*, Frame::*, Go::*};
         for (url, frame, by, go) in [
-            ("https://io.github.fialy.robora/", Main, Other, Here),
+            ("https://com.limaci.mac/", Main, Other, Here),
             ("https://www.youtube.com/embed/M7lc1UVf-VE", Inner, Other, Here),
             ("about:blank", Inner, Other, Here),
             // A click leaves for the browser, from any frame.
@@ -114,8 +114,8 @@ mod tests {
             // The page can't be taken elsewhere, reloaded from the web, or
             // open anything but the web.
             ("https://example.com/", Main, Other, Nowhere),
-            ("https://io.github.fialy.robora/", Main, Page, Nowhere),
-            ("https://io.github.fialy.robora.evil.example/", Main, Other, Nowhere),
+            ("https://com.limaci.mac/", Main, Page, Nowhere),
+            ("https://com.limaci.mac.evil.example/", Main, Other, Nowhere),
             ("file:///etc/passwd", Main, Other, Nowhere),
             ("file:///etc/passwd", Inner, Other, Nowhere),
             ("http://example.com/", Inner, Other, Nowhere),

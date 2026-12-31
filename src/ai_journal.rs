@@ -5,10 +5,10 @@
 //! three-way merge (base: the AI's after, ours: now, theirs: before), so
 //! what you or another device wrote since is never dropped.
 //!
-//! In memory only, the last 200 actions, app-wide (one AI chat for the
-//! app). The AI panel's activity list (`ai_activity`) is built from it,
-//! so the list and undo can't disagree: each entry says what the AI did
-//! in plain words, when, and whether it's undone. Refusals and questions
+//! The last 200 actions, app-wide (one AI chat for the app). What a turn
+//! did (`step_pill`) and the changes from other apps (`ai_activity`) take
+//! their Undo from it, so what's shown and undo can't disagree: each entry
+//! says what the AI did in plain words, when, and whether it's undone. Refusals and questions
 //! you kept are entries too, with nothing to undo.
 
 use learning_skills_core::{BlockId, DocId, Document, Library};
@@ -23,6 +23,46 @@ pub struct Touched {
     pub after: Option<Document>,
     pub place_before: Option<Place>,
     pub place_after: Option<Place>,
+}
+
+/// One note as an Undo changed it, for Redo: `note.before` is the note just
+/// before that Undo, `note.after` just after it (`None`: the Undo removed
+/// it, and Redo takes it back out of Deleted Notes).
+#[derive(Clone, Debug)]
+pub struct Redo {
+    /// The note's own name in every app; `note.id` is this Mac's, and may
+    /// be another once it's back.
+    pub uid: String,
+    pub note: Touched,
+    /// The uids of the notes it's under in `note.place_before` and
+    /// `note.place_after`: their ids too may be others by then.
+    pub under: [Option<String>; 2],
+    /// For one the Undo removed: that delete's own clock, read once it's
+    /// saved. Deleted again since, by the person, it isn't Redo's to bring
+    /// back.
+    pub gone: Option<String>,
+}
+
+impl Redo {
+    /// The Undo put it back in its place, or took it away.
+    fn moved(&self) -> bool {
+        self.note.after.is_none() || self.note.place_before != self.note.place_after
+    }
+
+    /// Whether it can be made again now: the note and the one it goes
+    /// under are here, or the note can come out of Deleted Notes.
+    fn can(&self, conn: &rusqlite::Connection) -> bool {
+        let there = self.note.after.is_some() && crate::trash_ui::is_here(conn, &self.uid);
+        let above = !self.moved() || self.under[0].as_ref().is_none_or(|u| crate::trash_ui::is_here(conn, u));
+        above && (there || self.note.after.is_none() && crate::trash_ui::can_come_back(conn, &self.uid, self.gone.as_deref()))
+    }
+
+    /// The note with the ids it and the notes it's under have now (`ids`,
+    /// by uid). `None`: it isn't here.
+    fn now(&self, ids: &std::collections::HashMap<String, DocId>) -> Option<Touched> {
+        let place = |p: Option<Place>, i: usize| p.map(|(parent, at)| (parent.map(|old| self.under[i].as_ref().and_then(|u| ids.get(u)).copied().unwrap_or(old)), at));
+        Some(Touched { id: *ids.get(&self.uid)?, place_before: place(self.note.place_before, 0), place_after: place(self.note.place_after, 1), ..self.note.clone() })
+    }
 }
 
 /// A note's parent (none: at the top) and its index among its siblings.
@@ -56,6 +96,8 @@ pub struct Entry {
     /// What that undo couldn't simply put back, said on its line
     /// (`undo_line`): nothing is merged or left silently.
     pub outcome: Option<String>,
+    /// Undone here: what that Undo changed, in its order. Empty: no Redo.
+    pub redo: Vec<Redo>,
     /// The chat turn it was made in (`begin_turn`), if one was running:
     /// "Undo this turn" undoes them together.
     pub turn: Option<u64>,
@@ -125,11 +167,13 @@ fn next_id() -> u64 {
 impl Entry {
     /// A refusal or a question you kept: listed, nothing to undo.
     pub fn note(what: impl Into<String>) -> Entry {
-        Entry { id: next_id(), what: what.into(), at: crate::persistence::now(), notes: Vec::new(), undone: false, outcome: None, turn: this_turn() }
+        Entry { id: next_id(), what: what.into(), at: crate::persistence::now(), notes: Vec::new(), undone: false, outcome: None, redo: Vec::new(), turn: this_turn() }
     }
 
+    /// Not a delete: that note is in Deleted Notes, and comes back from
+    /// there.
     pub fn can_undo(&self) -> bool {
-        !self.notes.is_empty()
+        self.notes.iter().any(|t| t.after.is_some())
     }
 
     /// Undone: from the list or the panel, or by hand (⌘Z in the note):
@@ -142,6 +186,34 @@ impl Entry {
                     None => !lib.contains(t.id),
                     Some(b) => lib.get(t.id).is_some_and(|d| d.blocks == b.blocks && d.title == b.title) && place_of(lib, t.id) == t.place_before,
                 }))
+    }
+
+    /// Undone here, with what Redo needs: it can be redone, now or once
+    /// the changes before it are.
+    pub fn may_redo(&self) -> bool {
+        self.undone && !self.redo.is_empty()
+    }
+
+    /// Undone here, and every note its Undo changed is there to change
+    /// again: in the library, or able to come back out of Deleted Notes;
+    /// and so is the note it goes under.
+    pub fn can_redo(&self) -> bool {
+        let mut can = false;
+        if self.may_redo() {
+            crate::persistence::with_conn(|c| can = self.redo.iter().all(|r| r.can(c)));
+        }
+        can
+    }
+
+    /// Its `outcome`, if it's of how the change is now: an Undo's while
+    /// it's undone, a Redo's while it isn't.
+    pub fn said(&self, undone: bool) -> Option<String> {
+        self.outcome.clone().filter(|o| undone != o.starts_with(REDONE))
+    }
+
+    /// Its copies of notes, Redo's too.
+    pub fn copies_mut(&mut self) -> impl Iterator<Item = &mut Touched> {
+        self.notes.iter_mut().chain(self.redo.iter_mut().map(|r| &mut r.note))
     }
 
     /// The blocks of note `id` the AI added or changed (top level), for
@@ -228,6 +300,18 @@ pub fn describe(lib: &Library, notes: &[Touched]) -> String {
 /// both changed), "Undone, except “T”, which you changed since". `None`
 /// when it all went back.
 pub fn undo_line(lib: &Library, u: &Undone) -> Option<String> {
+    line_of(lib, u, "Undone")
+}
+
+/// The same of a Redo: "Redone; both versions kept in “T”".
+pub fn redo_line(lib: &Library, u: &Undone) -> Option<String> {
+    line_of(lib, u, REDONE)
+}
+
+/// How a Redo's line starts.
+pub const REDONE: &str = "Redone";
+
+fn line_of(lib: &Library, u: &Undone, did: &str) -> Option<String> {
     let names = |ids: &mut dyn Iterator<Item = DocId>| {
         let mut seen: Vec<DocId> = Vec::new();
         for id in ids {
@@ -248,7 +332,7 @@ pub fn undo_line(lib: &Library, u: &Undone) -> Option<String> {
         return None;
     }
     let joined = parts.join("; ");
-    Some(if u.twins.is_empty() { format!("Undone, {joined}") } else { format!("Undone; {joined}") })
+    Some(if u.twins.is_empty() { format!("{did}, {joined}") } else { format!("{did}; {joined}") })
 }
 
 /// "14:05", local time.
@@ -295,7 +379,7 @@ impl Snapshot {
                 notes.push(Touched { id, before: None, after: lib.get(id).cloned(), place_before: None, place_after: place_of(lib, id) });
             }
         }
-        (!notes.is_empty()).then(|| Entry { id: next_id(), what: describe(lib, &notes), at: crate::persistence::now(), notes, undone: false, outcome: None, turn: this_turn() })
+        (!notes.is_empty()).then(|| Entry { id: next_id(), what: describe(lib, &notes), at: crate::persistence::now(), notes, undone: false, outcome: None, redo: Vec::new(), turn: this_turn() })
     }
 }
 
@@ -342,6 +426,11 @@ pub fn undo_in(lib: &mut Library, e: &Entry) -> Undone {
                 }
                 if now.title == after.title {
                     doc.title = before.title.clone();
+                    // No title again: one given elsewhere since wins over
+                    // that, as over a title made from the words.
+                    if before.title.text.is_empty() {
+                        lib.set_automatic_title(t.id, now.title.text.as_str());
+                    }
                 } else if before.title != after.title {
                     out.kept.push(t.id);
                 }
@@ -372,6 +461,79 @@ pub fn undo_in(lib: &mut Library, e: &Entry) -> Undone {
     out
 }
 
+/// Undo `e` (`undo_in`, note by note), and what that changed, for Redo.
+/// `uids`: the notes' uids now, those above them too. A note without one can't be named later:
+/// then there's no Redo for any of it, never one for a part.
+pub fn undo_keeping(lib: &mut Library, e: &Entry, uids: &std::collections::HashMap<DocId, String>) -> (Undone, Vec<Redo>) {
+    let mut out = Undone::default();
+    let mut redo = Vec::new();
+    let mut whole = true;
+    for t in &e.notes {
+        let was = (lib.get(t.id).cloned(), place_of(lib, t.id));
+        let one = undo_in(lib, &Entry { notes: vec![t.clone()], redo: Vec::new(), ..e.clone() });
+        let now = (lib.get(t.id).cloned(), place_of(lib, t.id));
+        let same = match (&was.0, &now.0) {
+            (Some(a), Some(b)) => a.blocks == b.blocks && a.title == b.title && was.1 == now.1,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same {
+            let above = |p: Option<Place>| p.and_then(|p| p.0);
+            let under = [above(was.1), above(now.1)].map(|p| p.map(|p| uids.get(&p).cloned()));
+            match uids.get(&t.id) {
+                Some(uid) if !under.contains(&Some(None)) => redo.push(Redo {
+                    uid: uid.clone(),
+                    note: Touched { id: t.id, before: was.0, after: now.0, place_before: was.1, place_after: now.1 },
+                    under: under.map(Option::flatten),
+                    gone: None,
+                }),
+                _ => whole = false,
+            }
+        }
+        out.restored.extend(one.restored);
+        out.removed.extend(one.removed);
+        out.kept.extend(one.kept);
+        out.twins.extend(one.twins);
+    }
+    if !whole {
+        redo.clear();
+    }
+    (out, redo)
+}
+
+/// Redo `e`: what its Undo did, taken back the way an Undo takes back the
+/// AI's change (`undo_in`; base: just after that Undo, ours: now, theirs:
+/// just before it), the last note first. What was written since is never
+/// dropped. `ids`: every note's id now, by uid; the notes it removed are
+/// back already (`Workspace::redo_ai_entry`).
+pub fn redo_in(lib: &mut Library, e: &Entry, ids: &std::collections::HashMap<String, DocId>) -> Undone {
+    let notes = e.redo.iter().rev().filter(|r| r.note.after.is_some()).filter_map(|r| r.now(ids)).collect();
+    undo_in(lib, &Entry { notes, redo: Vec::new(), ..e.clone() })
+}
+
+/// Note `uid` is back with the id `new`: every copy of it in the list and
+/// in the file is that note's again. `entry`, `old`: the entry being
+/// redone and the id it has there.
+pub fn renumber(entry: u64, uid: &str, old: DocId, new: DocId) {
+    if old == new {
+        return;
+    }
+    let mut at = vec![(entry, old)];
+    if let Some(p) = file_on().then(crate::ai_undo_file::path).filter(|p| p.exists()) {
+        match crate::ai_undo_file::open_at(&p).and_then(|f| crate::ai_undo_file::renumber_in(&f, uid, new)) {
+            Ok(more) => at.extend(more),
+            Err(e) => eprintln!("learning-skills-app: the AI's Undo list couldn't be saved: {e}"),
+        }
+    }
+    for e in &mut journal().entries {
+        for t in e.notes.iter_mut().filter(|t| at.contains(&(e.id, t.id))) {
+            t.id = new;
+        }
+        for r in e.redo.iter_mut().filter(|r| r.uid == uid) {
+            r.note.id = new;
+        }
+    }
+}
+
 /// The last 200 actions, newest last.
 #[derive(Default)]
 pub struct Journal {
@@ -395,6 +557,7 @@ impl Journal {
     }
 
     /// Turn `turn`'s entries that can still be undone, newest first.
+    #[cfg(test)]
     pub fn turn_to_undo(&self, turn: u64, lib: &Library) -> Vec<u64> {
         self.entries.iter().rev().filter(|e| e.turn == Some(turn) && e.can_undo() && !e.is_undone(lib)).map(|e| e.id).collect()
     }
@@ -410,10 +573,31 @@ impl Journal {
         Some(e.clone())
     }
 
-    /// What undoing entry `id` left (`undo_line`), for its line.
-    pub fn set_outcome(&mut self, id: u64, outcome: Option<String>) {
+    /// What undoing entry `id` left (`undo_line`), for its line, and what
+    /// Redo needs.
+    pub fn set_undone(&mut self, id: u64, outcome: Option<String>, redo: Vec<Redo>) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
-            e.outcome = outcome;
+            (e.outcome, e.redo) = (outcome, redo);
+        }
+    }
+
+    /// Entry `id` is redone: it can be undone again. `ids`: as for
+    /// `redo_in`; its places name the notes above by the ids they have now.
+    pub fn set_redone(&mut self, id: u64, outcome: Option<String>, ids: &std::collections::HashMap<String, DocId>) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
+            for r in &e.redo {
+                let Some(now) = r.now(ids) else { continue };
+                let above = |p: Option<Place>| p.and_then(|p| p.0);
+                let pairs = [(above(r.note.place_before), above(now.place_before)), (above(r.note.place_after), above(now.place_after))];
+                for t in e.notes.iter_mut().filter(|t| t.id == now.id) {
+                    for (parent, _) in t.place_before.iter_mut().chain(&mut t.place_after) {
+                        if let Some(p) = pairs.iter().find(|p| p.0 == *parent) {
+                            *parent = p.1;
+                        }
+                    }
+                }
+            }
+            (e.undone, e.outcome, e.redo) = (false, outcome, Vec::new());
         }
     }
 }
@@ -422,6 +606,13 @@ static JOURNAL: std::sync::Mutex<Journal> = std::sync::Mutex::new(Journal { entr
 
 pub fn journal() -> std::sync::MutexGuard<'static, Journal> {
     JOURNAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The AI put `url` into a note, by the actions still in the list: it's
+/// in a note after one and wasn't there before.
+pub fn wrote_link(url: &str) -> bool {
+    let has = |d: Option<&Document>| d.is_some_and(|d| learning_skills_core::links::has_address(&d.blocks, url));
+    journal().entries.iter().flat_map(|e| &e.notes).any(|t| has(t.after.as_ref()) && !has(t.before.as_ref()))
 }
 
 // Kept across a quit or a crash (`ai_undo_file`, ai-undo-survives-
@@ -435,7 +626,7 @@ static FILE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// Whether `ai-undo.db` is there to write: in the app, unless a newer
 /// version's; in a test, only with a data folder of its own (never the
 /// app's real one).
-fn file_on() -> bool {
+pub(crate) fn file_on() -> bool {
     let mine = !FILE_OFF.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
     let mine = mine && crate::persistence::has_test_dir();
@@ -451,23 +642,58 @@ pub fn keep(e: Entry, saved: bool) {
     journal().push(e);
 }
 
-/// Entry `id`'s undone and outcome, as they are now in the list, into
-/// the file.
-pub fn keep_state(id: u64) {
+/// Entry `id`'s undone, outcome and Redo, as they are now in the list,
+/// into the file. `false`: they couldn't be written.
+#[must_use]
+pub fn keep_state(id: u64) -> bool {
+    know_deletes(id);
     if !file_on() {
-        return;
+        return true;
     }
-    let Some((undone, outcome)) = journal().entries.iter().find(|e| e.id == id).map(|e| (e.undone, e.outcome.clone())) else { return };
+    let Some(e) = journal().entries.iter().find(|e| e.id == id).cloned() else { return true };
     let p = crate::ai_undo_file::path();
-    if let Err(e) = crate::ai_undo_file::open_at(&p).and_then(|f| crate::ai_undo_file::set_state_in(&f, id, undone, outcome.as_deref())) {
+    let done = crate::ai_undo_file::open_at(&p).and_then(|f| crate::ai_undo_file::set_state_in(&f, &e, crate::persistence::now()));
+    if let Err(e) = &done {
         eprintln!("learning-skills-app: the AI's Undo list couldn't be saved: {e}");
+    }
+    done.is_ok()
+}
+
+/// The notes entry `id`'s Undo removed are deleted in the library now:
+/// each with that delete's clock (`Redo::gone`).
+fn know_deletes(id: u64) {
+    let new = |r: &Redo| r.note.after.is_none() && r.gone.is_none();
+    let mut j = journal();
+    let Some(e) = j.entries.iter_mut().find(|e| e.id == id).filter(|e| e.redo.iter().any(new)) else { return };
+    // (Its own connection: a save may just be ending on the usual one.)
+    let Ok(conn) = crate::persistence::open() else { return };
+    for r in e.redo.iter_mut().filter(|r| new(r)) {
+        r.gone = learning_skills_store::trash::deleted_at(&conn, &r.uid).ok().flatten();
+    }
+}
+
+thread_local! {
+    /// Entries undone or redone while the notes couldn't be saved.
+    static UNSAVED: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Entry `id` was undone or redone, but the notes couldn't be saved: the
+/// file keeps what the saved notes have, until a save works.
+pub fn keep_state_later(id: u64) {
+    UNSAVED.with(|u| u.borrow_mut().push(id));
+}
+
+/// The notes are saved, all of them (`persistence::saved_ok`).
+pub fn notes_saved() {
+    for id in UNSAVED.with(|u| std::mem::take(&mut *u.borrow_mut())) {
+        let _ = keep_state(id);
     }
 }
 
 /// The entries that touched note `note`, written again (their copies of
 /// it changed: a recording that ended, `recording`).
 pub fn keep_touching(note: DocId) {
-    let entries: Vec<Entry> = journal().entries.iter().filter(|e| e.notes.iter().any(|t| t.id == note)).cloned().collect();
+    let entries: Vec<Entry> = journal().entries.iter().filter(|e| e.notes.iter().chain(e.redo.iter().map(|r| &r.note)).any(|t| t.id == note)).cloned().collect();
     for e in &entries {
         write_through(e);
     }
@@ -537,6 +763,8 @@ pub fn take_load_notice() -> Option<String> {
 /// text leaves the file and the list, and the entries that touched them
 /// say so and can't be undone for them.
 pub fn forget_for_good(uids: &[String], ids: &[DocId]) {
+    crate::waiting::forget_notes_of(uids);
+    crate::waiting::forget_asides();
     let mut gone: Vec<(u64, DocId)> = Vec::new();
     if let Some(p) = file_on().then(crate::ai_undo_file::path).filter(|p| p.exists()) {
         match crate::ai_undo_file::open_at(&p).and_then(|f| crate::ai_undo_file::strip_in(&f, uids)) {
@@ -548,6 +776,7 @@ pub fn forget_for_good(uids: &[String], ids: &[DocId]) {
     for e in &mut j.entries {
         let before = e.notes.len();
         e.notes.retain(|t| !ids.contains(&t.id) && !gone.contains(&(e.id, t.id)));
+        e.redo.retain(|r| !uids.contains(&r.uid) && !(uids.is_empty() && ids.contains(&r.note.id)));
         if e.notes.len() != before {
             e.what = crate::ai_undo_file::gone_words(&e.what, e.notes.is_empty());
         }
@@ -570,6 +799,7 @@ pub fn after_pulled_deletes(gone: &[DocId]) {
         }
     }
     forget_for_good(&uids, gone);
+    crate::waiting::forget_missing_notes();
 }
 
 /// Notes in `before` that `after` hasn't.

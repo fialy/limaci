@@ -127,21 +127,40 @@ pub(crate) fn map_err(e: ureq::Error) -> TransportError {
     }
 }
 
+/// Why a step of a library's move failed: the server's no, by its word, or
+/// anything else.
+#[cfg(feature = "server")]
+pub(crate) enum ImportError {
+    Refused { code: String, message: String },
+    Transport(TransportError),
+}
+
+/// Said when an account's devices are all in use and one more signs in.
+pub const TOO_MANY_DEVICES: &str = "This account already has as many devices as its plan allows. Sign one out first, on another device or on the account website, then try again.";
+
 /// An error answer (`{error, message}`) as a `TransportError`. Protocol
 /// 2's refusals (`401 signed_out`, `402 over_plan`, `409 moved`) are told
 /// apart by their `error`; the Mac's hub sends none of them.
-fn status_error(code: u16, body: &Value, retry: Option<Duration>) -> TransportError {
+pub(crate) fn status_error(code: u16, body: &Value, retry: Option<Duration>) -> TransportError {
     let field = |k: &str| body.get(k).and_then(Value::as_str);
     let msg = field("message").map_or_else(|| format!("HTTP {code}"), str::to_string);
     match (code, field("error")) {
         (401, Some("signed_out")) => TransportError::SignedOut,
         (403, Some("closed_beta")) => TransportError::Permanent(msg),
         (401 | 403, _) => TransportError::Unauthorized,
+        // A new sign-in with every device of the plan in use: known by the
+        // answer's `limit`, never by its words. Not `OverPlan`, which says
+        // that there's no room for notes and files.
+        (402, _) if field("limit") == Some("devices") => TransportError::Permanent(TOO_MANY_DEVICES.into()),
         (402, _) => TransportError::OverPlan(msg),
         (409, Some("moved")) => match field("to") {
             Some(to) if !to.is_empty() => TransportError::Moved(to.to_string()),
             _ => TransportError::Permanent("the library moved, but the answer didn't say where".into()),
         },
+        (409, Some("went_back")) => TransportError::WentBack,
+        (409, Some("clock_ahead" | "bad_clock")) => {
+            learning_skills_sync::ClockRefusal::from_json(body).map_or(TransportError::Permanent(msg), TransportError::Clock)
+        }
         (426, _) => TransportError::UpgradeRequired,
         (413, _) => TransportError::TooBig(msg),
         (400, Some("not_a_picture")) => TransportError::Permanent(learning_skills_sync::files::REFUSED_NOT_A_PICTURE.into()),
@@ -358,12 +377,15 @@ pub struct HttpTransport {
     files: ureq::Agent,
     /// Pinned (`pinned`): set when the server showed another key.
     refused: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The hub's time in its last answer to a push or pull, and this
+    /// device's then (`Transport::hub_time`).
+    time: std::sync::Mutex<Option<(u64, u64)>>,
 }
 
 impl HttpTransport {
     /// A hub or server at `addr` (see `base`), trusting Mozilla's roots.
     pub fn new(addr: &str, token: &str) -> HttpTransport {
-        HttpTransport { base: base(addr), token: token.into(), agent: agent(), files: file_agent(None), refused: None }
+        HttpTransport { base: base(addr), token: token.into(), agent: agent(), files: file_agent(None), refused: None, time: Default::default() }
     }
 
     /// The Mac's hub over TLS, trusting only its key `pin` (whatever the
@@ -378,7 +400,7 @@ impl HttpTransport {
             None => Ok(b),
         });
         let (tls, refused) = crate::tls::pinned_config(*pin);
-        HttpTransport { base, token: token.into(), agent: agent_with(Some(&tls)), files: file_agent(Some(&tls)), refused: Some(refused) }
+        HttpTransport { base, token: token.into(), agent: agent_with(Some(&tls)), files: file_agent(Some(&tls)), refused: Some(refused), time: Default::default() }
     }
 
     fn err(&self, e: ureq::Error) -> TransportError {
@@ -391,8 +413,73 @@ impl HttpTransport {
     /// The same, trusting only the certificate `der` (DER) for https.
     pub fn with_trusted_certificate(addr: &str, token: &str, der: &[u8]) -> HttpTransport {
         match trusting(der) {
-            Ok(tls) => HttpTransport { base: base(addr), token: token.into(), agent: agent_with(Some(&tls)), files: file_agent(Some(&tls)), refused: None },
-            Err(e) => HttpTransport { base: Err(e), token: token.into(), agent: agent(), files: file_agent(None), refused: None },
+            Ok(tls) => HttpTransport { base: base(addr), token: token.into(), agent: agent_with(Some(&tls)), files: file_agent(Some(&tls)), refused: None, time: Default::default() },
+            Err(e) => HttpTransport { base: Err(e), token: token.into(), agent: agent(), files: file_agent(None), refused: None, time: Default::default() },
+        }
+    }
+
+    /// Keep the answer's `Date` (both hubs send one).
+    fn saw(&self, r: &ureq::Response) {
+        let hub = r.header("Date").and_then(|d| httpdate::parse_http_date(d).ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        *self.time.lock().unwrap_or_else(|p| p.into_inner()) = hub.map(|t| (t.as_millis() as u64, learning_skills_store::now_ms()));
+    }
+
+    /// The server's `hello`, whole.
+    #[cfg(feature = "server")]
+    pub(crate) fn server_hello(&self) -> Result<Value, TransportError> {
+        json_of(self.agent.get(&self.url("/v1/hello")?).set(PROTOCOL_HEADER, &PROTOCOL.to_string()).fetch().map_err(|e| self.err(e))?)
+    }
+
+    /// The hub's pictures after `since`, a page: its answer.
+    #[cfg(feature = "server")]
+    pub(crate) fn assets_page(&self, since: i64) -> Result<Value, TransportError> {
+        let r = self
+            .agent
+            .get(&self.url("/v1/assets")?)
+            .query("since", &since.to_string())
+            .set(PROTOCOL_HEADER, &PROTOCOL.to_string())
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .fetch()
+            .map_err(|e| self.err(e))?;
+        json_of(r)
+    }
+
+    /// The account's storage, used and allowed, in bytes. `None`: the other
+    /// side has no accounts (a Mac), sets no limit, or didn't say.
+    fn room(&self) -> Option<(u64, u64)> {
+        let r = self.agent.get(&self.url("/v1/account").ok()?).set(PROTOCOL_HEADER, &PROTOCOL.to_string()).set("Authorization", &format!("Bearer {}", self.token)).fetch().ok()?;
+        let v = json_of(r).ok()?;
+        let bytes = |k: &str| v.get("storage")?.get(k)?.as_u64();
+        Some((bytes("used")?, bytes("limit")?))
+    }
+
+    /// A step of this Mac's library moving to the account (`/v1/import`), or
+    /// back from it (`/v1/back`).
+    #[cfg(feature = "server")]
+    pub(crate) fn step(&self, path: &str, body: &Value) -> Result<Value, ImportError> {
+        let sent = self
+            .files
+            .post(&self.url(path).map_err(ImportError::Transport)?)
+            .set(PROTOCOL_HEADER, &PROTOCOL.to_string())
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .fetch_json(body.clone());
+        match sent {
+            // An answer that didn't come whole: it may have been done.
+            Ok(r) => json_of(r).map_err(|_| ImportError::Transport(TransportError::RetryLater(None))),
+            Err(ureq::Error::Status(409, r)) => {
+                let v = json_of(r).map_err(|_| ImportError::Transport(TransportError::RetryLater(None)))?;
+                let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+                Err(ImportError::Refused { code: text("error"), message: text("message") })
+            }
+            // The code from the email, not the token: both are 401.
+            Err(ureq::Error::Status(401, r)) => {
+                let v = json_of(r).unwrap_or(Value::Null);
+                Err(match v.get("error").and_then(Value::as_str) {
+                    Some("bad_code") => ImportError::Refused { code: "bad_code".into(), message: v.get("message").and_then(Value::as_str).unwrap_or_default().into() },
+                    _ => ImportError::Transport(status_error(401, &v, None)),
+                })
+            }
+            Err(e) => Err(ImportError::Transport(self.err(e))),
         }
     }
 
@@ -402,6 +489,10 @@ impl HttpTransport {
 }
 
 impl Transport for HttpTransport {
+    fn hub_time(&self) -> Option<(u64, u64)> {
+        *self.time.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Its `hello` says `"chats": 1` (an older hub says nothing).
     fn reads_chats(&self) -> Result<bool, TransportError> {
         let r = self.agent.get(&self.url("/v1/hello")?).set(PROTOCOL_HEADER, &PROTOCOL.to_string()).fetch().map_err(|e| self.err(e))?;
@@ -436,6 +527,7 @@ impl Transport for HttpTransport {
             .set("Authorization", &format!("Bearer {}", self.token))
             .fetch_json(json!({ "changes": payloads }))
             .map_err(|e| self.err(e))?;
+        self.saw(&r);
         let v = json_of(r)?;
         let stale = v
             .get("stale")
@@ -474,7 +566,9 @@ impl Transport for HttpTransport {
         if let Some((seq, id)) = from.acked.as_ref().filter(|(_, id)| learning_skills_sync::valid_change_id(id)) {
             req = req.query("acked", &seq.to_string()).query("acked_id", id);
         }
-        let v = json_of(req.fetch().map_err(|e| self.err(e))?)?;
+        let r = req.fetch().map_err(|e| self.err(e))?;
+        self.saw(&r);
+        let v = json_of(r)?;
         if let Some(why) = v.get("start_over") {
             let reason = why.get("reason").and_then(Value::as_str).unwrap_or("");
             return Ok(PullResult { next_cursor: after.unwrap_or(0), start_over: Some(learning_skills_sync::StartOver::from_wire(reason)), ..PullResult::default() });
@@ -524,7 +618,15 @@ impl Transport for HttpTransport {
             .set("Content-Type", assets::mime(ext))
             .set("Content-Length", &len.to_string())
             .fetch_reader(&mut (&mut file).take(len))
-            .map_err(|e| self.err(e))?;
+            .map_err(|e| match self.err(e) {
+                // An account turns a recording it has no room for down by
+                // its length, before any of it: still sending, this device
+                // doesn't hear that, only that it was cut off. So it asks.
+                TransportError::Offline if ext == "m4a" && self.room().is_some_and(|(used, limit)| used.saturating_add(len) > limit) => {
+                    TransportError::OverPlan("this account has no room for it".into())
+                }
+                e => e,
+            })?;
         Ok(())
     }
 
@@ -685,6 +787,8 @@ mod tests {
         assert_eq!(e(401, Value::Null), TransportError::Unauthorized, "today's Mac hub");
         assert_eq!(e(402, json!({ "error": "over_plan", "message": "this account is full" })), TransportError::OverPlan("this account is full".into()));
         assert_eq!(e(402, Value::Null), TransportError::OverPlan("HTTP 402".into()));
+        assert_eq!(e(402, json!({ "error": "over_plan", "limit": "devices", "message": "any words" })), TransportError::Permanent(TOO_MANY_DEVICES.into()));
+        assert_eq!(e(402, json!({ "error": "over_plan", "limit": "storage", "message": "full" })), TransportError::OverPlan("full".into()));
         assert_eq!(e(409, json!({ "error": "moved", "to": "https://sync.example.org" })), TransportError::Moved("https://sync.example.org".into()));
         assert!(matches!(e(409, json!({ "error": "moved" })), TransportError::Permanent(_)), "moved, but not where to");
         assert_eq!(e(409, json!({ "error": "conflict", "message": "another picture has this name" })), TransportError::Permanent("another picture has this name".into()));

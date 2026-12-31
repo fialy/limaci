@@ -97,6 +97,54 @@ fn a_forwarded_create_note_is_made_in_the_apps_library_and_its_edits_survive() {
     let _ = std::fs::remove_dir_all(&app.dir);
 }
 
+/// Whatever the length of the app's folder, up to the longest whose socket
+/// fits (94 bytes and "/mcp.sock"): the tools reach the app and change a note, never "the app has quit" (the owner, 2026-12-30: a
+/// test copy's folder of 84 bytes, whose socket fits but wasn't made).
+#[test]
+fn the_tools_reach_the_app_whatever_its_folders_length() {
+    let short = dir("x").as_os_str().len();
+    for len in (short + 10).max(78)..=103 - "/mcp.sock".len() {
+        let (app, a, _) = app(&format!("x{}", "l".repeat(len - short)));
+        assert_eq!(app.dir.as_os_str().len(), len);
+        let out = answered(forward(&app.dir, "append_to_note", &json!({ "id_or_slug": a.0.to_string(), "markdown": "from the AI" })));
+        assert!(out.is_ok(), "{len}: {out:?}");
+        assert!(markdown::to_markdown(app.lib.lock().unwrap().get(a).unwrap()).contains("from the AI"), "{len}");
+        assert_eq!(*app.calls.lock().unwrap(), 1, "{len}");
+        let _ = std::fs::remove_dir_all(&app.dir);
+    }
+}
+
+/// macOS's own limit, 103 bytes: a socket whose path is just that long is
+/// made (the name it's bound under is no longer), one byte more isn't.
+#[test]
+fn a_socket_is_made_up_to_macoss_own_limit() {
+    let d = dir("edge");
+    let _folder = Folder(d.clone());
+    for (len, fits) in [(102, true), (103, true), (104, false)] {
+        let parent = d.join("p".repeat(len - "/mcp.sock".len() - d.as_os_str().len() - 1));
+        std::fs::create_dir_all(&parent).unwrap();
+        let sock = parent.join(SOCKET);
+        assert_eq!(sock.as_os_str().len(), len);
+        let made = bind_private(&sock);
+        assert_eq!(made.is_ok(), fits, "{len}: {made:?}");
+        assert_eq!(UnixStream::connect(&sock).is_ok(), fits, "{len}");
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), fits as usize, "{len}: only the socket is left");
+    }
+}
+
+/// No app answers a turn's call: "has quit" only when it has; while it
+/// holds the library, that it's open and can't be reached.
+#[test]
+fn an_open_app_that_cant_be_reached_isnt_said_to_have_quit() {
+    let d = dir("cut-off");
+    let _folder = Folder(d.clone());
+    let db = d.join("library.db");
+    let held = crate::persistence::hold_app_lock(&db).unwrap();
+    assert_eq!(no_app_words(&db), APP_CUT_OFF);
+    drop(held);
+    assert_eq!(no_app_words(&db), APP_GONE);
+}
+
 /// Sends `lines` as they are and reads the one reply line.
 fn raw(dir: &Path, lines: &[&str]) -> Value {
     let mut s = UnixStream::connect(socket_path(dir)).unwrap();
@@ -132,7 +180,7 @@ fn a_wrong_or_missing_token_is_refused() {
     let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!((mode(&app.dir.join(TOKEN)), mode(&socket_path(&app.dir))), (0o600, 0o600));
     // Nothing is left from binding it.
-    let left: Vec<_> = std::fs::read_dir(&app.dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with(".lskills-")).collect();
+    let left: Vec<_> = std::fs::read_dir(&app.dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with('.')).collect();
     assert!(left.is_empty(), "{left:?}");
     let _ = std::fs::remove_dir_all(&app.dir);
 }
@@ -209,14 +257,14 @@ fn exclusive_lock_soon(db: &std::path::Path) -> Option<std::fs::File> {
 }
 
 /// (d) The direct path holds the lock alone: the app, starting, can't
-/// take its shared lock until the call is done, and waits for it. While
+/// take its own until the call is done, and waits for it. While
 /// the app holds its lock, the direct path can't run.
 #[test]
 fn the_direct_path_and_the_app_never_write_at_once() {
     let d = dir("lock");
     let db = d.join("library.db");
     let direct = exclusive_lock(&db).unwrap();
-    assert!(crate::persistence::hold_app_lock(&db).is_none(), "the app can't open during a direct call");
+    assert!(crate::persistence::hold_app_lock(&db).is_err(), "the app can't open during a direct call");
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
         drop(direct);
@@ -230,7 +278,7 @@ fn the_direct_path_and_the_app_never_write_at_once() {
     assert!(exclusive_lock_soon(&db).is_some());
     // Held past the wait: the app gives up waiting (and says so).
     let _held = exclusive_lock_soon(&db).unwrap();
-    assert!(hold_app_lock_waiting(&db, Duration::from_millis(100)).is_none());
+    assert!(hold_app_lock_waiting(&db, Duration::from_millis(100)).is_err());
     let _ = std::fs::remove_dir_all(&d);
 }
 

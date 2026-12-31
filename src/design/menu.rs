@@ -6,7 +6,7 @@
 //! `deferred(anchored().position(pos).anchor(corner).snap_to_window_with_margin(px(EDGE)).child(popover))`,
 //! where `(pos, corner)` comes from [`hang`] on the button's measured bounds.
 
-use super::{Pointer, color, icon, menu_w, shadow, shape};
+use super::{Pointer, color, icon, menu_w, shadow, shape, text_field};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -118,6 +118,10 @@ pub struct Popover {
     /// Where the keys go when it closes, if not where they were.
     back: Option<FocusHandle>,
     dismiss: Option<Dismiss>,
+    /// The scrolled list its rows are in.
+    scroll: Option<ScrollHandle>,
+    /// What's typed in its search field, if it has one.
+    query: Option<String>,
 }
 
 impl Popover {
@@ -129,6 +133,8 @@ impl Popover {
             focus: None,
             back: None,
             dismiss: None,
+            scroll: None,
+            query: None,
             parent: None,
         }
     }
@@ -155,6 +161,20 @@ impl Popover {
     pub fn on_dismiss(mut self, f: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
         let f: Dismiss = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| f(&(), window, cx));
         self.dismiss = Some(f);
+        self
+    }
+
+    /// Its rows, all of them, are the children of the list `scroll` tracks:
+    /// ↑↓ keep the lit one in view.
+    pub fn scrolls(mut self, scroll: &ScrollHandle) -> Self {
+        self.scroll = Some(scroll.clone());
+        self
+    }
+
+    /// Its rows are what `query`, typed in a field in it, finds: each time
+    /// that changes, the first row that can be picked is the lit one.
+    pub fn searched(mut self, query: impl Into<String>) -> Self {
+        self.query = Some(query.into());
         self
     }
 
@@ -190,7 +210,9 @@ impl ParentElement for Popover {
 /// at the ends, past the ones that are off), Return picks the lit row as
 /// a click would, and typing jumps to the next row whose label starts
 /// with what was typed in the last second. Esc runs the caller's
-/// `on_dismiss`, or goes on to the caller if it has none.
+/// `on_dismiss`, or goes on to the caller if it has none. While a field
+/// in the menu has the keys, typing is the field's; ↑↓, Return and Esc
+/// are still the menu's.
 #[derive(Default)]
 pub(crate) struct Keys {
     /// The menu's own focus handle, for callers that keep none.
@@ -202,17 +224,27 @@ pub(crate) struct Keys {
     lit: Option<usize>,
     typed: String,
     typed_at: Option<std::time::Instant>,
-    /// The row whose submenu is open, and that submenu's keys.
+    /// The row whose submenu is open.
     sub: Option<usize>,
+    /// That row's label: rows can come in above it while it's open.
+    sub_name: SharedString,
+    /// Another row was drawn in its place, and whether it was lit: it's
+    /// looked for further down.
+    strayed: Option<bool>,
+    /// The open submenu's keys.
     sub_keys: Option<Entity<Keys>>,
     /// Where the open submenu was drawn (a press there isn't outside).
     sub_bounds: Option<Bounds<Pixels>>,
     /// Where each row with a submenu was last drawn, to hang it beside.
     sub_rows: std::collections::HashMap<usize, Bounds<Pixels>>,
-    /// Opened by →: light its first row as it's drawn.
+    /// Opened by →, or searched: light its first row as it's drawn.
     light_first: bool,
+    /// The search its rows were last drawn for.
+    query: Option<String>,
     /// The submenu was just opened: it starts with nothing lit.
     fresh: bool,
+    /// The scrolled list its rows are in (`Popover::scrolls`).
+    scroll: Option<ScrollHandle>,
 }
 
 struct Row {
@@ -223,6 +255,13 @@ struct Row {
 }
 
 impl Keys {
+    /// The lit row, scrolled into view.
+    fn show_lit(&self) {
+        if let (Some(s), Some(i)) = (&self.scroll, self.lit) {
+            s.scroll_to_item(i);
+        }
+    }
+
     /// The next row that can be picked from `from`, `step` (±1) at a time, round.
     fn step(&self, from: Option<usize>, step: isize) -> Option<usize> {
         let n = self.rows.len() as isize;
@@ -237,6 +276,41 @@ impl Keys {
         (1..=n).map(|k| (start + step * k).rem_euclid(n) as usize).find(|&i| self.rows[i].on.is_some() || self.rows[i].sub)
     }
 
+    /// The row of the open submenu is still there.
+    fn sub_shown(&self) -> bool {
+        self.sub.and_then(|i| self.rows.get(i)).is_some_and(|r| r.sub && r.label == self.sub_name)
+    }
+
+    fn open_sub(&mut self, i: usize) {
+        self.sub = Some(i);
+        self.sub_name = self.rows.get(i).map(|r| r.label.clone()).unwrap_or_default();
+    }
+
+    /// Row `i` is drawn, called `label`: an open submenu goes along with its
+    /// own row, and closes if that's gone. True if it moved here.
+    fn follow_sub(&mut self, i: usize, label: &SharedString, has_sub: bool) -> bool {
+        if self.sub == Some(i) && (*label != self.sub_name || !has_sub) {
+            self.sub = None;
+            self.strayed = Some(self.lit == Some(i));
+            if self.lit == Some(i) {
+                self.lit = None;
+            }
+            return false;
+        }
+        if !has_sub || *label != self.sub_name {
+            return false;
+        }
+        let Some(lit) = self.strayed.take() else { return false };
+        if lit {
+            self.lit = Some(i);
+        }
+        self.sub = Some(i);
+        // Near enough until it's measured there.
+        if let Some(b) = i.checked_sub(1).and_then(|was| self.sub_rows.get(&was).copied()) {
+            self.sub_rows.entry(i).or_insert(b);
+        }
+        true
+    }
 
     fn close_sub(&mut self) -> bool {
         let was = self.sub.take().is_some();
@@ -271,6 +345,17 @@ thread_local! {
     static DRAWING: std::cell::RefCell<Option<Entity<Keys>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Drawn last in a submenu: the rows drawn from here on are `0`'s.
+#[derive(IntoElement)]
+struct RowsOf(Entity<Keys>);
+
+impl RenderOnce for RowsOf {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        DRAWING.with(|d| *d.borrow_mut() = Some(self.0));
+        div().absolute().size_0()
+    }
+}
+
 impl RenderOnce for Popover {
     /// It fades in as it opens.
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -279,7 +364,12 @@ impl RenderOnce for Popover {
             self.base = self.base.min_w(px(menu_w::SM).min(most)).max_w(most);
         }
         let keys = window.use_keyed_state(self.id.clone(), cx, |_, cx| Keys { own: Some(cx.focus_handle()), ..Keys::default() });
-        keys.update(cx, |k, _| k.rows.clear());
+        super::tooltip::quiet(&self.id, window, cx);
+        keys.update(cx, |k, _| {
+            k.rows.clear();
+            k.strayed = None;
+            k.scroll = self.scroll.clone();
+        });
         DRAWING.with(|d| *d.borrow_mut() = Some(keys.clone()));
         // A submenu: its parent has the keys and sends them on.
         if let Some(parent) = &self.parent {
@@ -303,24 +393,54 @@ impl RenderOnce for Popover {
             )
             .absolute()
             .inset_0();
-            return super::motion::fade_in(self.base.child(measure), self.id);
+            // The rows after the one it hangs from are the parent's again.
+            return super::motion::fade_in(self.base.child(measure).child(RowsOf(parent.clone())), self.id);
         }
         let handle = self.focus.clone().or_else(|| keys.read(cx).own.clone()).expect("a menu's focus handle");
         if !keys.read(cx).opened {
             take_keys(&keys, &handle, self.back.clone(), window, cx);
         }
+        // Another search, other rows: none of the old ones stays lit.
+        if self.query.is_some() && keys.read(cx).query != self.query {
+            let typed = keys.update(cx, |k, _| {
+                let typed = std::mem::replace(&mut k.query, self.query.take()).is_some();
+                if typed {
+                    k.lit = None;
+                    k.light_first = true;
+                }
+                typed
+            });
+            if let Some(s) = self.scroll.as_ref().filter(|_| typed) {
+                s.scroll_to_item(0);
+            }
+        }
         let dismiss = self.dismiss.clone();
         let (k1, k2, k3, k4, k5, k6, k7, k8) =
             (keys.clone(), keys.clone(), keys.clone(), keys.clone(), keys.clone(), keys.clone(), keys.clone(), keys.clone());
         let out = dismiss.clone();
+        let (own, own_esc) = (handle.clone(), handle.clone());
         let base = self
             .base
             .track_focus(&handle)
             .key_context("Menu")
+            // The keys are in a field in it: these are the menu's all the same.
+            .capture_action(from_field::<text_field::Down>(handle.clone(), MenuDown))
+            .capture_action(from_field::<text_field::Up>(handle.clone(), MenuUp))
+            .capture_action(from_field::<text_field::Submit>(handle.clone(), MenuPick))
+            .capture_action(move |_: &text_field::Cancel, window, cx| {
+                if own_esc.is_focused(window) {
+                    return;
+                }
+                cx.stop_propagation();
+                // Closing gives the keys back only if the menu itself had
+                // them (`take_keys`).
+                window.focus(&own_esc, cx);
+                window.dispatch_action(Box::new(MenuDismiss), cx);
+            })
             // A press outside closes it, unless it's in its open submenu.
             .when_some(out, |d, out| {
                 d.on_mouse_down_out(move |ev: &MouseDownEvent, window, cx| {
-                    if chain(&k8, cx).iter().any(|k| k.read(cx).sub_bounds.is_some_and(|b| b.contains(&ev.position))) {
+                    if chain(&k8, cx).iter().any(|k| k.read(cx).sub_shown() && k.read(cx).sub_bounds.is_some_and(|b| b.contains(&ev.position))) {
                         return;
                     }
                     out(window, cx)
@@ -329,11 +449,13 @@ impl RenderOnce for Popover {
             .on_action(move |_: &MenuDown, window, cx| {
                 let a = chain(&k1, cx).pop().expect("one");
                 a.update(cx, |k, _| k.lit = k.step(k.lit, 1));
+                a.read(cx).show_lit();
                 window.refresh();
             })
             .on_action(move |_: &MenuUp, window, cx| {
                 let a = chain(&k2, cx).pop().expect("one");
                 a.update(cx, |k, _| k.lit = k.step(k.lit, -1));
+                a.read(cx).show_lit();
                 window.refresh();
             })
             .on_action(move |_: &MenuPick, window, cx| {
@@ -382,6 +504,10 @@ impl RenderOnce for Popover {
                 }
             })
             .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                // Typed in a field in the menu: the field's.
+                if !own.is_focused(window) {
+                    return;
+                }
                 let m = &ev.keystroke.modifiers;
                 if m.platform || m.control || m.function || m.alt {
                     return;
@@ -391,6 +517,7 @@ impl RenderOnce for Popover {
                         let a = chain(&k4, cx).pop().expect("one");
                         let now = cx.background_executor().now();
                         a.update(cx, |k, _| k.jump(ch, now));
+                        a.read(cx).show_lit();
                         cx.stop_propagation();
                         window.refresh();
                     }
@@ -401,14 +528,27 @@ impl RenderOnce for Popover {
     }
 }
 
+/// A key pressed in a field in the menu whose handle is `own` is the menu's
+/// `to`. With the keys in the menu itself (a field's own menu, drawn in the
+/// field), it isn't touched.
+fn from_field<A: Action>(own: FocusHandle, to: impl Action) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+    move |_: &A, window: &mut Window, cx: &mut App| {
+        if own.is_focused(window) {
+            return;
+        }
+        cx.stop_propagation();
+        window.dispatch_action(to.boxed_clone(), cx);
+    }
+}
+
 /// The menu and its open submenus, outermost first: the keys go to the
 /// last one.
 fn chain(root: &Entity<Keys>, cx: &App) -> Vec<Entity<Keys>> {
     let mut out = vec![root.clone()];
     while out.len() < 8 {
         let k = out.last().expect("one").read(cx);
-        match (&k.sub, &k.sub_keys) {
-            (Some(_), Some(next)) => {
+        match &k.sub_keys {
+            Some(next) if k.sub_shown() => {
                 let next = next.clone();
                 out.push(next);
             }
@@ -432,7 +572,7 @@ fn close_deepest(root: &Entity<Keys>, cx: &mut App) -> bool {
 fn open_lit_sub(keys: &Entity<Keys>, cx: &mut App) -> bool {
     keys.update(cx, |k, _| match k.lit {
         Some(i) if k.rows.get(i).is_some_and(|r| r.sub) => {
-            k.sub = Some(i);
+            k.open_sub(i);
             k.fresh = true;
             k.light_first = true;
             true
@@ -505,13 +645,21 @@ pub struct MenuItem {
     label: SharedString,
     /// Muted text on the right: a shortcut, or why it's off.
     hint: Option<SharedString>,
+    /// A second line under the label, with its marked parts.
+    detail: Option<(SharedString, Vec<std::ops::Range<usize>>)>,
     destructive: bool,
     disabled: bool,
     /// A tick before it: `Some(on)` keeps the tick's room.
     checked: Option<bool>,
+    /// The one of a list that's open now: the sidebar's selected look.
+    selected: bool,
     on_click: Option<ClickHandler>,
     /// Its submenu's rows (a `▸` row).
     submenu: Option<Vec<AnyElement>>,
+    /// They scroll when they're taller than the window.
+    submenu_scrolls: bool,
+    /// Small muted words right after the label, cut with "…".
+    beside: Option<SharedString>,
     /// Steps in from the left (a path's levels).
     indent: usize,
 }
@@ -538,11 +686,15 @@ impl MenuItem {
             icon: None,
             label: label.into(),
             hint: None,
+            detail: None,
             destructive: false,
             disabled: false,
             checked: None,
+            selected: false,
             on_click: None,
             submenu: None,
+            submenu_scrolls: false,
+            beside: None,
             indent: 0,
         }
     }
@@ -558,6 +710,18 @@ impl MenuItem {
         self.submenu = Some(rows.into_iter().collect());
         self
     }
+    /// `submenu`, for a list that can be long: it scrolls when it's taller
+    /// than the window. Each of `rows` is one row (no separators).
+    pub fn long_submenu(mut self, rows: impl IntoIterator<Item = AnyElement>) -> Self {
+        self.submenu_scrolls = true;
+        self.submenu(rows)
+    }
+    /// Small muted words right after the label, which stays whole; they're
+    /// cut with "…" when there's no room.
+    pub fn beside(mut self, words: Option<SharedString>) -> Self {
+        self.beside = words;
+        self
+    }
     /// A 16pt icon before the label (a file in `assets/icons/`), in the label's colour.
     pub fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
@@ -568,6 +732,13 @@ impl MenuItem {
         self.hint = Some(text.into());
         self
     }
+    /// A second, muted line under the label; without one, a row like any
+    /// other.
+    pub fn detail(mut self, line: Option<(SharedString, Vec<std::ops::Range<usize>>)>) -> Self {
+        self.detail = line;
+        self
+    }
+
     /// The row's shortcut as its hint, read from the bindings
     /// (`shortcuts::key_of`); nothing bound, no hint.
     pub fn key(mut self, key: Option<SharedString>) -> Self {
@@ -597,15 +768,34 @@ impl MenuItem {
         self.checked = Some(on);
         self
     }
+    /// The row of what's open now, highlighted as the sidebar highlights
+    /// the open note. As there, the pointer doesn't change it, and with
+    /// the keys on it, it has a ring.
+    pub fn selected(mut self, on: bool) -> Self {
+        self.selected = on;
+        self
+    }
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Box::new(f));
         self
     }
 }
 
+/// A row's fill and text while it's `selected` (the sidebar's, whether
+/// lit or not) or `lit`; neither, none.
+fn row_wash(selected: bool, lit: bool, danger: bool) -> Option<(Hsla, Hsla)> {
+    match (selected, lit) {
+        (true, _) => Some((color::menu_selected(), color::sidebar_text_on())),
+        (false, true) if danger => Some((color::destructive_soft(), color::destructive())),
+        (false, true) => Some((color::accent(), color::accent_foreground())),
+        (false, false) => None,
+    }
+}
+
 impl RenderOnce for MenuItem {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (danger, off) = (self.destructive, self.disabled);
+        let selected = self.selected;
         let on_click = self.on_click.filter(|_| !off).map(std::rc::Rc::new);
         let has_sub = self.submenu.is_some() && !off;
         // Into the menu's rows, for its keys. One row is lit, by the keys
@@ -615,7 +805,12 @@ impl RenderOnce for MenuItem {
             let (i, lit) = keys.update(cx, |k, _| {
                 k.rows.push(Row { label: self.label.clone(), on: on_click.clone(), sub: has_sub });
                 let i = k.rows.len() - 1;
-                // A submenu opened by → lights its first row that can be picked.
+                if k.follow_sub(i, &self.label, has_sub) {
+                    // Beside its row, once that's measured.
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+                // A submenu opened by →, or a new search, lights the first
+                // row that can be picked.
                 if k.light_first && k.lit.is_none() && (on_click.is_some() || has_sub) {
                     k.lit = Some(i);
                     k.light_first = false;
@@ -641,7 +836,18 @@ impl RenderOnce for MenuItem {
                     None => (point(px(0.), px(0.)), Anchor::TopLeft),
                 };
                 let id: SharedString = format!("{}-submenu", self.id).into();
-                let pop = Popover::new(ElementId::Name(id.clone())).nested(keys).debug_selector(move || id.to_string()).children(rows);
+                let pop = Popover::new(ElementId::Name(id.clone())).nested(keys);
+                let pop = if self.submenu_scrolls {
+                    // Kept while it's open: opened again, it's at its top.
+                    let scroll = window.use_keyed_state(ElementId::Name(format!("{id}-scroll").into()), cx, |_, _| ScrollHandle::new()).read(cx).clone();
+                    let tallest = window.viewport_size().height - px(2. * (EDGE + shape::menu_pad()));
+                    pop.scrolls(&scroll)
+                        .child(super::scroll::vertical(div().id(ElementId::Name(format!("{id}-rows").into()))).track_scroll(&scroll).max_h(tallest).flex().flex_col().children(rows))
+                        .child(super::scroll::bar(ElementId::Name(format!("{id}-bar").into()), scroll).always())
+                } else {
+                    pop.children(rows)
+                };
+                let pop = pop.debug_selector(move || id.to_string());
                 Some(deferred(anchored().position(at).anchor(corner).snap_to_window_with_margin(px(EDGE)).child(pop)).with_priority(3))
             }
             _ => None,
@@ -667,8 +873,12 @@ impl RenderOnce for MenuItem {
         let selector = self.id.to_string();
         let selector_lit = format!("{selector}-lit");
         let selector_checked = format!("{selector}-checked");
+        let selector_selected = format!("{selector}-selected");
+        let selector_ring = format!("{selector}-ring");
         let selector_label = format!("{selector}-label");
+        let selector_detail = format!("{selector}-detail");
         let selector_hint = format!("{selector}-hint");
+        let selector_beside = format!("{selector}-beside");
         #[cfg(test)]
         HINTS.with(|h| h.borrow_mut().insert(selector.clone(), self.hint.as_ref().map(|h| h.to_string())));
         div()
@@ -676,12 +886,11 @@ impl RenderOnce for MenuItem {
             .debug_selector(move || selector)
             .group(ITEM_GROUP)
             .flex_none()
-            .h(px(shape::menu_row_h()))
+            .map(|d| if self.detail.is_some() { d.py(px(4.)).items_start() } else { d.h(px(shape::menu_row_h())).items_center() })
             .mx(px(shape::menu_pad()))
             .px(px(shape::menu_row_px()))
             .when(self.indent > 0, |d| d.pl(px(shape::menu_row_px() + 12. * self.indent as f32)))
             .flex()
-            .items_center()
             .gap(px(shape::menu_gap()))
             .rounded(px(shape::menu_row_r()))
             .text_size(px(shape::menu_text()))
@@ -692,11 +901,15 @@ impl RenderOnce for MenuItem {
             .map(|d| match slot.clone() {
                 // In a menu: lit is the menu's one lit row.
                 Some((keys, i, _)) if !off => d.on_hover(move |over: &bool, window, cx| {
+                    let by_keys = window.last_input_was_keyboard();
                     let changed = keys.update(cx, |k, _| {
                         let was = k.lit;
                         if *over {
                             k.lit = Some(i);
-                        } else if k.lit == Some(i) {
+                        // A key ends the hover of a pointer at rest: with a
+                        // search field, its row stays lit for that key (an
+                        // arrow, Return), which comes only after this.
+                        } else if k.lit == Some(i) && !(by_keys && k.query.is_some()) {
                             k.lit = None;
                         }
                         was != k.lit
@@ -722,7 +935,7 @@ impl RenderOnce for MenuItem {
                                                 return false;
                                             }
                                             k.close_sub();
-                                            k.sub = Some(i);
+                                            k.open_sub(i);
                                             k.fresh = true;
                                             true
                                         } else {
@@ -742,12 +955,18 @@ impl RenderOnce for MenuItem {
                 None if !off => d.hover(move |s| s.bg(fill).text_color(lit_fg)),
                 None => d,
             })
-            .when(lit, |d| d.bg(fill).text_color(lit_fg))
+            .when_some(row_wash(selected, lit, danger), |d, (bg, ink)| d.bg(bg).text_color(ink))
+            .when(selected && lit && window.last_input_was_keyboard(), |d| {
+                d.relative().child(div().debug_selector(move || selector_ring).absolute().inset_0().rounded(px(shape::menu_row_r())).border_2().border_color(color::ring()))
+            })
             .when_some(self.checked, |d, on| {
                 d.child(
                     div()
                         .flex_none()
-                        .size(px(14.))
+                        // As wide as an icon: the words of both are in line.
+                        .w(px(16.))
+                        .flex()
+                        .justify_center()
                         .when(on, |s| s.debug_selector(move || selector_checked).child(icon("check", 14., if lit { lit_fg } else { fg }))),
                 )
             })
@@ -760,13 +979,35 @@ impl RenderOnce for MenuItem {
             .child(
                 div()
                     .debug_selector(move || selector_label)
-                    .flex_1()
-                    .min_w_0()
+                    .map(|d| if self.beside.is_some() { d.flex_none() } else { d.flex_1().min_w_0() })
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
-                    .child(self.label),
+                    .child(self.label)
+                    .children(self.detail.map(|(text, marks)| {
+                        div()
+                            .debug_selector(move || selector_detail)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(shape::ui_small()))
+                            .text_color(color::muted_foreground())
+                            .child(crate::chat_search::piece_line(text, marks))
+                    })),
             )
+            .when_some(self.beside, |d, words| {
+                d.child(
+                    div()
+                        .debug_selector(move || selector_beside)
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(shape::ui_small()))
+                        .text_color(color::muted_foreground())
+                        .child(words),
+                )
+            })
             .when_some(self.hint, |d, h| d.child(div().debug_selector(move || selector_hint).flex_none().text_color(color::muted_foreground()).child(h)))
             .when(has_sub, |d| d.child(icon("chevron-right", 14., if lit { lit_fg } else { color::muted_foreground() })))
             .when_some(on_click, |d, f| d.on_click(move |ev, window, cx| f(ev, window, cx)))
@@ -777,14 +1018,15 @@ impl RenderOnce for MenuItem {
                         k.lit = Some(i);
                         if k.sub != Some(i) {
                             k.close_sub();
-                            k.sub = Some(i);
+                            k.open_sub(i);
                             k.fresh = true;
                         }
                     });
                     window.refresh();
                 })
             })
-            // Tests see which row is lit.
+            // Tests see which row is selected, and which is lit.
+            .when(selected, |d| d.child(div().absolute().size_0().debug_selector(move || selector_selected)))
             .when(lit, |d| d.child(div().absolute().size_0().debug_selector({
                 let s = selector_lit.clone();
                 move || s.clone()
@@ -831,7 +1073,7 @@ mod submenu_tests;
 #[cfg(test)]
 mod tests {
     // Not `super::*`: that brings in `gpui::test`, which shadows `#[test]`.
-    use super::{hang, menu_height};
+    use super::{color, hang, menu_height, row_wash};
     use gpui::{Anchor, Bounds, Pixels, Size, point, px, size};
 
     fn button(top: f32) -> Bounds<Pixels> {
@@ -858,6 +1100,20 @@ mod tests {
         let small = Size { width: px(1200.), height: px(300.) };
         let (_, corner) = hang(button(60.), 400., small);
         assert_eq!(corner, Anchor::TopLeft);
+    }
+
+    #[test]
+    fn a_selected_row_has_the_sidebars_colours_lit_or_not() {
+        let _look = crate::design::theme_tests::hold_look();
+        let was = crate::theme::dark();
+        for dark in [false, true] {
+            crate::theme::set_dark(dark);
+            let sidebar = Some((color::menu_selected(), color::sidebar_text_on()));
+            assert_eq!((row_wash(true, false, false), row_wash(true, true, false)), (sidebar, sidebar));
+            assert_eq!(row_wash(false, true, false), Some((color::accent(), color::accent_foreground())));
+            assert_eq!(row_wash(false, false, false), None);
+        }
+        crate::theme::set_dark(was);
     }
 
     #[test]

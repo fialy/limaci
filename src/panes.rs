@@ -42,6 +42,7 @@ pub struct Pane {
     pub pending_new_child: bool,
     pub pending_command: Option<(&'static str, Option<u32>)>,
     pub previous_tab: Option<DocId>,
+    pub new_tab: super::new_tab::NewTab,
 }
 
 impl Workspace {
@@ -72,6 +73,7 @@ impl Workspace {
         swap(&mut self.pending_new_child, &mut p.pending_new_child);
         swap(&mut self.pending_command, &mut p.pending_command);
         swap(&mut self.previous_tab, &mut p.previous_tab);
+        swap(&mut self.new_tab, &mut p.new_tab);
     }
 }
 
@@ -110,11 +112,15 @@ impl Workspace {
         if id == self.panes.focused || !self.panes.parked.contains_key(&id) {
             return;
         }
-        if self.renaming.is_some() || self.chat_renaming.is_some() || self.session_renaming.is_some() {
+        if self.renaming.is_some() || self.chat_renaming.is_some() {
             self.commit_rename(window, cx);
         }
+        self.new_tab.keys_gone();
         self.finish_note(cx);
+        self.settle_title(cx);
         self.flush_current(cx);
+        // Back here, a recording is no more the one just before.
+        self.editor.update(cx, |ed, _| ed.just_recorded = None);
         self.bring_in(id);
         self.sidebar_highlight = self.current;
         self.refocus_editor(window, cx);
@@ -122,18 +128,21 @@ impl Workspace {
         cx.notify();
     }
 
-    /// A new pane showing `note`, not yet in the layout.
+    /// A new pane showing `note` (or the new tab page, for `NEW_TAB`), not
+    /// yet in the layout.
     pub(crate) fn new_pane(&mut self, note: DocId, cx: &mut gpui::Context<Self>) -> Pane {
         let doc = self.lib(cx).get(note).cloned().unwrap_or_default();
-        let backlinks = super::shown_backlinks(self.lib(cx), Some(note));
+        let current = (note != crate::tabs::NEW_TAB).then_some(note);
+        let backlinks = super::shown_backlinks(self.lib(cx), current);
         let editor = Self::new_editor(doc, cx);
         editor.update(cx, |ed, _| ed.backlinks = backlinks);
+        crate::kept_undo::back(&self.shared, &editor, current, cx);
         let synced_rev = editor.read(cx).core.revision();
         Pane {
-            current: Some(note),
+            current,
             synced_rev,
             editor,
-            nav_history: vec![note],
+            nav_history: current.into_iter().collect(),
             nav_cursor: 0,
             tabs: crate::tabs::Tabs::new(Some(note)),
             tabs_faded: Default::default(),
@@ -153,14 +162,16 @@ impl Workspace {
             pending_new_child: false,
             pending_command: None,
             previous_tab: None,
+            new_tab: if current.is_none() { super::new_tab::NewTab::page() } else { Default::default() },
         }
     }
 
     /// Split the focused pane: `note` in a new pane on `side`, focused.
     pub(crate) fn split_with(&mut self, note: DocId, side: Side, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
-        if !self.lib(cx).contains(note) {
+        if note != crate::tabs::NEW_TAB && !self.lib(cx).contains(note) {
             return;
         }
+        self.note_to_front();
         let pane = self.new_pane(note, cx);
         let id = self.panes.new_id();
         let at = self.panes.focused;
@@ -204,7 +215,7 @@ impl Workspace {
     /// Move tab `d` to pane `to`: at gap `at` of its row (None: last), or
     /// split off on `side`. In its own row it's only reordered. A pane
     /// left with no tabs goes. What was typed is saved first.
-    fn move_tab(&mut self, d: super::TabDrag, to: PaneId, at: Option<usize>, side: Option<Side>, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+    pub(super) fn move_tab(&mut self, d: super::TabDrag, to: PaneId, at: Option<usize>, side: Option<Side>, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         let exists = |ws: &Self, p: PaneId| p == ws.panes.focused || ws.panes.parked.contains_key(&p);
         if !exists(self, d.pane) || !exists(self, to) {
             return;
@@ -230,8 +241,14 @@ impl Workspace {
         }
         let Some(tab) = self.tabs.take(d.index) else { return };
         let emptied = self.tabs.len() == 0;
+        // An empty new note is only moved, not left: it doesn't go.
+        let moved = tab.id;
+        let made_here = self.shared.update(cx, |sh, _| sh.made_here.remove(&moved));
         if !emptied {
             self.show_active_tab(window, cx);
+        } else {
+            // This pane goes: the note's undo goes along with the tab.
+            crate::kept_undo::leave(&self.shared, &self.editor, None, cx);
         }
         self.focus_pane(to, window, cx);
         match side {
@@ -249,6 +266,9 @@ impl Workspace {
                 let i = self.tabs.insert(tab, at);
                 self.switch_tab(i, window, cx);
             }
+        }
+        if made_here {
+            self.shared.update(cx, |sh, _| sh.made_here.insert(moved));
         }
         if emptied && from != self.panes.focused {
             self.panes.parked.remove(&from);
@@ -291,8 +311,11 @@ impl Workspace {
         }
         let i = leaves.iter().position(|&x| x == gone).unwrap_or(0);
         let next = if i > 0 { leaves[i - 1] } else { leaves[1] };
-        self.finish_note(cx);
-        self.flush_current(cx);
+        self.keep_new_tab_title(window, cx);
+        // Saved. A new note with nothing in it goes, as it does when its tab is
+        // left (unless another group or window shows it).
+        self.leave_note(cx);
+        crate::kept_undo::leave(&self.shared, &self.editor, None, cx);
         self.bring_in(next);
         self.panes.parked.remove(&gone);
         self.panes.layout.remove(gone);
@@ -315,6 +338,46 @@ impl Workspace {
             if p.current == Some(cur) {
                 p.editor.update(cx, |ed, cx| ed.adopt(core, cx));
                 p.synced_rev = core.revision();
+            }
+        }
+    }
+
+    /// Note `id`'s new title, in the library already, in every parked
+    /// pane's editor here showing it; the focused one too when `focused`.
+    pub(crate) fn title_in_panes(&mut self, id: DocId, title: &str, focused: bool, cx: &mut gpui::App) {
+        let front = focused.then_some((self.current, &self.editor, &mut self.synced_rev));
+        for (cur, editor, synced_rev) in front.into_iter().chain(self.panes.parked.values_mut().map(|p| (p.current, &p.editor, &mut p.synced_rev))) {
+            if cur != Some(id) || editor.read(cx).core.doc.title.text == title {
+                continue;
+            }
+            let in_step = editor.read(cx).core.revision() == *synced_rev;
+            editor.update(cx, |ed, cx| {
+                ed.core.rename(title);
+                cx.notify();
+            });
+            if in_step {
+                *synced_rev = editor.read(cx).core.revision();
+            }
+        }
+    }
+
+    /// `edit` in every editor here showing note `id`, focused or not,
+    /// which the library has already: one in step stays so.
+    pub(crate) fn edit_panes_of(&mut self, id: DocId, edit: &dyn Fn(&mut Vec<learning_skills_core::Block>) -> bool, cx: &mut gpui::App) {
+        let panes = std::iter::once((self.current, &self.editor, &mut self.synced_rev)).chain(self.panes.parked.values_mut().map(|p| (p.current, &p.editor, &mut p.synced_rev)));
+        for (_, editor, synced_rev) in panes.filter(|(cur, ..)| *cur == Some(id)) {
+            let in_step = editor.read(cx).core.revision() == *synced_rev;
+            let changed = editor.update(cx, |ed, cx| {
+                let changed = edit(&mut ed.core.doc.blocks);
+                if changed {
+                    ed.core.touch();
+                    ed.caret_in_text(cx);
+                    cx.notify();
+                }
+                changed
+            });
+            if changed && in_step {
+                *synced_rev = editor.read(cx).core.revision();
             }
         }
     }
@@ -342,6 +405,7 @@ impl Workspace {
         let mut shown = self.save_panes(cx);
         let me = cx.entity_id();
         crate::shared::for_other_windows(cx, me, |ws, _, cx| shown.extend(ws.save_panes(cx)));
+        self.take_given_titles(cx);
         shown.into_iter().filter_map(|id| Some((id, self.lib(cx).get(id)?.clone()))).collect()
     }
 
@@ -376,6 +440,7 @@ impl Workspace {
             let Some(doc) = self.lib(cx).get(id).filter(|d| **d != before).cloned() else { continue };
             let mut core = self.show_ai_edit_in_panes(id, &doc, None, cx);
             crate::shared::for_other_windows(cx, me, |ws, _, cx| core = ws.show_ai_edit_in_panes(id, &doc, core.take(), cx));
+            self.ai_wrote(id, cx);
         }
     }
 
@@ -417,6 +482,47 @@ impl Workspace {
         out
     }
 
+    /// Notes that are now others (`made`: old to new): what every pane and
+    /// tab here shows follows.
+    pub(crate) fn follow_notes(&mut self, made: &HashMap<DocId, DocId>) {
+        let to = |d: &mut DocId| *d = made.get(d).copied().unwrap_or(*d);
+        for d in [
+            &mut self.current,
+            &mut self.renaming,
+            &mut self.naming_new,
+            &mut self.subtree_pin,
+            &mut self.previous_tab,
+            &mut self.pending_tab,
+            &mut self.sidebar_highlight,
+            &mut self.subtree_highlight,
+            &mut self.tab_highlight,
+        ] {
+            d.iter_mut().for_each(to);
+        }
+        self.pending_backlink.iter_mut().for_each(|(d, _)| to(d));
+        self.pending_ask_selection.iter_mut().for_each(|(d, ..)| to(d));
+        self.pending_ask_picture.iter_mut().for_each(|(d, ..)| to(d));
+        self.picture_jobs.follow_notes(made);
+        if self.last_move.as_ref().is_some_and(|m| m.is_of(made)) {
+            self.last_move = None;
+        }
+        if self.last_moves.as_ref().is_some_and(|m| m.is_of(made)) {
+            self.last_moves = None;
+        }
+        self.new_tab.made.iter_mut().for_each(to);
+        self.nav_history.iter_mut().for_each(to);
+        self.tabs.follow_notes(made);
+        for p in self.panes.parked.values_mut() {
+            p.current.iter_mut().for_each(to);
+            p.pending_tab.iter_mut().for_each(to);
+            p.previous_tab.iter_mut().for_each(to);
+            p.pending_backlink.iter_mut().for_each(|(d, _)| to(d));
+            p.new_tab.made.iter_mut().for_each(to);
+            p.nav_history.iter_mut().for_each(to);
+            p.tabs.follow_notes(made);
+        }
+    }
+
     /// After a sync round: every pane reconciles its note
     /// (`reconcile_after_round`), each in its own state.
     pub(crate) fn reconcile_panes(
@@ -442,6 +548,10 @@ impl Workspace {
     /// it, or to `next_after_gone`, so nothing is typed into a note that's no
     /// longer there.
     pub(crate) fn leave_gone_notes(&mut self, cx: &mut gpui::Context<Self>) {
+        // Its id can be another note's later: the right panel's pin goes too.
+        if self.subtree_pin.is_some_and(|p| !self.lib(cx).contains(p)) {
+            self.subtree_pin = None;
+        }
         let was = self.panes.focused;
         for id in self.panes.layout.leaves() {
             if !self.bring_in(id) {
@@ -454,6 +564,12 @@ impl Workspace {
             let next = self.next_after_gone(cur, cx);
             self.sync_tabs(cx);
             match self.tabs.active_tab().cloned() {
+                // Beside it, an empty new tab: that page.
+                Some(beside) if beside.is_new() => {
+                    self.put_new_tab(cx);
+                    cx.notify();
+                    continue;
+                }
                 Some(beside) => (self.current, self.nav_history, self.nav_cursor) = (Some(beside.id), beside.history, beside.cursor),
                 None => {
                     self.forget_gone_history(cx);
@@ -701,7 +817,14 @@ fn render_node(ws: &mut Workspace, node: &Node, path: Path, header: bool, cx: &m
     }
 }
 
-/// The 1px line between two panes, in a 7pt grab strip: a drag resizes,
+fn line_color() -> gpui::Hsla {
+    if crate::flat::on() { crate::design::color::flat_line() } else { crate::design::color::border() }
+}
+
+/// The grab strip between two panes.
+pub(crate) const SPLIT_W: f32 = 7.;
+
+/// The 1px line between two panes, in its grab strip: a drag resizes,
 /// a double-click sets it back to half.
 fn divider(path: Path, cx: &mut gpui::Context<Workspace>) -> gpui::AnyElement {
     use gpui::prelude::*;
@@ -710,12 +833,12 @@ fn divider(path: Path, cx: &mut gpui::Context<Workspace>) -> gpui::AnyElement {
         .id(("pane-divider", id))
         .debug_selector(move || format!("pane-divider-{id}"))
         .flex_none()
-        .w(gpui::px(7.))
+        .w(gpui::px(SPLIT_W))
         .h_full()
         .flex()
         .justify_center()
         .cursor(gpui::CursorStyle::ResizeLeftRight)
-        .child(gpui::div().w(gpui::px(1.)).h_full().bg(crate::design::color::border()))
+        .child(gpui::div().w(gpui::px(1.)).h_full().bg(line_color()))
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(move |ws, ev: &gpui::MouseDownEvent, _, cx| {
@@ -759,12 +882,14 @@ fn pane_column(ws: &mut Workspace, id: PaneId, header: bool, cx: &mut gpui::Cont
             // The editor scrolls itself (its list).
             gpui::div()
                 .id("editor-scroll-wrap")
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .flex()
                 .flex_col()
-                .child(ws.editor.clone()),
+                .child(ws.editor.clone())
+                .children(super::new_tab::render(ws, cx)),
         )
         // Where it is, for a note dragged onto it (`tree_drag`), and for
         // its tab strip in the title row (drawn again if it moved).
@@ -856,6 +981,9 @@ pub(crate) fn title_strips(ws: &mut Workspace, cx: &mut gpui::Context<Workspace>
     let mut out = Vec::new();
     for (n, &id) in leaves.iter().enumerate() {
         let Some((x, w)) = ws.title_strips.strip(id) else { continue };
+        // Flat: its first tab as far from the line before it as the first
+        // pane's from the sidebar's (the line is in the middle of 7).
+        let (x, w) = if crate::flat::on() && n > 0 { (x - 3., w + 3.) } else { (x, w) };
         if !ws.bring_in(id) {
             continue;
         }
@@ -879,7 +1007,7 @@ pub(crate) fn title_strips(ws: &mut Workspace, cx: &mut gpui::Context<Workspace>
                     .bottom_0()
                     .left(gpui::px(x + w + 3.))
                     .w(gpui::px(1.))
-                    .bg(crate::design::color::border())
+                    .bg(line_color())
                     .into_any_element(),
             );
         }
@@ -898,14 +1026,13 @@ fn pane_tab_strip(ws: &Workspace, id: PaneId, focused: bool, cx: &mut gpui::Cont
         .debug_selector(move || format!("pane-close-{id}"))
         .flex_none()
         .size(gpui::px(24.))
-        .mb(gpui::px(6.))
         .flex()
         .items_center()
         .justify_center()
         .rounded(gpui::px(crate::design::shape::radius()))
         .cursor_pointer()
         .no_drag()
-        .hover(|d| d.bg(crate::design::color::hover_on_page()))
+        .hover(|d| d.bg(crate::design::color::sidebar_hover()))
         .child(crate::design::icon("x", 14., crate::design::color::muted_foreground()))
         .tip("Close Pane", None)
         .on_click(cx.listener(move |ws, _, window, cx| {
@@ -918,8 +1045,8 @@ fn pane_tab_strip(ws: &Workspace, id: PaneId, focused: bool, cx: &mut gpui::Cont
         .relative()
         .size_full()
         .flex()
-        .items_end()
-        .px(gpui::px(super::TAB_AREA_PAD))
+        .items_center()
+        .px(gpui::px(super::tab_area_pad()))
         .child(super::tab_row(ws, id, true, focused, cx))
         .child(close)
         .child(crate::tree_drag::measure_tab_bar(&ws.drop_zones, id))

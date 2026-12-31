@@ -6,6 +6,9 @@
 use super::{color, shadow};
 use gpui::*;
 
+/// The search's corners, and those of a row in it.
+pub const SEARCH_R: f32 = 18.;
+pub const SEARCH_ROW_R: f32 = 10.;
 pub const CARD_W: f32 = 880.;
 /// An alert's card (a message and its buttons): narrower.
 pub const ALERT_W: f32 = 520.;

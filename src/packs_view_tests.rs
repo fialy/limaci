@@ -23,6 +23,7 @@ fn summary(i: usize, title: &str) -> Summary {
         version: 3,
         updated_at: 1_797_000_000,
         downloads: 1234,
+        author_id: None,
     }
 }
 
@@ -55,6 +56,7 @@ fn detail(s: &Summary) -> Detail {
         updated_at: 1_797_000_000,
         listed: true,
         downloads_by_version: None,
+        author_id: s.author_id.clone(),
     }
 }
 
@@ -102,8 +104,8 @@ impl PacksApi for Fake {
     fn unpublish(&self, _: &str, _: &str) -> Result<(), PackError> {
         Err(PackError::NotFound)
     }
-    fn mine(&self, _: &str) -> Result<Vec<learning_skills_net::packs::MyPack>, PackError> {
-        Ok(vec![])
+    fn mine(&self, _: &str) -> Result<learning_skills_net::packs::Mine, PackError> {
+        Ok(Default::default())
     }
     fn report(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), PackError> {
         Err(PackError::NotFound)
@@ -120,6 +122,7 @@ fn open<'a>(cx: &'a mut TestAppContext, online: bool) -> (Entity<Workspace>, Arc
         crate::editor::init(cx);
         let tokens = Arc::new(crate::account_client::MemoryTokens::default());
         let api = Arc::new(learning_skills_net::account::HttpAccount::new("https://packs.invalid"));
+        cx.set_global(crate::packs_ui::FindPacksOn);
         cx.set_global(Backend { server: online.then(|| "https://api.example.test".to_string()), api, tokens, packs: f });
     });
     let (ws, cx) = cx.add_window_view(|window, cx| Workspace::new_in(window, cx));
@@ -258,6 +261,19 @@ fn a_pack_removed_meanwhile_says_so(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("packs-download").is_none());
 }
 
+/// One we took down isn't blamed on its author.
+#[gpui::test]
+fn a_pack_taken_down_isnt_said_to_be_removed_by_its_author(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("packs-preview-taken-down");
+    let (ws, fake, cx) = open(cx, true);
+    find_packs(cx);
+    *fake.fail.lock().unwrap() = Some(PackError::Gone("This pack was removed.".into()));
+    click(cx, "packs-row-0");
+    let v = view(&ws, cx);
+    assert_eq!(v.read_with(cx, |v, _| v.notice()).as_deref(), Some("This pack was removed. Copies people downloaded are theirs to keep."));
+}
+
 #[gpui::test]
 fn escape_closes_find_packs(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
@@ -301,4 +317,22 @@ fn the_servers_refusals_read_as_sentences() {
     let said = E::Refused { code: "paused".into(), message: "Publishing is paused until 6 pm. Your notes are fine.".into() };
     assert_eq!(super::message(&said), "Publishing is paused until 6 pm. Your notes are fine.");
     assert_eq!(super::details(&said), None);
+}
+
+/// Whatever the server sends, the preview shows no picture but the
+/// pack's own: one from the web would tell its website who looked.
+#[test]
+fn a_preview_shows_no_picture_from_the_web() {
+    use learning_skills_core::{Block, BlockKind};
+    fn shown(blocks: &[Block]) -> Vec<String> {
+        blocks.iter().flat_map(|b| {
+            let own = match &b.kind { BlockKind::Image { src, .. } => Some(src.clone()), _ => None };
+            own.into_iter().chain(shown(&b.children))
+        }).collect()
+    }
+    let mut d = detail(&summary(1, "Shapes"));
+    d.first_notes[0].markdown = "![](https://example.org/a.png)\n\n!&#91;b&#93;(//example.org/b.png)\n\n![](pictures/c.png)\n\nWords.\n".into();
+    let blocks = super::note_blocks(&d, 0).unwrap();
+    assert_eq!(shown(&blocks), ["pictures/c.png"]);
+    assert_eq!(blocks.last().unwrap().text.text, "Words.");
 }

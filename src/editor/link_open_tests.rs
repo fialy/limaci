@@ -120,38 +120,120 @@ fn copy_puts_the_target_on_the_clipboard(cx: &mut TestAppContext) {
     assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some(t));
 }
 
-/// A YouTube video plays in the app: not in the browser, by any way of
-/// following its link. Its menu still has the browser.
-#[cfg(target_os = "macos")]
-#[gpui::test]
-fn a_youtube_video_plays_in_the_app(cx: &mut TestAppContext) {
-    let _d = files("a_youtube_video_plays_in_the_app");
-    let t = "https://www.youtube.com/watch?v=jNQXAC9IVRw&t=30";
-    let (ed, cx, _) = open(t, cx);
-    let played = Rc::new(RefCell::new(Vec::new()));
+fn right_click(ed: &Entity<Editor>, cx: &mut VisualTestContext) {
+    let p = ed.read_with(cx, |ed, _| ed.text_cache.borrow().get(&BlockId(1)).expect("laid out").rects_for(6..9)[0].center());
+    cx.simulate_mouse_down(p, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(p, MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// The videos asked for: the id, where it starts, and the link's block.
+type Played = Rc<RefCell<Vec<(String, u32, Option<BlockId>)>>>;
+
+fn played(ed: &Entity<Editor>, cx: &mut VisualTestContext) -> Played {
+    let played = Played::default();
     let p = played.clone();
     cx.update(|_, cx| {
-        cx.subscribe(&ed, move |_, ev: &EditorEvent, _| {
+        cx.subscribe(ed, move |_, ev: &EditorEvent, _| {
             if let EditorEvent::PlayVideo { video, block } = ev {
-                p.borrow_mut().push((video.id().to_string(), *block));
+                p.borrow_mut().push((video.id().to_string(), video.start_s(), *block));
             }
         })
         .detach()
     });
-    click(&ed, cx);
-    menu_open(&ed, t, cx);
-    assert_eq!(*played.borrow(), vec![("jNQXAC9IVRw".to_string(), Some(BlockId(1))); 2]);
-    assert_eq!(cx.opened_url(), None, "not the browser");
-    // The menu's row.
-    let p = ed.read_with(cx, |ed, _| ed.text_cache.borrow().get(&BlockId(1)).unwrap().rects_for(6..9)[0].center());
-    cx.simulate_mouse_down(p, MouseButton::Right, Modifiers::none());
-    cx.simulate_mouse_up(p, MouseButton::Right, Modifiers::none());
+    played
+}
+
+const SHADOW: &str = "ctx-link-shadow";
+
+/// The owner, 2026-12-31: a YouTube link opens in the browser as it was
+/// written, by a click (⌘ and ⌥ too), the menu's Open and Vim's keys;
+/// only its menu's own row plays it in the app, from its time.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn a_youtube_link_opens_the_browser_and_its_menu_the_shadowing_window(cx: &mut TestAppContext) {
+    let _d = files("a_youtube_link_opens_the_browser_and_its_menu_the_shadowing_window");
+    for (t, start) in [
+        ("https://www.youtube.com/watch?v=jNQXAC9IVRw", 0),
+        ("https://www.youtube.com/watch?v=jNQXAC9IVRw&t=1m30s", 90),
+        ("https://youtu.be/jNQXAC9IVRw?t=30", 30),
+        ("https://www.youtube.com/shorts/jNQXAC9IVRw", 0),
+        ("https://www.youtube.com/live/jNQXAC9IVRw", 0),
+        ("https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PLabc&index=2", 0),
+    ] {
+        for how in ["click", "cmd", "alt", "menu", "enter", "gx"] {
+            let (ed, cx, _) = open(t, cx);
+            let played = played(&ed, cx);
+            // The test platform keeps the last address it opened.
+            cx.update(|_, cx| cx.open_url("nothing"));
+            let p = ed.read_with(cx, |ed, _| ed.text_cache.borrow().get(&BlockId(1)).expect("laid out").rects_for(6..9)[0].center());
+            match how {
+                "click" => click(&ed, cx),
+                "cmd" => cx.simulate_click(p, Modifiers::command()),
+                "alt" => cx.simulate_click(p, Modifiers::alt()),
+                "menu" => {
+                    right_click(&ed, cx);
+                    let row = cx.debug_bounds("ctx-link-open").expect("Open");
+                    cx.simulate_click(row.center(), Modifiers::none());
+                }
+                keys => {
+                    ed.update(cx, |ed, cx| {
+                        ed.set_vim(true, false, cx);
+                        ed.core.sel = Some(learning_skills_core::Sel::caret(learning_skills_core::Pos { block: BlockId(1), offset: 7 }));
+                    });
+                    cx.update(|window, cx| window.focus(&ed.read(cx).focus.clone(), cx));
+                    cx.simulate_keystrokes(if keys == "gx" { "g x" } else { keys });
+                }
+            }
+            cx.run_until_parked();
+            assert_eq!(cx.opened_url().as_deref(), Some(t), "{how}: the browser, the whole link");
+            assert!(played.borrow().is_empty(), "{how}: no window");
+        }
+        let (ed, cx, _) = open(t, cx);
+        let played = played(&ed, cx);
+        cx.update(|_, cx| cx.open_url("nothing"));
+        right_click(&ed, cx);
+        let row = cx.debug_bounds(SHADOW).unwrap_or_else(|| panic!("{t}: its row"));
+        cx.simulate_click(row.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(*played.borrow(), [("jNQXAC9IVRw".to_string(), start, Some(BlockId(1)))], "{t}");
+        assert_eq!(cx.opened_url().as_deref(), Some("nothing"), "{t}: not the browser too");
+        assert!(cx.debug_bounds(SHADOW).is_none(), "the menu closed");
+    }
+}
+
+/// Only a link to one video has the row.
+#[gpui::test]
+fn no_other_link_has_the_shadowing_row(cx: &mut TestAppContext) {
+    let _d = files("no_other_link_has_the_shadowing_row");
+    for t in [
+        "https://example.com",
+        "https://www.youtube.com/@someone",
+        "https://www.youtube.com/playlist?list=PLabc",
+        "https://youtube.com.example.com/watch?v=jNQXAC9IVRw",
+        "https://claude.ai/artifact/notSaved99",
+        "mailto:a@example.com",
+        "report.pdf",
+        "#Heading",
+    ] {
+        let (ed, cx, _) = open(t, cx);
+        right_click(&ed, cx);
+        assert!(cx.debug_bounds("ctx-link-open").is_some(), "{t}: the menu");
+        assert!(cx.debug_bounds(SHADOW).is_none(), "{t}");
+    }
+}
+
+/// By the keyboard: the menu at the caret has the row too.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn the_keyboards_menu_has_the_shadowing_row(cx: &mut TestAppContext) {
+    let _d = files("the_keyboards_menu_has_the_shadowing_row");
+    let (ed, cx, _) = open("https://youtu.be/jNQXAC9IVRw", cx);
+    ed.update(cx, |ed, _| ed.core.sel = Some(learning_skills_core::Sel::caret(learning_skills_core::Pos { block: BlockId(1), offset: 7 })));
+    cx.update(|window, cx| window.focus(&ed.read(cx).focus.clone(), cx));
+    cx.simulate_keystrokes("shift-f10");
     cx.run_until_parked();
-    let row = cx.debug_bounds("ctx-link-browser").expect("Open in Browser");
-    cx.simulate_click(row.center(), Modifiers::none());
-    cx.run_until_parked();
-    assert!(cx.opened_url().is_some_and(|u| u.starts_with("https://www.youtube.com/watch?v=jNQXAC9IVRw")));
-    assert_eq!(played.borrow().len(), 2);
+    assert!(cx.debug_bounds(SHADOW).is_some());
 }
 
 /// A page with a copy here opens in its window, one the assistant made too;
@@ -213,7 +295,19 @@ fn a_youtube_link_in_a_cell_names_its_table(cx: &mut TestAppContext) {
         ed.core.sel = Some(learning_skills_core::Sel::caret(learning_skills_core::Pos { block: cell, offset: 0 }));
         b.id
     });
-    menu_open(&ed, t, cx);
+    let link = ed.read_with(cx, |ed, _| {
+        let at = ed.core.sel.expect("the caret").caret;
+        ed.link_under(at).expect("a link").0
+    });
+    // The words chosen are somewhere else by now: the link's own place counts.
+    ed.update(cx, |ed, cx| {
+        ed.core.sel = None;
+        ed.open_menu(super::spell::ContextMenu { at: gpui::point(gpui::px(40.), gpui::px(40.)), word: None, table: None, link: Some(link), solid: None }, cx)
+    });
+    cx.run_until_parked();
+    let row = cx.debug_bounds(SHADOW).expect("its row");
+    cx.simulate_click(row.center(), Modifiers::none());
+    cx.run_until_parked();
     assert_eq!(*seen.borrow(), [Some(table)]);
 }
 
@@ -298,7 +392,7 @@ fn what_isnt_an_attachment_is_refused(cx: &mut TestAppContext) {
     }
 }
 
-/// The app's own pack link ("Open in Robora") opens Find Packs inside the
+/// The app's own pack link ("Open in Limaci") opens Find Packs inside the
 /// app, never through the system; a bad one, or another robora: link, is
 /// refused.
 #[gpui::test]

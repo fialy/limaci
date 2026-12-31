@@ -1,6 +1,7 @@
-//! The right-side subtree panel. Shows the currently selected doc as
-//! the root of a rooted tree and virtualizes its descendants with
-//! `uniform_list` so a deeply branched note scrolls smoothly.
+//! The right-side subtree panel. Shows the open note, or the one its
+//! header's pin holds it on (`Workspace::subtree_root`), as the root of a
+//! rooted tree and virtualizes its descendants with `uniform_list` so a
+//! deeply branched note scrolls smoothly.
 //!
 //! Its rows are the sidebar's (`sidebar::doc_row`, in `Slot::Subtree`):
 //! the same size, ⋯ menu and rename, folded in this panel's own set
@@ -8,6 +9,7 @@
 //! between the two panels; the header takes a drop into the root.
 
 use crate::app::Workspace;
+use crate::design::tooltip::Tipped;
 use crate::design::{Pointer, color};
 use crate::sidebar::Slot;
 use gpui::prelude::FluentBuilder;
@@ -23,21 +25,74 @@ pub(crate) const ROW_X: f32 = 8.;
 pub(crate) const ROW_PAD: f32 = 8.;
 pub(crate) const TITLE_GAP: f32 = 4.;
 pub(crate) const ROW_R: f32 = 6.;
-pub(crate) const TEXT: f32 = 14.;
+
+impl Workspace {
+    /// The note the right panel lists the notes under: the pinned one
+    /// while it's in the library, else the open note.
+    pub(crate) fn subtree_root(&self, cx: &App) -> Option<DocId> {
+        self.pinned_root(cx).or(self.current)
+    }
+
+    fn pinned_root(&self, cx: &App) -> Option<DocId> {
+        self.subtree_pin.filter(|&id| self.lib(cx).get(id).is_some())
+    }
+
+    /// Where the arrow over the list goes: the open note's parent. None at
+    /// the top level, and when the open note isn't the listed one or under
+    /// it (the panel is pinned on another).
+    pub(crate) fn subtree_up(&self, cx: &App) -> Option<DocId> {
+        let (lib, root, open) = (self.lib(cx), self.subtree_root(cx)?, self.current?);
+        let mut at = Some(open);
+        while at.is_some_and(|id| id != root) {
+            at = at.and_then(|id| lib.parent(id));
+        }
+        at.and(lib.parent(open)).filter(|&id| lib.contains(id))
+    }
+
+    /// Where Return on the line over the list goes: up, as its arrow does,
+    /// else to the listed note. None: that one is open.
+    pub(crate) fn subtree_back(&self, cx: &App) -> Option<DocId> {
+        self.subtree_up(cx).or_else(|| self.subtree_root(cx).filter(|&id| self.current != Some(id)))
+    }
+
+    /// Back to `to` by the line over the list: the pin goes off with it
+    /// (the owner, 2026-12-30), so the panel follows the open note again.
+    pub(crate) fn go_back_to(&mut self, to: DocId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.subtree_pin.take().is_some() {
+            self.subtree_highlight = None;
+        }
+        self.open(to, window, cx);
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// The header's pin: the panel stays on the note it lists while others
+    /// open; again, and it follows the open note. Kept with the window.
+    pub(crate) fn toggle_subtree_pin(&mut self, cx: &mut Context<Self>) {
+        self.subtree_pin = if self.pinned_root(cx).is_some() { None } else { self.current };
+        // Its keys' row may not be in the list shown now.
+        self.subtree_highlight = None;
+        self.save_session(cx);
+        cx.notify();
+    }
+}
 
 pub fn render(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
-    let current = ws.current.and_then(|id| ws.lib(cx).get(id).map(|d| (id, d.title.text.clone())));
-    let (header_label, flat) = match current {
+    let root = ws.subtree_root(cx);
+    let listed = root.and_then(|id| ws.lib(cx).get(id).map(|d| (id, d.title.text.clone())));
+    let (name, flat) = match listed {
         Some((id, title)) => {
             let stripped = learning_skills_core::format::markdown::strip_markdown(&title);
-            let label = if stripped.is_empty() { "Untitled".to_string() } else { stripped };
-            let flat = flat_descendants(ws.lib(cx), &ws.sh(cx).subtree_collapsed, id);
-            (label, flat)
+            // A new note: no name yet, and nothing over it.
+            let new = stripped.is_empty() && ws.current == Some(id) && ws.subtree_up(cx).is_none();
+            let name = (!new).then(|| if stripped.is_empty() { "Untitled".to_string() } else { stripped });
+            (name, flat_descendants(ws.lib(cx), &ws.sh(cx).subtree_collapsed, id))
         }
-        None => ("\u{2014}".to_string(), Vec::new()),
+        None => (None, Vec::new()),
     };
-    let add_target = ws.current;
     let total = flat.len();
+    // Only while the line has somewhere to go: never on an empty one.
+    let line_keys = ws.subtree_highlight.is_some() && ws.subtree_highlight == root && ws.subtree_back(cx).is_some() && ws.panel_ring(crate::app::PanelKeys::Subtree);
     let flat = std::rc::Rc::new(flat);
 
     let panel = div()
@@ -47,15 +102,18 @@ pub fn render(ws: &Workspace, _window: &mut Window, cx: &mut Context<Workspace>)
         // rows: the keys here, with no ring until a key is pressed.
         .on_click(cx.listener(|ws, _: &gpui::ClickEvent, window, cx| ws.clicked_in_panel(crate::app::PanelKeys::Subtree, window, cx)))
         .relative()
-        .w(px(ws.right_w()))
+        .w_full()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
         .pt(px(20.))
         // With no children there's no row to ring: the ring goes on the +.
-        .child(header(ws, header_label, add_target, total == 0 && ws.panel_ring(crate::app::PanelKeys::Subtree), cx))
-        .when(total == 0, |d| d.child(empty_state()))
+        // No note is open (the new tab page): nothing.
+        .when_some(root, |d, root| {
+            d.child(header(ws, name, root, line_keys, total == 0 && !line_keys && ws.panel_ring(crate::app::PanelKeys::Subtree), cx))
+                .when(total == 0, |d| d.child(empty_state()))
+        })
         .child(
             uniform_list(
                 "subtree-rows",
@@ -99,33 +157,103 @@ fn push(lib: &Library, folded: &HashSet<DocId>, id: DocId, depth: usize, out: &m
     }
 }
 
-/// The root's name, and "+" for a new child. A row dropped here goes into
-/// the root, last: it's measured for `tree_drag`.
-fn header(ws: &Workspace, label: String, parent: Option<DocId>, ring: bool, cx: &mut Context<Workspace>) -> AnyElement {
-    let add_enabled = parent.is_some();
+/// The arrow's box; with the name's own padding, the name starts where the
+/// rows' titles do.
+const ARROW_W: f32 = 22.;
+const NAME_PAD: f32 = ROW_PAD + crate::sidebar::CHEVRON_BOX + TITLE_GAP - ARROW_W;
+
+/// The listed note's name on top: grey while another note is open, and no
+/// box either way (the owner, 2026-12-30).
+fn name_color(open: bool) -> Hsla {
+    if open { color::foreground() } else { color::muted_foreground() }
+}
+
+/// The one line over the list, always at the same place (the owner,
+/// 2026-12-30): up to the open note's parent, the listed note's name, the
+/// pin that keeps the panel on it, and "+" for a new child. With no way up
+/// there's no arrow, and a new note has no `name`: their room stays, so
+/// nothing moves when they come (the owner, 2026-12-30). A row dropped
+/// here goes into the listed note, last: it's measured for `tree_drag`.
+/// `keys`: the panel's keys are on it; `ring`: on its +.
+fn header(ws: &Workspace, name: Option<String>, root: DocId, keys: bool, ring: bool, cx: &mut Context<Workspace>) -> AnyElement {
+    let pinned = ws.pinned_root(cx).is_some();
+    let up = ws.subtree_up(cx).map(|id| {
+        let name = ws.lib(cx).get(id).map(|d| learning_skills_core::format::markdown::strip_markdown(&d.title.text)).filter(|t| !t.is_empty());
+        (id, format!("Up to {}", name.unwrap_or_else(|| "Untitled".into())))
+    });
+    let open = ws.current == Some(root);
     div()
+        .debug_selector(|| "subtree-line".into())
         .relative()
+        .flex_none()
         .flex()
+        .h(px(30.))
         .items_center()
-        .gap(px(6.))
-        .pl(px(16.))
-        .pr(px(8.))
+        .mx(px(ROW_X))
         .mb(px(8.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(crate::design::shape::ui_caption()))
-                .text_color(color::muted_foreground())
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label.to_uppercase()),
-        )
-        .when(add_enabled, |d| {
+        .child(div().flex_none().w(px(ARROW_W)).h_full().when_some(up, |d, (to, says)| {
             d.child(
                 div()
+                    .id("subtree-up")
+                    .debug_selector(|| "subtree-up".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(says.clone())
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(ROW_R))
+                    .child(crate::design::icons::icon("chevron-left", 16., color::sidebar_text()))
+                    .cursor_control()
+                    .hover(|d| d.bg(color::accent_hover()))
+                    .tip_wrapped(says)
+                    .on_click(cx.listener(move |ws, _, window, cx| ws.go_back_to(to, window, cx))),
+            )
+        }))
+        .child(match name {
+            None => div().flex_1().into_any_element(),
+            Some(name) => div()
+                .id("subtree-name")
+                .debug_selector(|| "subtree-name".into())
+                .role(gpui::Role::Button)
+                .aria_label(if open { format!("{name}, open") } else { name.clone() })
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .pl(px(NAME_PAD))
+                .pr(px(6.))
+                .mr(px(6.))
+                .rounded(px(ROW_R))
+                .text_size(px(crate::design::shape::ui_text()))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(name_color(open))
+                .tip_wrapped(name.clone())
+                .when(!open, |d| {
+                    d.cursor_control().hover(|d| d.bg(color::accent_hover())).on_click(cx.listener(move |ws, _, window, cx| ws.go_back_to(root, window, cx)))
+                })
+                .child(div().min_w_0().truncate().child(name))
+                .into_any_element(),
+        })
+        .map(|d| {
+            let tip = if pinned { "Unpin (Follow the Open Note)" } else { "Pin (Stay on This Note)" };
+            d.child(
+                crate::design::button::icon_toggle("subtree-pin", "pin", pinned)
+                    .debug_selector(move || if pinned { "subtree-pin-on" } else { "subtree-pin-off" }.into())
+                    .role(gpui::Role::Button)
+                    .aria_label(tip)
+                    .tip(tip, None)
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        // Not a click in the panel: the keys stay where they are.
+                        cx.stop_propagation();
+                        ws.toggle_subtree_pin(cx);
+                    })),
+            )
+            .child(
+                div()
                     .id("subtree-add-child")
+                    .ml(px(6.))
                     .debug_selector(|| "subtree-add-child-box".into())
                     .relative()
                     .occlude()
@@ -152,10 +280,21 @@ fn header(ws: &Workspace, label: String, parent: Option<DocId>, ring: bool, cx: 
                         )
                     })
                     .on_click(cx.listener(move |ws, _, window, cx| {
-                        if let Some(p) = parent {
-                            ws.add_child_in_place(p, crate::sidebar::Slot::Subtree, window, cx);
-                        }
+                        ws.add_child_in_place(root, crate::sidebar::Slot::Subtree, window, cx);
                     })),
+            )
+        })
+        .when(keys, |d| {
+            let at = ws.panel_key_row.clone();
+            d.child(
+                div()
+                    .debug_selector(|| "panel-key-row".into())
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(ROW_R))
+                    .border_2()
+                    .border_color(color::ring())
+                    .child(canvas(move |b, _, _| at.set(Some(b)), |_, _, _, _| {}).size_full()),
             )
         })
         .child(crate::tree_drag::measure(&ws.drop_zones.subtree_header))
@@ -182,6 +321,14 @@ mod tests {
     use super::flat_descendants;
     use learning_skills_core::Library;
     use std::collections::HashSet;
+
+    /// The name on top has the text's colour only while its note is open.
+    #[test]
+    fn the_name_on_top_is_grey_while_another_note_is_open() {
+        use crate::design::color;
+        assert_eq!([super::name_color(true), super::name_color(false)], [color::foreground(), color::muted_foreground()]);
+        assert_ne!(super::name_color(true), super::name_color(false));
+    }
 
     #[test]
     fn folding_a_row_hides_its_descendants_and_unfolding_brings_them_back() {

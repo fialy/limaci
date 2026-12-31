@@ -1,6 +1,7 @@
-//! The AI's working mark: the spinning rings, at the transcript's end from
-//! Send until the turn is over, a caret while text streams, and Live's sign
-//! by its badge.
+//! The AI's working mark, at the transcript's end from Send until the turn
+//! is over, a caret while text streams, and Live's sign by its badge. The
+//! transcript's end is the last-three look's; the pill's mark:
+//! `step_pill_tests`; how it's drawn: `line_mark_tests`.
 
 use super::{LAYERS, LiveSign, Move};
 use crate::agent_panel::{ClaudeEvent, Line};
@@ -10,6 +11,7 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 
 fn open(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     crate::persistence::write_meta(crate::update_check::CHECKED_KEY, &crate::persistence::now().to_string());
+    crate::persistence::write_meta(crate::live_steps::LOOK_KEY, "three");
     cx.update(|cx| {
         crate::app::init(cx);
         crate::editor::init(cx);
@@ -43,48 +45,48 @@ fn result(text: &str) -> RunEvent {
     RunEvent::Claude(ClaudeEvent::Result { text: text.into(), is_error: false, session: None, resume_failed: false })
 }
 
-/// The marks on screen, each with its words, and whether it moves. (The
-/// words' own, as VoiceOver reads them.)
-fn marks(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(&'static str, String, bool)> {
+/// The marks on screen, each with its words. (The words' own, as
+/// VoiceOver reads them.)
+fn marks(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<(&'static str, String)> {
     let words = ws.read_with(cx, |ws, cx| ws.chat.read(cx).state_words());
-    let moving = cx.debug_bounds("mark-moving").is_some();
     let at = [("agent-working", "end"), ("agent-activity", "above the field")];
-    at.into_iter().filter(|(id, _)| cx.debug_bounds(id).is_some()).map(|(_, w)| (w, words.clone(), moving)).collect()
+    at.into_iter().filter(|(id, _)| cx.debug_bounds(id).is_some()).map(|(_, w)| (w, words.clone())).collect()
 }
 
-/// One moving mark at the transcript's end, saying `words`.
+/// One mark at the transcript's end, saying `words`.
 #[track_caller]
 fn at_the_end(ws: &Entity<Workspace>, words: &str, cx: &mut VisualTestContext) {
-    assert_eq!(marks(ws, cx), [("end", words.to_string(), true)]);
+    assert_eq!(marks(ws, cx), [("end", words.to_string())]);
     let (mark, field) = (cx.debug_bounds("agent-working-mark").unwrap(), cx.debug_bounds("agent-composer").unwrap());
     assert!(mark.bottom() <= field.top() && cx.debug_bounds("agent-working-words").is_some(), "in sight, with its words");
-    assert_eq!(mark.size.width, gpui::px(super::SIDE));
+    assert_eq!(mark.size.width, gpui::px(crate::line_mark::SIDE));
 }
 
-/// A whole turn: the rings from Send to the end, in every state, and with
+/// A whole turn: the mark from Send to the end, in every state, and with
 /// the state's words; "Writing…" while its text comes.
 #[gpui::test]
-fn the_rings_turn_for_the_whole_turn(cx: &mut TestAppContext) {
+fn the_mark_is_there_for_the_whole_turn(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("mark-working");
     let (ws, cx) = open(cx);
     assert!(marks(&ws, cx).is_empty(), "nothing before Send");
     let tx = send(&ws, cx);
-    at_the_end(&ws, "Starting\u{2026}", cx);
+    at_the_end(&ws, "Getting ready\u{2026}", cx);
     step(&tx, RunEvent::Claude(ClaudeEvent::MessageStart), cx);
     at_the_end(&ws, "Thinking\u{2026}", cx);
     step(&tx, RunEvent::Claude(ClaudeEvent::Delta("Let me look.".into())), cx);
-    at_the_end(&ws, "Writing\u{2026}", cx);
+    at_the_end(&ws, "Writing the answer\u{2026}", cx);
+    assert!(cx.debug_bounds("line-pencil").is_some());
     let (text, mark) = (cx.debug_bounds("agent-scroll").unwrap(), cx.debug_bounds("agent-working-mark").unwrap());
     assert!(mark.top() > text.top() + gpui::px(40.), "under the question and the text");
     step(&tx, RunEvent::Claude(ClaudeEvent::ToolUse("mcp__learning-skills-app__search".into())), cx);
     at_the_end(&ws, "Thinking\u{2026}", cx);
     ws.update(cx, |ws, cx| ws.chat.update(cx, |c, cx| c.tool_called("search", &serde_json::json!({ "query": "trees" }), cx)));
     cx.run_until_parked();
-    at_the_end(&ws, "Searching for \u{201C}trees\u{201D}\u{2026}", cx);
+    at_the_end(&ws, "Looking for \u{201C}trees\u{201D}\u{2026}", cx);
     step(&tx, RunEvent::Claude(ClaudeEvent::MessageStart), cx);
     step(&tx, RunEvent::Claude(ClaudeEvent::Delta("Added it.".into())), cx);
-    at_the_end(&ws, "Writing\u{2026}", cx);
+    at_the_end(&ws, "Writing the answer\u{2026}", cx);
     step(&tx, result("Added it."), cx);
     assert!(marks(&ws, cx).is_empty() && cx.debug_bounds("mark-moving").is_none(), "gone at the result");
     // The transcript's lines are as before: no placeholder in the log.
@@ -94,14 +96,14 @@ fn the_rings_turn_for_the_whole_turn(cx: &mut TestAppContext) {
 
 /// They go with Stop and with an error, also in the middle of the text.
 #[gpui::test]
-fn stop_and_an_error_take_the_rings_away(cx: &mut TestAppContext) {
+fn stop_and_an_error_take_the_mark_away(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("mark-stopped");
     let (ws, cx) = open(cx);
     for stopped in [true, false] {
         let tx = send(&ws, cx);
         step(&tx, RunEvent::Claude(ClaudeEvent::Delta("Two notes".into())), cx);
-        at_the_end(&ws, "Writing\u{2026}", cx);
+        at_the_end(&ws, "Writing the answer\u{2026}", cx);
         if stopped {
             ws.update(cx, |ws, cx| _ = ws.stop_ai(cx));
             cx.run_until_parked();
@@ -130,11 +132,11 @@ fn ollamas_turn_has_them_too(cx: &mut TestAppContext) {
         ws.send_agent_message(window, cx);
     });
     cx.run_until_parked();
-    at_the_end(&ws, "Starting\u{2026}", cx);
+    at_the_end(&ws, "Getting ready\u{2026}", cx);
     for (ev, words) in [
-        (AssistantText("Let me look.".into()), "Writing\u{2026}"),
-        (ToolCall("search".into(), serde_json::json!({ "query": "trees" })), "Searching for \u{201C}trees\u{201D}\u{2026}"),
-        (AssistantText("Two notes.".into()), "Writing\u{2026}"),
+        (AssistantText("Let me look.".into()), "Writing the answer\u{2026}"),
+        (ToolCall("search".into(), serde_json::json!({ "query": "trees" })), "Looking for \u{201C}trees\u{201D}\u{2026}"),
+        (AssistantText("Two notes.".into()), "Writing the answer\u{2026}"),
     ] {
         tx.send_blocking(ev).unwrap();
         cx.run_until_parked();
@@ -154,6 +156,9 @@ fn one_mark_wherever_the_transcript_is(cx: &mut TestAppContext) {
     let _dir = crate::persistence::TestDir::new("mark-scroll");
     let (ws, cx) = open(cx);
     let tx = send(&ws, cx);
+    piece(&tx, 60, cx);
+    next_frame(cx);
+    to_the_end(&ws, cx);
     super::ABOVE.with(|a| a.set(0));
     for i in 0..60 {
         step(&tx, RunEvent::Claude(ClaudeEvent::Delta(format!("SYNC TEST a line that is long enough to wrap in the panel, {i}.\n\n"))), cx);
@@ -161,7 +166,7 @@ fn one_mark_wherever_the_transcript_is(cx: &mut TestAppContext) {
         cx.run_until_parked();
         assert_eq!(super::ABOVE.with(|a| a.get()), 0, "piece {i}: never above the field");
     }
-    at_the_end(&ws, "Writing\u{2026}", cx);
+    at_the_end(&ws, "Writing the answer\u{2026}", cx);
     assert!(ws.read_with(cx, |ws, _| ws.agent_scroll.max_offset().y) > gpui::px(200.), "it did scroll");
     let wheel = |y: f32, cx: &mut VisualTestContext| {
         let at = cx.debug_bounds("agent-scroll").unwrap().center();
@@ -174,12 +179,12 @@ fn one_mark_wherever_the_transcript_is(cx: &mut TestAppContext) {
     let above = cx.debug_bounds("agent-activity").expect("scrolled up: above the field");
     let end = cx.debug_bounds("agent-working-mark").unwrap();
     assert!(end.top() >= above.bottom(), "the other one can't be seen: {end:?}");
-    assert!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).activity_line()).as_deref() == Some("Writing\u{2026}"));
+    assert!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).activity_line()).as_deref() == Some("Writing the answer\u{2026}"));
     // Text that comes now moves nothing, and it stays there.
     step(&tx, RunEvent::Claude(ClaudeEvent::Delta("More.\n\n".into())), cx);
     assert!(cx.debug_bounds("agent-activity").is_some());
     wheel(-4000., cx);
-    at_the_end(&ws, "Writing\u{2026}", cx);
+    at_the_end(&ws, "Writing the answer\u{2026}", cx);
 }
 
 /// The caret only while text streams: at the end of the reply's last line.
@@ -209,7 +214,7 @@ fn the_caret_shows_only_while_text_streams(cx: &mut TestAppContext) {
     assert_eq!(shown_end(&ws, cx).as_deref(), Some("The first words"), "gone at the result");
 }
 
-/// Live's sign by its badge: listening, thinking once you've spoken,
+/// Live's sign on the microphone (`live_button`): listening, thinking once you've spoken,
 /// speaking while its answer comes, listening again.
 #[gpui::test]
 fn lives_sign_follows_its_turn(cx: &mut TestAppContext) {
@@ -219,15 +224,16 @@ fn lives_sign_follows_its_turn(cx: &mut TestAppContext) {
     let (ws, cx) = open(cx);
     let sign = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
         let s = ws.read_with(cx, |ws, cx| super::live_sign(ws.live_on, ws.chat.read(cx)));
+        let mut any = false;
         for word in ["Listening", "Thinking", "Answering"] {
-            let drawn = cx.debug_bounds(Box::leak(format!("live-sign-{word}").into_boxed_str())).is_some_and(|b| b.size.width > gpui::px(0.));
+            let drawn = cx.debug_bounds(Box::leak(format!("live-is-{word}").into_boxed_str())).is_some();
             assert_eq!(drawn, s.is_some_and(|s| s.words() == word), "{s:?}: {word}");
+            any |= drawn;
         }
-        // Its rings turn, except while it listens.
-        let live = cx.debug_bounds("agent-live-sign");
-        let turning = cx.debug_bounds("live-sign-moving").is_some();
-        assert_eq!(turning, s.is_some_and(|s| s != LiveSign::Listening), "{s:?}");
-        (s, live.is_some())
+        // It moves, except while it listens to a quiet room.
+        let moving = cx.debug_bounds("live-moving").is_some();
+        assert_eq!(moving, s.is_some_and(|s| s != LiveSign::Listening), "{s:?}");
+        (s, any)
     };
     assert_eq!(sign(&ws, cx), (None, false), "not live");
     cx.update(|window, cx| ws.update(cx, |ws, _| ws.set_agent_width(560., window, false)));
@@ -254,20 +260,11 @@ fn lives_sign_follows_its_turn(cx: &mut TestAppContext) {
     cx.executor().advance_clock(crate::app::Workspace::LIVE_POLL);
     cx.run_until_parked();
     assert_eq!(sign(&ws, cx), (Some(LiveSign::Speaking), true));
-    at_the_end(&ws, "Writing\u{2026}", cx);
+    at_the_end(&ws, "Writing the answer\u{2026}", cx);
     tx.send_blocking(LiveEvent::Result).unwrap();
     cx.executor().advance_clock(crate::app::Workspace::LIVE_POLL);
     cx.run_until_parked();
     assert_eq!(sign(&ws, cx), (Some(LiveSign::Listening), true));
-    // Too narrow for the word: the mark alone.
-    cx.update(|window, cx| {
-        ws.update(cx, |ws, cx| {
-            ws.set_agent_width(crate::agent_panel::AGENT_MIN_W, window, false);
-            cx.notify();
-        })
-    });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("agent-live-sign").is_some() && cx.debug_bounds("live-sign-Listening").is_none());
 }
 
 /// Its heart stands still, and round it three rings turn, each against the
@@ -293,8 +290,8 @@ fn the_layers_are_there_and_small() {
     }
 }
 
-/// Lets what the window had queued pass (its first frames, Stop's 150 ms
-/// fade in), then counts what it renders over 5 more frames.
+/// Lets what the window had queued pass (its first frames, the sent
+/// message's 500 ms on its way), then counts what it renders over 5 more frames.
 fn renders_over_five_frames(cx: &mut VisualTestContext) -> u64 {
     let frame = |cx: &mut VisualTestContext| {
         let asked = cx.update(|window, cx| window.simulate_next_frame(cx));
@@ -302,7 +299,7 @@ fn renders_over_five_frames(cx: &mut VisualTestContext) -> u64 {
         cx.run_until_parked();
         asked
     };
-    for _ in 0..4 {
+    for _ in 0..7 {
         frame(cx);
     }
     let before = crate::app::RENDERS.with(|r| r.get());
@@ -312,7 +309,7 @@ fn renders_over_five_frames(cx: &mut VisualTestContext) -> u64 {
     crate::app::RENDERS.with(|r| r.get()) - before
 }
 
-/// The rings move in the scene: the window isn't rendered again for them,
+/// The marks move in the scene: the window isn't rendered again for them,
 /// at the transcript's end, under a reply, above the field or in Live's
 /// sign. Under Reduce Motion nothing moves, and the mark and words stay.
 #[gpui::test]
@@ -325,7 +322,9 @@ fn the_motion_never_renders_the_window_again(cx: &mut TestAppContext) {
     assert_eq!(renders_over_five_frames(cx), 0, "before the first word");
     step(&tx, RunEvent::Claude(ClaudeEvent::Delta("One. ".repeat(900))), cx);
     assert!(cx.debug_bounds("mark-moving").is_some());
-    assert_eq!(renders_over_five_frames(cx), 0, "under a reply");
+    assert_eq!(renders_over_five_frames(cx), 1, "under a reply: once, when the pencil is drawn");
+    assert!(cx.debug_bounds("line-pencil").is_some() && cx.debug_bounds("mark-moving").is_none());
+    assert_eq!(renders_over_five_frames(cx), 0, "and then still");
     ws.update(cx, |ws, cx| {
         ws.live_on = true;
         ws.agent_follow = false;
@@ -335,7 +334,7 @@ fn the_motion_never_renders_the_window_again(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("agent-activity").is_some() && cx.debug_bounds("agent-live-sign").is_some());
+    assert!(cx.debug_bounds("agent-activity").is_some() && cx.debug_bounds("live-moving").is_some());
     assert_eq!(renders_over_five_frames(cx), 0, "above the field, and Live's");
     cx.update(|_, cx| cx.set_reduce_motion(true));
     ws.update(cx, |_, cx| cx.notify());
@@ -365,7 +364,7 @@ fn an_older_choice_changes_nothing(cx: &mut TestAppContext) {
     crate::persistence::write_meta("ai.working_mark", "heartbeat");
     let (ws, cx) = open(cx);
     let _tx = send(&ws, cx);
-    at_the_end(&ws, "Starting\u{2026}", cx);
+    at_the_end(&ws, "Getting ready\u{2026}", cx);
     ws.update_in(cx, |ws, window, cx| crate::settings_overlay::open_settings(ws, Some(crate::settings_overlay::Section::Ai), window, cx));
     cx.run_until_parked();
     assert!(cx.debug_bounds("settings-card").is_some());
@@ -382,8 +381,8 @@ fn lives_next_question_is_thinking_again(cx: &mut TestAppContext) {
     let _dir = crate::persistence::TestDir::new("mark-live-next");
     let (ws, cx) = open(cx);
     let (tx, rx) = async_channel::unbounded();
-    let nothing = std::path::Path::new("/usr/bin/true");
-    let session = LiveSession::spawn(nothing, std::path::Path::new("none.json"), crate::web_pages::Web::Off, tx.clone()).unwrap();
+    let claude = crate::chat_files::tests::listening_claude(&crate::persistence::app_dir().join("fake-live"));
+    let session = LiveSession::spawn(&claude, std::path::Path::new("none.json"), crate::web_pages::Web::Off, tx.clone()).unwrap();
     ws.update(cx, |ws, cx| {
         ws.live_on = true;
         ws.live_session = Some(session.into());
@@ -391,7 +390,6 @@ fn lives_next_question_is_thinking_again(cx: &mut TestAppContext) {
     });
     for _ in 0..2 {
         ws.update(cx, |ws, cx| {
-            ws.chat_line(Line::User("and the next".into()), cx);
             ws.dispatch_live_utterance("and the next".into(), cx);
         });
         cx.run_until_parked();
@@ -399,7 +397,7 @@ fn lives_next_question_is_thinking_again(cx: &mut TestAppContext) {
         tx.send_blocking(LiveEvent::AssistantText("It says".into())).unwrap();
         cx.executor().advance_clock(crate::app::Workspace::LIVE_POLL);
         cx.run_until_parked();
-        at_the_end(&ws, "Writing\u{2026}", cx);
+        at_the_end(&ws, "Writing the answer\u{2026}", cx);
         // The turn ends without a word from the state.
         tx.send_blocking(LiveEvent::Result).unwrap();
         cx.executor().advance_clock(crate::app::Workspace::LIVE_POLL);
@@ -410,7 +408,8 @@ fn lives_next_question_is_thinking_again(cx: &mut TestAppContext) {
     // then, so no new one listens.)
     ws.update(cx, |ws, cx| {
         ws.live_on = false;
-        ws.set_agent_text("and the last", cx);
+        let words = learning_skills_speech::Transcript { text: "and the last".into(), is_final: false };
+        ws.live_heard(ws.live_gen, words, cx);
         let t = learning_skills_speech::Transcript { text: "(recognition error: No speech detected)".into(), is_final: true };
         ws.live_heard(ws.live_gen, t, cx);
     });
@@ -446,13 +445,13 @@ fn sent(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> gpui::Bounds<gpui
     cx.debug_bounds(Box::leak(format!("agent-message-{i}").into_boxed_str())).expect("the message is drawn")
 }
 
-/// The sent message is at the top of the transcript's room (its bubble's
-/// 8pt above its text), nothing older above it in sight, and the end is in
+/// The sent message is at the top of the transcript's room (14, and its
+/// bubble's 4 above its paragraph), nothing older above it in sight, and the end is in
 /// view.
 #[track_caller]
 fn sent_is_at_the_top(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
     let (room, msg) = (cx.debug_bounds("agent-scroll").unwrap(), sent(ws, cx));
-    assert_eq!(f32::from(msg.top() - room.top()), 8., "the message is at the room's top: {msg:?} in {room:?}");
+    assert_eq!(f32::from(msg.top() - room.top()), 18., "the message is at the room's top: {msg:?} in {room:?}");
     assert!(ws.read_with(cx, |ws, _| crate::agent_panel::at_bottom(&ws.agent_scroll)), "the end is in view");
 }
 
@@ -480,7 +479,7 @@ fn a_sent_message_goes_to_the_top_and_the_answer_grows_under_it(cx: &mut TestApp
     a_long_turn(&ws, cx);
     let before = scrolled(&ws, cx);
     let tx = send(&ws, cx);
-    at_the_end(&ws, "Starting\u{2026}", cx);
+    at_the_end(&ws, "Getting ready\u{2026}", cx);
     sent_is_at_the_top(&ws, cx);
     let at = scrolled(&ws, cx);
     assert!(at > before + 100., "it went there: {before} to {at}");
@@ -493,7 +492,7 @@ fn a_sent_message_goes_to_the_top_and_the_answer_grows_under_it(cx: &mut TestApp
         step(&tx, RunEvent::Claude(ClaudeEvent::Delta(PIECE.into())), cx);
         cx.executor().advance_clock(std::time::Duration::from_millis(120));
         cx.run_until_parked();
-        at_the_end(&ws, "Writing\u{2026}", cx);
+        at_the_end(&ws, "Writing the answer\u{2026}", cx);
         assert_eq!(scrolled(&ws, cx), at, "piece {i}: nothing scrolls while it fits");
         sent_is_at_the_top(&ws, cx);
         let now = cx.debug_bounds("agent-working-mark").unwrap().top();
@@ -508,10 +507,28 @@ fn a_sent_message_goes_to_the_top_and_the_answer_grows_under_it(cx: &mut TestApp
     sent_is_at_the_top(&ws, cx);
 }
 
-/// The answer outgrows the room: from there its end is followed, as
-/// before. Scrolled up, it's left there; "↓" is offered.
+/// "\u{2193}": to the end, and following it from there.
+fn to_the_end(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    let at = cx.debug_bounds("agent-to-bottom").expect("\u{2193} is offered").center();
+    cx.simulate_click(at, gpui::Modifiers::none());
+    cx.run_until_parked();
+    next_frame(cx);
+    assert!(ws.read_with(cx, |ws, _| ws.agent_follow && crate::agent_panel::at_bottom(&ws.agent_scroll)), "at the end, following");
+}
+
+/// A piece of the answer, and the 100 ms after which it's drawn.
+fn piece(tx: &async_channel::Sender<RunEvent>, times: usize, cx: &mut VisualTestContext) {
+    step(tx, RunEvent::Claude(ClaudeEvent::Delta(PIECE.repeat(times))), cx);
+    cx.executor().advance_clock(std::time::Duration::from_millis(120));
+    cx.run_until_parked();
+}
+
+/// The answer outgrows the room: the message stays at the top and nothing
+/// scrolls (the owner, 2026-12-27), also once it's over and while the
+/// field grows; the mark above the field says it goes on. "\u{2193}"
+/// follows the end, until he scrolls up.
 #[gpui::test]
-fn an_answer_that_outgrows_the_room_is_followed(cx: &mut TestAppContext) {
+fn an_answer_that_outgrows_the_room_leaves_the_message_at_the_top(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("mark-outgrows");
     let (ws, cx) = open(cx);
@@ -519,30 +536,219 @@ fn an_answer_that_outgrows_the_room_is_followed(cx: &mut TestAppContext) {
     let tx = send(&ws, cx);
     sent_is_at_the_top(&ws, cx);
     let at = scrolled(&ws, cx);
-    super::ABOVE.with(|a| a.set(0));
     for i in 0..40 {
-        step(&tx, RunEvent::Claude(ClaudeEvent::Delta(PIECE.into())), cx);
-        cx.executor().advance_clock(std::time::Duration::from_millis(120));
-        cx.run_until_parked();
-        assert_eq!(super::ABOVE.with(|a| a.get()), 0, "piece {i}: never above the field");
+        piece(&tx, 1, cx);
+        assert_eq!(scrolled(&ws, cx), at, "piece {i}: nothing scrolls");
     }
-    at_the_end(&ws, "Writing\u{2026}", cx);
-    assert!(scrolled(&ws, cx) > at + 200., "the end is followed: {at} to {}", scrolled(&ws, cx));
-    assert!(ws.read_with(cx, |ws, _| crate::agent_panel::at_bottom(&ws.agent_scroll)));
     let room = cx.debug_bounds("agent-scroll").unwrap();
-    assert!(sent(&ws, cx).bottom() < room.top(), "the message went up out of the room");
+    assert_eq!(f32::from(sent(&ws, cx).top() - room.top()), 18., "still at the room's top");
+    assert!(!ws.read_with(cx, |ws, _| ws.agent_follow || crate::agent_panel::at_bottom(&ws.agent_scroll)), "the end is far below");
+    next_frame(cx);
+    assert!(cx.debug_bounds("agent-activity").is_some(), "above the field");
+    ws.update(cx, |ws, cx| ws.set_agent_text("one\ntwo\nthree\nfour\nfive\nsix", cx));
+    cx.run_until_parked();
+    next_frame(cx);
+    assert_eq!(scrolled(&ws, cx), at, "the field grew");
+    ws.update(cx, |ws, cx| ws.set_agent_text("", cx));
+    cx.run_until_parked();
+    assert_eq!(scrolled(&ws, cx), at, "and shrank");
+    // The arrow: to the end, and on with it.
+    to_the_end(&ws, cx);
+    let end = scrolled(&ws, cx);
+    piece(&tx, 5, cx);
+    assert!(scrolled(&ws, cx) > end + 50., "the end is followed");
     // Scrolled up to read: left there.
     cx.simulate_event(gpui::ScrollEvent { position: room.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(250.))), ..Default::default() });
     cx.run_until_parked();
     next_frame(cx);
     assert!(!ws.read_with(cx, |ws, _| ws.agent_follow), "scrolled up: not following");
     let there = scrolled(&ws, cx);
-    step(&tx, RunEvent::Claude(ClaudeEvent::Delta(PIECE.repeat(5))), cx);
-    cx.executor().advance_clock(std::time::Duration::from_millis(120));
-    cx.run_until_parked();
+    piece(&tx, 5, cx);
     assert_eq!(scrolled(&ws, cx), there, "left where it's read");
-    assert!(cx.debug_bounds("agent-activity").is_some(), "above the field");
-    assert!(!ws.read_with(cx, |ws, _| crate::agent_panel::at_bottom(&ws.agent_scroll)), "and \u{2193} is offered");
+    step(&tx, result(&PIECE.repeat(50)), cx);
+    next_frame(cx);
+    assert_eq!(scrolled(&ws, cx), there, "and once it's over");
+}
+
+/// Scrolled by hand to the very end of a long answer: followed from there.
+/// Not when the end is only where the view rests: just sent, or scrolled a
+/// little up and back while the answer fits.
+#[gpui::test]
+fn only_the_end_reached_by_hand_is_followed(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("mark-by-hand");
+    let (ws, cx) = open(cx);
+    a_long_turn(&ws, cx);
+    let tx = send(&ws, cx);
+    let at = scrolled(&ws, cx);
+    let center = cx.debug_bounds("agent-scroll").unwrap().center();
+    let wheel = |y: f32, cx: &mut VisualTestContext| {
+        cx.simulate_event(gpui::ScrollEvent { position: center, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(y))), ..Default::default() });
+        cx.run_until_parked();
+        next_frame(cx);
+    };
+    wheel(40., cx);
+    wheel(-400., cx);
+    assert_eq!(scrolled(&ws, cx), at, "back where it rests");
+    for i in 0..40 {
+        piece(&tx, 1, cx);
+        assert_eq!(scrolled(&ws, cx), at, "piece {i}: the resting place isn't followed");
+    }
+    // On into the answer, not to its end.
+    wheel(-100., cx);
+    piece(&tx, 1, cx);
+    assert_eq!(scrolled(&ws, cx), at + 100., "read on: left there");
+    // To the very end.
+    wheel(-9000., cx);
+    let end = scrolled(&ws, cx);
+    piece(&tx, 5, cx);
+    assert!(scrolled(&ws, cx) > end + 50., "followed from there");
+}
+
+/// What outgrows the room in a single draw, with nothing else moving to
+/// draw the panel again (a long message opened): "\u{2193}" is there, and
+/// then nothing more is drawn.
+#[gpui::test]
+fn the_arrow_comes_with_what_outgrows_the_room(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("mark-arrow");
+    let (ws, cx) = open(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    ws.update(cx, |ws, cx| ws.chat_line(Line::User("SYNC TEST\n".repeat(120)), cx));
+    cx.run_until_parked();
+    next_frame(cx);
+    assert!(cx.debug_bounds("agent-to-bottom").is_none());
+    ws.update(cx, |ws, cx| ws.toggle_prompt(0, cx));
+    cx.run_until_parked();
+    let mut asked = 0;
+    for _ in 0..3 {
+        asked = cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+    assert!(cx.debug_bounds("agent-to-bottom").is_some());
+    assert_eq!(asked, 0, "at rest");
+}
+
+/// A turn from elsewhere while a long answer is held at its start: that's
+/// still being read.
+#[gpui::test]
+fn a_turn_from_elsewhere_leaves_a_held_answer(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("mark-held-elsewhere");
+    let (ws, cx) = open(cx);
+    a_long_turn(&ws, cx);
+    next_frame(cx);
+    let at = scrolled(&ws, cx);
+    ws.update(cx, |ws, cx| {
+        ws.chat.update(cx, |c, cx| {
+            c.push(Line::User("what's in my tree note".into()), cx);
+            c.push(Line::Assistant(String::new()), cx);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    next_frame(cx);
+    assert_eq!(scrolled(&ws, cx), at);
+}
+
+/// Just sent, a wheel's turn down at the resting end moves nothing: still
+/// held, also when the panel's width changes what's above, and still in
+/// the air.
+#[gpui::test]
+fn a_turn_down_at_the_resting_end_lets_go_of_nothing(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("mark-rest-down");
+    let (ws, cx) = open(cx);
+    a_long_turn(&ws, cx);
+    let _tx = send(&ws, cx);
+    let flying = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.read_with(cx, |ws, _| ws.sent.flight.borrow().is_some());
+    let before = flying(&ws, cx);
+    assert!(before || crate::design::motion::reduced(), "in the air");
+    let position = cx.debug_bounds("agent-scroll").unwrap().center();
+    cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-40.))), ..Default::default() });
+    cx.run_until_parked();
+    assert_eq!(flying(&ws, cx), before, "in the air as before");
+    next_frame(cx);
+    assert!(ws.read_with(cx, |ws, _| ws.sent.held.get()), "held");
+    ws.update_in(cx, |ws, window, cx| {
+        ws.set_agent_width(crate::agent_panel::AGENT_MAX_W, window, false);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (room, msg) = (cx.debug_bounds("agent-scroll").unwrap(), sent(&ws, cx));
+    assert_eq!(f32::from(msg.top() - room.top()), 18., "at the top");
+}
+
+/// Scrolled up, then the bar's thumb (which tells nobody) taken to the very
+/// end: followed from there.
+#[gpui::test]
+fn the_thumb_at_the_end_is_followed(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("mark-thumb-end");
+    let (ws, cx) = open(cx);
+    a_long_turn(&ws, cx);
+    let tx = send(&ws, cx);
+    piece(&tx, 40, cx);
+    next_frame(cx);
+    let position = cx.debug_bounds("agent-scroll").unwrap().center();
+    cx.simulate_event(gpui::ScrollEvent { position, delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(40.))), ..Default::default() });
+    cx.run_until_parked();
+    next_frame(cx);
+    ws.update(cx, |ws, _| ws.agent_scroll.set_offset(gpui::point(gpui::px(0.), -ws.agent_scroll.max_offset().y)));
+    next_frame(cx);
+    let end = scrolled(&ws, cx);
+    piece(&tx, 5, cx);
+    assert!(scrolled(&ws, cx) > end + 50., "followed from there");
+}
+
+/// Live started here after a long answer that's still held at its start:
+/// its lines are seen, as before. Scrolled up to read, nothing moves.
+#[gpui::test]
+fn this_windows_own_lines_after_a_held_answer_are_seen(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("mark-own-line");
+    let (ws, cx) = open(cx);
+    for reading in [false, true] {
+        a_long_turn(&ws, cx);
+        next_frame(cx);
+        assert!(!ws.read_with(cx, |ws, _| crate::agent_panel::at_bottom(&ws.agent_scroll)), "held at the start of it");
+        if reading {
+            let room = cx.debug_bounds("agent-scroll").unwrap();
+            cx.simulate_event(gpui::ScrollEvent { position: room.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(50.))), ..Default::default() });
+            cx.run_until_parked();
+        }
+        let there = scrolled(&ws, cx);
+        ws.update(cx, |ws, cx| ws.chat_line(Line::System("Live started".into()), cx));
+        cx.run_until_parked();
+        next_frame(cx);
+        assert_eq!(ws.read_with(cx, |ws, _| crate::agent_panel::at_bottom(&ws.agent_scroll)), !reading);
+        assert_eq!(scrolled(&ws, cx) == there, reading);
+    }
+}
+
+/// The panel made narrower while the answer comes: what's above wraps
+/// anew, and the message is still at the top.
+#[gpui::test]
+fn a_resize_leaves_the_message_at_the_top(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("mark-top-resize");
+    let (ws, cx) = open(cx);
+    a_long_turn(&ws, cx);
+    let tx = send(&ws, cx);
+    piece(&tx, 40, cx);
+    let at = scrolled(&ws, cx);
+    for w in [crate::agent_panel::AGENT_MAX_W, crate::agent_panel::AGENT_MIN_W] {
+        ws.update_in(cx, |ws, window, cx| {
+            ws.set_agent_width(w, window, false);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let (room, msg) = (cx.debug_bounds("agent-scroll").unwrap(), sent(&ws, cx));
+        assert_eq!(f32::from(msg.top() - room.top()), 18., "{w} wide");
+        if w == crate::agent_panel::AGENT_MAX_W {
+            assert_ne!(scrolled(&ws, cx), at, "what's above is another height now");
+        }
+    }
 }
 
 /// Scrolled up while the answer still fits in the room: that's kept too.
@@ -596,7 +802,7 @@ fn the_first_message_and_the_next_one_each_go_to_the_top(cx: &mut TestAppContext
     let (tx, rx) = async_channel::unbounded();
     ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.fake_runs.push_back(rx)));
     ws.update_in(cx, |ws, window, cx| {
-        ws.set_agent_text("one\ntwo\nthree\nfour", cx);
+        ws.set_agent_text("one\ntwo\nthree\nfour\nfive\nsix", cx);
         ws.send_agent_message(window, cx);
     });
     cx.run_until_parked();
@@ -631,7 +837,7 @@ fn the_message_stays_at_the_top_when_the_room_changes(cx: &mut TestAppContext) {
     sent_is_at_the_top(&ws, cx);
     let at = scrolled(&ws, cx);
     let high = cx.debug_bounds("agent-scroll").unwrap().size.height;
-    ws.update(cx, |ws, cx| ws.set_agent_text("one\ntwo\nthree\nfour", cx));
+    ws.update(cx, |ws, cx| ws.set_agent_text("one\ntwo\nthree\nfour\nfive\nsix", cx));
     cx.run_until_parked();
     assert!(cx.debug_bounds("agent-scroll").unwrap().size.height < high - gpui::px(24.), "the field took room");
     sent_is_at_the_top(&ws, cx);
@@ -641,7 +847,7 @@ fn the_message_stays_at_the_top_when_the_room_changes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     sent_is_at_the_top(&ws, cx);
     assert_eq!(scrolled(&ws, cx), at);
-    at_the_end(&ws, "Starting\u{2026}", cx);
+    at_the_end(&ws, "Getting ready\u{2026}", cx);
 }
 
 /// A chat cut by a lock: the line is at the chat's end when the cut is
@@ -662,9 +868,12 @@ fn the_cut_line_stays_above_the_next_message(cx: &mut TestAppContext) {
     let room = cx.debug_bounds("agent-scroll").unwrap();
     assert!(cx.debug_bounds("chat-cut-line").is_some());
     let _tx = send(&ws, cx);
+    // Once the older chat has faded out where it was (`sent_lift`).
+    cx.executor().advance_clock(std::time::Duration::from_millis(500));
+    next_frame(cx);
     sent_is_at_the_top(&ws, cx);
     let line = cx.debug_bounds("chat-cut-line").unwrap();
-    assert_eq!(f32::from(room.top() - line.bottom()), 16., "the line is just above the room");
+    assert_eq!(f32::from(room.top() - line.bottom()), 2., "the line is just above the room");
 }
 
 /// A turn that starts elsewhere (the iPhone's, Live's): its message goes
@@ -676,6 +885,8 @@ fn a_turn_from_elsewhere_goes_to_the_top_only_when_followed(cx: &mut TestAppCont
     let _dir = crate::persistence::TestDir::new("mark-top-elsewhere");
     let (ws, cx) = open(cx);
     a_long_turn(&ws, cx);
+    next_frame(cx);
+    to_the_end(&ws, cx);
     let said = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
         ws.update(cx, |ws, cx| {
             ws.chat.update(cx, |c, cx| {
@@ -708,7 +919,9 @@ fn a_turn_from_elsewhere_goes_to_the_top_only_when_followed(cx: &mut TestAppCont
 fn a_long_reply_being_written(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> async_channel::Sender<RunEvent> {
     let tx = send(ws, cx);
     step(&tx, RunEvent::Claude(ClaudeEvent::Delta("SYNC TEST a line that is long enough to wrap in the panel.\n\n".repeat(40))), cx);
-    at_the_end(ws, "Writing\u{2026}", cx);
+    next_frame(cx);
+    to_the_end(ws, cx);
+    at_the_end(ws, "Writing the answer\u{2026}", cx);
     assert!(ws.read_with(cx, |ws, _| ws.agent_scroll.max_offset().y) > gpui::px(400.), "it scrolls");
     tx
 }
@@ -717,7 +930,7 @@ fn a_long_reply_being_written(ws: &Entity<Workspace>, cx: &mut VisualTestContext
 /// view, and the one above the field drawn in no frame since `ABOVE` was 0.
 #[track_caller]
 fn under_the_text_in_view(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
-    at_the_end(ws, "Writing\u{2026}", cx);
+    at_the_end(ws, "Writing the answer\u{2026}", cx);
     let (room, mark) = (cx.debug_bounds("agent-scroll").unwrap(), cx.debug_bounds("agent-working-mark").unwrap());
     assert!(mark.top() >= room.top() && mark.bottom() <= room.bottom(), "the mark is in the transcript's room: {mark:?} in {room:?}");
     assert!(ws.read_with(cx, |ws, _| crate::agent_panel::at_bottom(&ws.agent_scroll)), "the end is in view");
@@ -741,7 +954,7 @@ fn the_end_stays_in_view_when_the_field_grows(cx: &mut TestAppContext) {
     let _tx = a_long_reply_being_written(&ws, cx);
     super::ABOVE.with(|a| a.set(0));
     let before = room(cx);
-    ws.update(cx, |ws, cx| ws.set_agent_text("one\ntwo\nthree\nfour", cx));
+    ws.update(cx, |ws, cx| ws.set_agent_text("one\ntwo\nthree\nfour\nfive\nsix", cx));
     cx.run_until_parked();
     assert!(before - room(cx) > crate::agent_panel::BOTTOM_SLOP, "the field took room from the transcript");
     under_the_text_in_view(&ws, cx);
@@ -795,7 +1008,7 @@ fn away_from_the_end_a_shrinking_room_moves_nothing(cx: &mut TestAppContext) {
     next_frame(cx);
     assert!(ws.read_with(cx, |ws, _| ws.agent_follow), "the thumb told nobody");
     assert_eq!(scrolled(&ws, cx), end - 300., "it stays where the thumb put it");
-    grow("one\ntwo\nthree", &ws, cx);
+    grow("one\ntwo\nthree\nfour\nfive\nsix", &ws, cx);
     assert_eq!(scrolled(&ws, cx), end - 300., "and when the field grows");
     assert!(cx.debug_bounds("agent-activity").is_some(), "above the field instead");
     // Back at the end, then scrolled up to read.
@@ -807,22 +1020,22 @@ fn away_from_the_end_a_shrinking_room_moves_nothing(cx: &mut TestAppContext) {
         next_frame(cx);
     };
     wheel(-4000., cx);
-    at_the_end(&ws, "Writing\u{2026}", cx);
+    at_the_end(&ws, "Writing the answer\u{2026}", cx);
     wheel(250., cx);
     assert!(!ws.read_with(cx, |ws, _| ws.agent_follow), "scrolled up: not following");
     let there = scrolled(&ws, cx);
-    grow("one\ntwo\nthree", &ws, cx);
+    grow("one\ntwo\nthree\nfour\nfive\nsix", &ws, cx);
     assert_eq!(scrolled(&ws, cx), there, "left where it was read");
     assert!(cx.debug_bounds("agent-activity").is_some(), "above the field instead");
     // Scrolled up by a little only, the end still near.
     ws.update(cx, |ws, cx| ws.set_agent_text("", cx));
     wheel(-4000., cx);
-    at_the_end(&ws, "Writing\u{2026}", cx);
+    at_the_end(&ws, "Writing the answer\u{2026}", cx);
     // Following again, so it's this small scroll that stops it.
     ws.update(cx, |ws, _| ws.agent_follow = true);
     wheel(10., cx);
     assert!(!ws.read_with(cx, |ws, _| ws.agent_follow), "scrolled up: not following");
     let there = scrolled(&ws, cx);
-    grow("one\ntwo\nthree", &ws, cx);
+    grow("one\ntwo\nthree\nfour\nfive\nsix", &ws, cx);
     assert_eq!(scrolled(&ws, cx), there, "left there too");
 }

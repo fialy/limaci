@@ -49,6 +49,8 @@ pub(crate) fn open(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTe
         ws.agent_open = true;
         cx.notify();
     });
+    // The question before a link opens is asked in the active window.
+    cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     (ws, cx)
 }
@@ -88,26 +90,112 @@ pub(crate) fn guard(name: &str) -> impl Sized {
     (crate::persistence::TestDir::new(&format!("reply-pics-{name}")), look)
 }
 
+fn press(what: String, cx: &mut VisualTestContext) {
+    let b = cx.debug_bounds(Box::leak(what.clone().into_boxed_str())).unwrap_or_else(|| panic!("{what} is shown"));
+    cx.simulate_click(b.center(), Modifiers::none());
+    settle(cx);
+}
+
+/// A web picture in a reply is a box that says where it is. Being shown
+/// asks nothing of anyone, with "Load pictures from the web" on (`guard`),
+/// and also with a copy of it here; only its own button loads it.
 #[gpui::test]
-fn a_web_picture_in_a_reply_is_a_link_and_never_fetched(cx: &mut TestAppContext) {
+fn a_web_picture_in_a_reply_is_loaded_only_by_its_button(cx: &mut TestAppContext) {
     let _g = guard("web");
     let (base, asked) = server();
     let (ws, cx) = open(cx);
-    for (md, words) in [("![chart](URL/p.png?q=my%20note)", "chart"), ("![](URL/q.png?q=more)", "URL/q.png?q=more")] {
-        let url = md[md.find("URL").unwrap()..md.len() - 1].replace("URL", &base);
-        let blocks = reply(&ws, &md.replace("URL", &base), cx);
-        assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing was asked of the server");
-        assert!(!image::fetching(&url));
-        let b = &blocks[0];
-        assert!(matches!(b.kind, BlockKind::Text), "{:?}", b.kind);
-        assert_eq!(b.text.text, words.replace("URL", &base));
-        assert_eq!(b.text.runs[0].marks.link.as_deref(), Some(url.as_str()), "a link to it");
-        // A click opens it in the browser, as a link does.
-        let i = ws.read_with(cx, |ws, cx| ws.chat.read(cx).agent_log.len() - 1);
-        let at = cx.debug_bounds(Box::leak(format!("agent-reply-{i}").into_boxed_str())).expect("the reply");
-        cx.simulate_click(at.origin + gpui::point(gpui::px(8.), at.size.height / 2.), Modifiers::none());
-        assert_eq!(cx.opened_url().as_deref(), Some(url.as_str()));
+    image::set_web_pictures(true);
+    let url = format!("{base}/p.png?q=my%20note");
+    // A copy a note left: still not shown by itself.
+    let remote = crate::persistence::assets_dir().join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    let copied = format!("{base}/copied.png");
+    let mut png = Vec::new();
+    image_png(&mut png);
+    std::fs::write(remote.join(format!("{}.png", image::url_hash(&copied))), &png).unwrap();
+    let blocks = reply(&ws, &format!("![chart]({url})\n\n![]({copied})"), cx);
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing was asked of the server");
+    for b in &blocks {
+        assert!(matches!(b.kind, BlockKind::Image { .. }), "{:?}", b.kind);
+        assert!(cx.debug_bounds(Box::leak(format!("load-picture-{}", b.id.0).into_boxed_str())).is_some(), "its box and button");
     }
+    // The setting off and on again, and another answer: nothing either.
+    image::set_web_pictures(false);
+    settle(cx);
+    image::set_web_pictures(true);
+    settle(cx);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    press(format!("load-picture-{}", blocks[0].id.0), cx);
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "its button, once");
+    assert!(cx.debug_bounds(Box::leak(format!("picture-frame-{}", blocks[0].id.0).into_boxed_str())).is_some(), "shown");
+    assert!(cx.debug_bounds(Box::leak(format!("load-picture-{}", blocks[1].id.0).into_boxed_str())).is_some(), "the other one waits for its own");
+    assert!(image::cached_in(&remote, &url).is_none(), "nothing is left in the library");
+}
+
+/// Copied and pasted in a note, it's a link: never a picture that the
+/// setting would then fetch.
+#[gpui::test]
+fn a_web_picture_copied_from_a_reply_is_a_link(cx: &mut TestAppContext) {
+    let _g = guard("web-copy");
+    let (base, asked) = server();
+    let (ws, cx) = open(cx);
+    image::set_web_pictures(true);
+    let url = format!("{base}/p.png?q=my%20note");
+    reply(&ws, &format!("Before.\n\n![chart]({url})\n\nAfter."), cx);
+    let i = ws.read_with(cx, |ws, cx| ws.chat.read(cx).agent_log.len() - 1);
+    let ed = ws.read_with(cx, |ws, _| ws.reply_views.get(&i).unwrap().editor.clone());
+    for whole in [true, false] {
+        ed.update_in(cx, |ed, window, cx| {
+            if whole {
+                ed.core.select_all();
+            } else {
+                let b = ed.core.doc.blocks[1].id;
+                ed.core.sel = Some(learning_skills_core::editor::Sel::caret(learning_skills_core::editor::Pos { block: b, offset: 0 }));
+            }
+            window.focus(&ed.focus.clone(), cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("cmd-c");
+        let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        assert!(text.contains(&format!("[chart]({url})")) && !text.contains("!["), "{text}");
+        let pasted = learning_skills_core::format::markdown::from_markdown(&text);
+        assert!(!pasted.iter().any(|b| matches!(b.kind, BlockKind::Image { .. })), "{pasted:?}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    // Words and an address made to end the link early.
+    let evil = learning_skills_core::Block::new(
+        learning_skills_core::BlockId(1),
+        BlockKind::Image { src: "https://a.invalid/x)![](https://b.invalid/y".into(), alt: Some("![](https://c.invalid/z)".into()), width: None },
+    );
+    let out = super::copied("![![](https://c.invalid/z)](https://a.invalid/x)![](https://b.invalid/y)".into(), &[evil]);
+    assert!(!learning_skills_core::format::markdown::from_markdown(&out).iter().any(|b| matches!(b.kind, BlockKind::Image { .. })), "{out}");
+}
+
+/// Its menu opens it in the browser (after a yes, as a link) and copies its
+/// address.
+#[gpui::test]
+fn a_web_pictures_menu_reaches_its_address(cx: &mut TestAppContext) {
+    let _g = guard("web-menu");
+    let (base, asked) = server();
+    let (ws, cx) = open(cx);
+    let url = format!("{base}/p.png");
+    let blocks = reply(&ws, &format!("![chart]({url})"), cx);
+    let menu = |cx: &mut VisualTestContext| {
+        let at = cx.debug_bounds(Box::leak(format!("load-picture-{}", blocks[0].id.0).into_boxed_str())).unwrap();
+        let p = gpui::point(at.center().x, at.origin.y - gpui::px(20.));
+        cx.simulate_mouse_down(p, gpui::MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(p, gpui::MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+    };
+    menu(cx);
+    press("reply-pic-address".into(), cx);
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some(url.as_str()));
+    menu(cx);
+    press("reply-pic-browser".into(), cx);
+    cx.simulate_prompt_answer("Open");
+    cx.run_until_parked();
+    assert_eq!(cx.opened_url().as_deref(), Some(url.as_str()));
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
 }
 
 #[gpui::test]
@@ -137,6 +225,8 @@ fn a_notes_web_picture_is_as_today(cx: &mut TestAppContext) {
     let _g = guard("note");
     let (base, asked) = server();
     let (ws, cx) = open(cx);
+    // Off at first, read at start (`app::init`): turned on here.
+    image::set_web_pictures(true);
     let url = format!("{base}/note.png");
     ws.update_in(cx, |ws, window, cx| {
         let id = ws.shared.update(cx, |sh, _| {
@@ -152,16 +242,24 @@ fn a_notes_web_picture_is_as_today(cx: &mut TestAppContext) {
     assert_eq!(asked.load(Ordering::SeqCst), 1, "downloaded");
 }
 
-/// Pictures inside another block too (a callout's, say).
+/// Pictures inside another block too (a callout's, say): a web one stays
+/// a picture, to be shown as its box; a path of someone else's is words.
 #[::core::prelude::v1::test]
 fn a_picture_inside_another_block_too() {
     use learning_skills_core::{Block, BlockId};
+    let _dir = crate::persistence::TestDir::new("reply-pics-inside");
     let pic = Block::new(BlockId(2), BlockKind::Image { src: "https://example.invalid/p.png".into(), alt: Some("inside".into()), width: None });
     let mut outer = Block::new(BlockId(1), BlockKind::Quote);
-    outer.children = vec![pic];
+    let other = Block::new(BlockId(3), BlockKind::Image { src: "/etc/x.png".into(), alt: Some("a path".into()), width: None });
+    let odd = Block::new(BlockId(4), BlockKind::Image { src: "https://[".into(), alt: Some("no address".into()), width: None });
+    outer.children = vec![pic, other, odd];
     let mut blocks = vec![outer];
     super::only_safe_pictures(&mut blocks);
-    let b = &blocks[0].children[0];
-    assert!(matches!(b.kind, BlockKind::Text));
-    assert_eq!((b.text.text.as_str(), b.text.runs[0].marks.link.as_deref()), ("inside", Some("https://example.invalid/p.png")));
+    let b = &blocks[0].children;
+    assert!(matches!(&b[0].kind, BlockKind::Image { src, .. } if src == "https://example.invalid/p.png"));
+    assert!(matches!(b[1].kind, BlockKind::Text) && b[1].text.text == "a path" && b[1].text.runs[0].marks.link.is_none());
+    assert!(matches!(b[2].kind, BlockKind::Text) && b[2].text.text == "no address");
+    // On its way into a note: its words, as a link.
+    let out = super::as_written(blocks[0].children[..1].to_vec());
+    assert_eq!((out[0].text.text.as_str(), out[0].text.runs[0].marks.link.as_deref()), ("inside", Some("https://example.invalid/p.png")));
 }

@@ -105,7 +105,7 @@ fn heard(text: &str, is_final: bool) -> Transcript {
 }
 
 /// Live on, a recognizer listening (generation `gen`), no Claude session:
-/// a sent utterance shows as its line and a "no claude session" note.
+/// a sent utterance shows as its line and a note that it wasn't sent.
 fn live(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> u64 {
     ws.update(cx, |ws, cx| {
         ws.chat.update(cx, |c, _| c.provider = crate::app::Provider::Claude);
@@ -188,5 +188,54 @@ fn push_to_talk_sends_once(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(users(&ws, cx), ["SYNC TEST spoken once"]);
+    assert_eq!(runs(&ws, cx), 1);
+}
+
+/// Return with the mic on and nothing said: what was typed goes, once.
+#[gpui::test]
+fn silence_doesn_t_keep_what_was_typed(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("sent-once-silence");
+    let _turn = crate::ai_ask::tests::turn();
+    let (ws, cx) = open(cx);
+    let _tx = queue_two(&ws, cx);
+    let said = |text: &str, is_final| learning_skills_speech::Transcript { text: text.into(), is_final };
+    ws.update_in(cx, |ws, window, cx| {
+        ws.set_agent_text("SYNC TEST typed", cx);
+        let id = ws.dictations.start("SYNC TEST typed".into());
+        ws.dictations.slow = true;
+        ws.send_agent_message(window, cx);
+        assert_eq!(ws.agent_text(cx), "SYNC TEST typed", "it waits");
+        ws.dictation_heard(id, said("(recognition error: No speech detected)", true), cx);
+        assert_eq!(ws.agent_text(cx), "");
+    });
+    cx.run_until_parked();
+    assert_eq!(users(&ws, cx), ["SYNC TEST typed"]);
+    assert_eq!(runs(&ws, cx), 1);
+}
+
+/// Return right after letting the mic go, Whisper's last words still to
+/// come: the message goes once, with them, and they don't come back.
+#[gpui::test]
+fn a_dictation_is_sent_with_its_last_words(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("sent-once-dictation");
+    let _turn = crate::ai_ask::tests::turn();
+    let (ws, cx) = open(cx);
+    let _tx = queue_two(&ws, cx);
+    let said = |text: &str, is_final| learning_skills_speech::Transcript { text: text.into(), is_final };
+    ws.update_in(cx, |ws, window, cx| {
+        let id = ws.dictations.start(String::new());
+        ws.dictations.slow = true;
+        ws.dictation_heard(id, said("SYNC TEST what", false), cx);
+        ws.set_agent_text("SYNC TEST what", cx);
+        ws.send_agent_message(window, cx);
+        assert_eq!(ws.agent_text(cx), "SYNC TEST what", "it waits");
+        ws.dictation_heard(id, said("SYNC TEST what is this", true), cx);
+        ws.dictation_heard(id, said("SYNC TEST what is this", true), cx);
+        assert_eq!(ws.agent_text(cx), "");
+    });
+    cx.run_until_parked();
+    assert_eq!(users(&ws, cx), ["SYNC TEST what is this"]);
     assert_eq!(runs(&ws, cx), 1);
 }

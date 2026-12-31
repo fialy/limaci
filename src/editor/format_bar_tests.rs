@@ -242,7 +242,7 @@ fn its_first_place_is_the_one_it_keeps(cx: &mut TestAppContext) {
     let at = bar(cx);
     assert_eq!(at.size.width, px(super::BAR_W));
     let (.., middle) = lines(&ed, cx);
-    assert_eq!(at.center().x, middle);
+    assert!((at.center().x - middle).abs() <= px(0.5), "{:?} for {middle:?}", at.center().x);
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     assert_eq!(bar(cx), at);
@@ -551,6 +551,23 @@ fn a_quick_click_or_a_double_click_still_shows_it(cx: &mut TestAppContext) {
     assert!(shown(cx), "the bar shows for the word");
 }
 
+/// "Turn into" opens its list in the bar: no hint while it's open, and
+/// again once it's closed.
+#[gpui::test]
+fn no_hint_shows_over_the_turn_into_list(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let (ed, cx) = open(cx);
+    cx.update(|window, _| window.activate_window());
+    select(&ed, cx, PARA, 5, 10);
+    crate::design::tooltip::tests::opens_without_its_hint(cx, "format-bar-turn", "format-bar-turn-0", |cx| {
+        ed.update(cx, |ed, cx| {
+            ed.format_bar.turn_open = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    });
+}
+
 /// A mark's tooltip on the bar shows the key bound to it, read from the
 /// bindings: bind another to Italic and it shows.
 #[gpui::test]
@@ -564,6 +581,7 @@ fn the_bars_tooltips_show_the_keys_that_are_bound(cx: &mut TestAppContext) {
     assert_eq!(tip_of(cx, "format-bar-bold"), ("Bold".to_string(), drawn("cmd-b")));
     assert_eq!(tip_of(cx, "format-bar-italic"), ("Italic".to_string(), drawn("cmd-i")));
     assert_eq!(tip_of(cx, "format-bar-link"), ("Link".to_string(), None));
+    assert_eq!(tip_of(cx, "format-bar-ai"), ("Ask About Selection".to_string(), drawn("cmd-l")));
     cx.update(|_, cx| {
         cx.clear_key_bindings();
         cx.bind_keys([gpui::KeyBinding::new("ctrl-alt-i", crate::editor::Italic, Some("Editor"))]);

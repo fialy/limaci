@@ -146,3 +146,74 @@ fn without_a_list_the_one_window_opens_as_before(cx: &mut TestAppContext) {
     });
     assert!(cx.update(|cx| cx.windows().len()) == 1, "no other window opened");
 }
+
+/// Every window's AI panel's width, the least first.
+fn agent_widths(cx: &mut TestAppContext) -> Vec<f32> {
+    let all = workspaces(cx);
+    let mut widths: Vec<_> = cx.update(|cx| all.iter().map(|w| w.read(cx).agent_width).collect());
+    widths.sort_by(f32::total_cmp);
+    widths
+}
+
+/// Each window's own width comes back; under 400, as older versions had
+/// it, or none saved: 400, whatever another window has. A new window takes
+/// the width last dragged to.
+#[gpui::test]
+fn each_window_keeps_its_agent_width(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("windows-agent-width");
+    init(cx);
+    for (kept, want) in [([400., 500.], [400., 500.]), ([0., 640.], [400., 640.]), ([320., 450.], [400., 450.]), ([280., 320.], [400., 400.]), ([520., 399.], [400., 520.])] {
+        crate::persistence::with_conn(|c| {
+            c.execute("DELETE FROM meta WHERE key = ?", [window_list::KEY]).unwrap();
+        });
+        let mut other = cx.clone();
+        let (a, acx) = launch(cx);
+        let [_, second, _] = notes(&a, acx);
+        let (b, bcx) = another(&mut other, second);
+        a.update(acx, |ws, _| ws.agent_width = kept[0]);
+        b.update(bcx, |ws, _| ws.agent_width = kept[1]);
+        crate::persistence::write_meta("agent.width", &kept[1].to_string());
+        let me = a.entity_id();
+        a.update(acx, |ws, cx| quitting(me, ws, cx));
+        close_all(cx);
+        // The next launch.
+        let mut again = cx.clone();
+        let (c, ccx) = launch(&mut again);
+        let note = c.read_with(ccx, |ws, _| ws.current.unwrap());
+        assert_eq!(agent_widths(cx), want, "{kept:?}");
+        let (d, dcx) = another(&mut again, note);
+        assert_eq!(d.read_with(dcx, |ws, _| ws.agent_width), kept[1].max(400.), "a new window: the last one saved");
+        close_all(cx);
+    }
+}
+
+/// The app gone, its windows written as they are kept already.
+fn close_all(cx: &mut TestAppContext) {
+    QUITTING.set(true);
+    cx.update(|cx| {
+        for w in cx.windows() {
+            let _ = w.update(cx, |_, window, _| window.remove_window());
+        }
+    });
+    cx.run_until_parked();
+    reset_for_test();
+}
+
+/// The one width kept for the app, from any version.
+#[gpui::test]
+fn a_saved_agent_width_is_400_to_640(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("windows-agent-saved");
+    init(cx);
+    for (saved, want) in [("0", 400.), ("280", 400.), ("320", 400.), ("399.5", 400.), ("400", 400.), ("400.5", 400.5), ("520", 520.), ("640", 640.), ("900", 640.), ("wide", 400.)] {
+        crate::persistence::with_conn(|c| {
+            c.execute("DELETE FROM meta WHERE key = ?", [window_list::KEY]).unwrap();
+        });
+        crate::persistence::write_meta("agent.width", saved);
+        let mut one = cx.clone();
+        let (ws, wcx) = launch(&mut one);
+        assert_eq!(ws.read_with(wcx, |ws, _| ws.agent_width), want, "{saved}");
+        close_all(cx);
+    }
+}

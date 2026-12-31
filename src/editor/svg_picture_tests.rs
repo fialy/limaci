@@ -284,3 +284,26 @@ fn a_drawing_off_screen_isnt_tried_again(cx: &mut TestAppContext) {
     assert_eq!(*f.draws.lock().unwrap(), 1);
     done();
 }
+
+/// A stored SVG that would now be refused (it grows when it's read): the
+/// box with its name, its block and its file as they were.
+#[gpui::test]
+fn a_stored_svg_that_grows_is_a_box_and_stays(cx: &mut TestAppContext) {
+    let _dir = crate::persistence::TestDir::new("svg-grows");
+    let f = Fake::new(Duration::ZERO, &["Ok"]);
+    let p = svg("grows");
+    let bytes = format!("<!DOCTYPE svg [<!ENTITY a \"{}\">]><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 9 9\"><text>{}</text></svg>", "A".repeat(100_000), "&a;".repeat(1000));
+    std::fs::write(&p, &bytes).unwrap();
+    let (ed, cx) = open(vec![picture(100, "grows.svg")], &f, cx);
+    // The real reading, as the helper does it.
+    crate::svg::set_pictures_for_tests(None);
+    for _ in 0..6 {
+        draw(&ed, cx);
+        cx.run_until_parked();
+    }
+    assert_eq!(image::known(&p).map(|(_, s)| s), Some(None), "not drawn");
+    assert!(cx.debug_bounds("picture-box-image-off").is_some_and(|b| b.size.height > px(40.)), "a box in its place");
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), bytes);
+    ed.read_with(cx, |ed, _| assert_eq!(ed.core.doc.blocks.len(), 1));
+    done();
+}

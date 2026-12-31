@@ -36,6 +36,7 @@ fn entry(id: u64, at: i64, note: DocId, before: &str, after: &str) -> Entry {
         notes: vec![Touched { id: note, before: Some(doc(before)), after: Some(doc(after)), place_before: Some((None, 0)), place_after: Some((None, 0)) }],
         undone: false,
         outcome: None,
+        redo: Vec::new(),
         turn: Some(7),
     }
 }
@@ -56,7 +57,7 @@ fn an_entry_reads_back_as_it_was_written() {
     assert_eq!(a.notes[0].before, b.notes[0].before);
     assert_eq!(a.notes[0].after, b.notes[0].after);
     assert_eq!((a.notes[0].place_before, a.notes[0].place_after), (b.notes[0].place_before, b.notes[0].place_after));
-    set_state_in(&f, 5, true, Some("Undone, except it")).unwrap();
+    set_state_in(&f, &Entry { undone: true, outcome: Some("Undone, except it".into()), ..e.clone() }, 1_000).unwrap();
     let back = read_in(&f).unwrap();
     assert!(back[0].undone);
     assert_eq!(back[0].outcome.as_deref(), Some("Undone, except it"));
@@ -187,4 +188,32 @@ fn a_pruned_entry_leaves_the_file_and_its_log() {
         let bytes = std::fs::read(&p).unwrap_or_default();
         assert!(!bytes.windows(13).any(|w| w == b"PRUNED-BEFORE"), "{}", p.display());
     }
+}
+
+/// A step has its entry again only when it's surely the same step and the
+/// very same entry (ids start again after an empty list); a pruned
+/// entry's row goes.
+#[test]
+fn a_steps_entry_is_never_a_guess() {
+    use learning_skills_store::chat_steps::StepPlace;
+    use std::collections::HashMap;
+    let d = dir("steps");
+    let lib = lib_conn(&d);
+    let (note, _) = first_id(&lib);
+    let mut conn = open_at(&d.join(FILE)).unwrap();
+    save_in(&conn, &lib, &entry(1, 1_000, note, "a", "b"), false, 1_000).unwrap();
+    let place = |turn: &str, uid: Option<&str>| StepPlace { created: 5, chat_uid: Some("c".into()), turn: turn.into(), place: 1, line_uid: uid.map(Into::into) };
+    let one = |p: StepPlace| HashMap::from([(2, p)]);
+    save_steps_in(&mut conn, 9, &one(place("t", Some("l"))), &[(2, 1)]).unwrap();
+    let found = |conn: &Connection, chat: i64, p: StepPlace| steps_in(conn, chat, &one(p)).unwrap().get(&2).copied();
+    assert_eq!(found(&conn, 9, place("t", Some("l"))), Some(1));
+    assert_eq!(found(&conn, 8, place("t", Some("l"))), None, "another chat");
+    assert_eq!(found(&conn, 9, place("u", Some("l"))), None, "another turn");
+    assert_eq!(found(&conn, 9, place("t", Some("m"))), None, "another line");
+    assert_eq!(found(&conn, 9, StepPlace { created: 6, ..place("t", Some("l")) }), None, "a chat with its number");
+    conn.execute("DELETE FROM entries", []).unwrap();
+    save_in(&conn, &lib, &entry(1, 2_000, note, "a", "b"), false, 2_000).unwrap();
+    assert_eq!(found(&conn, 9, place("t", Some("l"))), None, "another entry with its number");
+    prune_in(&conn, 2_000).unwrap();
+    assert_eq!(conn.query_row("SELECT count(*) FROM chat_steps", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }

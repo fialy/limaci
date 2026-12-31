@@ -40,38 +40,14 @@ fn what_is_one_group() {
 }
 
 #[test]
-fn numbers_and_places() {
-    let blocks = [text(1), try_at(2, 42, 1), try_at(3, 42, 2), try_at(4, 42, 5), try_at(5, 75, 1), clip(6, "Mine"), text(7)];
-    let t = Tries::new(&blocks, 1..7, 6);
-    assert_eq!(t.lines(), [42, 75]);
-    assert_eq!(t.at(42).iter().map(|t| t.1).collect::<Vec<_>>(), [1, 2, 5], "deleted ones leave their gap");
-    assert_eq!((t.next(42).n, t.next(75).n, t.next(9).n), (6, 2, 1));
-    assert_eq!((t.place(Some(42)), t.place(Some(75))), (4, 5), "after its own line's");
-    assert_eq!((t.place(Some(9)), t.place(None)), (6, 6), "after all");
-}
-
-/// The same line though it starts a little off; never the one next to it.
-#[test]
-fn which_line_it_is() {
-    let mut l = Lines::default();
-    assert_eq!(l.name((42.9, 46.), &[]), 42);
-    l.learn(42, (42.9, 46.));
-    for (same, why) in [((42.9, 46.), "again"), ((41.2, 46.), "a little back"), ((43.8, 46.4), "found late"), ((42.1, 60.), "paused late")] {
-        assert_eq!(l.name(same, &[42]), 42, "{why}");
+fn the_same_line_or_another() {
+    let l = (42.9, 46.);
+    for same in [(42.9, 46.), (41.2, 46.), (43.8, 46.4)] {
+        assert!(same_line(l, same) && same_line(same, l), "{same:?}");
     }
-    for (other, name) in [((46., 50.), 46), ((38.5, 42.9), 38), ((46.2, 47.), 46), ((44.9, 49.), 44)] {
-        assert_eq!(l.name(other, &[42]), name, "{other:?}");
+    for other in [(46., 50.), (38.5, 42.9), (44.9, 49.), (42.9, 60.)] {
+        assert!(!same_line(l, other), "{other:?}");
     }
-    // Step by step onto the next line: compared with the first, it stops.
-    let names: Vec<u32> = (0..8).map(|i| { let s = 42.9 + i as f32 * 0.6; let n = l.name((s, s + 3.1), &[42]); l.learn(n, (s, s + 3.1)); n }).collect();
-    assert!(names[0] == 42 && names[7] != 42, "{names:?}");
-    // On another day only its second is known: half a second off at most.
-    let new = Lines::default();
-    assert_eq!([41.6, 42.2, 43.3, 41.3, 43.7].map(|s| new.name((s, s + 3.), &[42, 75])), [42, 42, 42, 41, 43]);
-    // Met since, a short line right after it is its own.
-    let mut met = Lines::default();
-    met.learn(42, (42., 43.2));
-    assert_eq!(met.name((43.2, 45.), &[42]), 43);
 }
 
 #[test]
@@ -89,12 +65,12 @@ fn more_than_seven_are_shortened() {
 // ---- the tries of an idea ----
 
 fn idea(id: u64, name: &str, n: u32) -> Block {
-    clip(id, &Numbered { group: Group::Idea(name.into()), n }.name())
+    clip(id, &Numbered { group: Group::Idea(name.into()), n, at: None }.name())
 }
 
 #[test]
 fn an_ideas_name_and_back() {
-    let t = |name: &str, n| Some(Numbered { group: Group::Idea(name.into()), n });
+    let t = |name: &str, n| Some(Numbered { group: Group::Idea(name.into()), n, at: None });
     assert_eq!(Numbered::parse("Rivers \u{b7} try 3"), t("Rivers", 3));
     assert_eq!(Numbered::parse("Recording, 21 Dec 2026, 11:05 \u{b7} try 12"), t("Recording, 21 Dec 2026, 11:05", 12));
     assert_eq!(Numbered::parse("a \u{b7} try 2 \u{b7} try 1"), t("a \u{b7} try 2", 1), "the last one counts");
@@ -103,7 +79,7 @@ fn an_ideas_name_and_back() {
     for no in ["Rivers", "Rivers, try 2", "Rivers try 2", "Rivers - try 2", "Rivers \u{b7} try 0", "Rivers \u{b7} try 02", "Rivers \u{b7} try 2 (new take)", " \u{b7} try 2"] {
         assert_eq!(Numbered::parse(no), None, "{no}");
     }
-    let long = Numbered { group: Group::Idea("x".repeat(IDEA_MAX)), n: 9999 }.name();
+    let long = Numbered { group: Group::Idea("x".repeat(IDEA_MAX)), n: 9999, at: None }.name();
     assert_eq!(learning_skills_core::clean_clip_name(&long), long, "the longest is stored whole");
 }
 
@@ -138,7 +114,7 @@ fn what_another_try_is() {
 
 #[test]
 fn an_idea_renamed_while_its_try_ran() {
-    let new = Numbered { group: Group::Idea("a".into()), n: 2 };
+    let new = Numbered { group: Group::Idea("a".into()), n: 2, at: None };
     let runs = Block::new(BlockId(9), BlockKind::Audio { src: String::new(), duration_s: 0. });
     let called = |first: Block| settled(&[idea(4, "Lakes", 1), first, runs.clone()], Some(BlockId(1)), new.clone()).name();
     assert_eq!(called(idea(1, "a", 1)), "a \u{b7} try 2");
@@ -146,4 +122,66 @@ fn an_idea_renamed_while_its_try_ran() {
     // Its first deleted meanwhile: never into the group above.
     assert_eq!(called(text(1)), "a \u{b7} try 2");
     assert_eq!(settled(&[idea(4, "Lakes", 1), runs.clone()], Some(BlockId(1)), new.clone()).name(), "a \u{b7} try 2");
+}
+
+/// Where the video was is in the name, and out of the group's.
+#[test]
+fn a_sessions_tries() {
+    let t = |name: &str, at, n| Numbered { group: Group::Idea(name.into()), n, at };
+    for (tried, name) in [
+        (t("Practice, 27 Dec 2026, 11:05", Some(42), 3), "Practice, 27 Dec 2026, 11:05 \u{b7} 0:42 \u{b7} try 3"),
+        (t("Rivers", Some(3723), 12), "Rivers \u{b7} 1:02:03 \u{b7} try 12"),
+        (t("Rivers \u{b7} 0:72", None, 1), "Rivers \u{b7} 0:72 \u{b7} try 1"),
+        (t(&"x".repeat(TIMED_MAX), Some(359_999), 9999), &format!("{} \u{b7} 99:59:59 \u{b7} try 9999", "x".repeat(TIMED_MAX))),
+    ] {
+        assert_eq!((tried.name().as_str(), Numbered::parse(name)), (name, Some(tried)));
+        assert_eq!(learning_skills_core::clean_clip_name(name), name, "it's stored whole");
+    }
+    let at = |id, name: &str, at, n| clip(id, &t(name, Some(at), n).name());
+    let blocks = [at(1, "a", 20, 1), at(2, "a", 30, 2), at(3, "b", 20, 1), text(4), at(5, "a", 20, 4)];
+    assert_eq!(group_at(&blocks, 0, None), Some(0..2), "other seconds, one group");
+    assert_eq!(group_at(&blocks, 2, None), Some(2..3), "another session");
+    let ids = |made: &[u64]| made.iter().map(|i| BlockId(*i)).collect::<Vec<_>>();
+    assert_eq!(of_session(&blocks, &ids(&[1, 2, 9])), [(BlockId(1), 1), (BlockId(2), 2), (BlockId(5), 4)]);
+    assert_eq!((of_session(&blocks, &ids(&[9])), last_made(&blocks, &[])), (vec![], None));
+    // The idea has another name now: it keeps where it was made.
+    assert_eq!(settled(&blocks, Some(BlockId(3)), t("a", Some(30), 2)), t("b", Some(30), 2));
+}
+
+/// Record Another Try in the note: of the session, but at no place in the
+/// video. A long name still fits an idea without one.
+#[test]
+fn another_in_the_note_has_no_time() {
+    let t = |name: &str, at, n| Numbered { group: Group::Idea(name.into()), n, at }.name();
+    let blocks = [clip(1, &t("a", Some(42), 1)), clip(2, &t("b", None, 1))];
+    assert_eq!(another(&blocks, 0, "").unwrap().tried.name(), "a \u{b7} try 2");
+    assert_eq!((name_max(&blocks, "a"), name_max(&blocks, "b")), (TIMED_MAX, IDEA_MAX));
+    // Read again it would be "a": it isn't free.
+    assert_eq!(free_name(&blocks, "a \u{b7} 3:00", &[], IDEA_MAX), "a \u{b7} 3:00 (2)");
+}
+
+/// A recording started in a note: the next of the tries right above it,
+/// whatever kind of session they're of; else the first of its own.
+#[test]
+fn started_in_a_note() {
+    let blocks = |names: &[&str]| -> Vec<Block> {
+        let all = names.iter().enumerate().map(|(i, n)| Block { text: RichText::plain(*n), ..Block::new(BlockId(i as u64 + 1), BlockKind::Audio { src: format!("{i}.m4a"), duration_s: 3. }) });
+        all.chain([Block::new(BlockId(99), BlockKind::Audio { src: String::new(), duration_s: 0. })]).collect()
+    };
+    let of = |names: &[&str], apart: bool| {
+        let (t, above) = started(&blocks(names), names.len(), "Now", apart);
+        (t.name(), above)
+    };
+    let own = |n: &str| (format!("{n} \u{b7} try 1"), None);
+    assert_eq!(of(&[], false), own("Now"));
+    assert_eq!(of(&["Rivers \u{b7} try 1", "Rivers \u{b7} try 2"], false), ("Rivers \u{b7} try 3".into(), Some(1)));
+    // A practice session's, but at no place in its video.
+    assert_eq!(of(&["Practice \u{b7} 0:20 \u{b7} try 1"], false), ("Practice \u{b7} try 2".into(), Some(0)));
+    // From before: a plain one, one without a name, a line's.
+    for old in ["Rivers", "", "Line at 0:42, try 1"] {
+        assert_eq!(of(&[old], false), own("Now"), "{old}");
+    }
+    // Without a caret it's no try of theirs, and has a name of its own.
+    assert_eq!(of(&["Rivers \u{b7} try 1"], true), own("Now"));
+    assert_eq!(of(&["Now \u{b7} try 1"], true), own("Now (2)"));
 }

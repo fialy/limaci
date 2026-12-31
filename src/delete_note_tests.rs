@@ -385,20 +385,16 @@ fn with_full_keyboard_access_the_first_focus_is_on_delete() {
 
 /// Each delete question, answered as Return or Escape answers it
 /// ("Cancel"), keeps what it asked about; answered "Delete", deletes it.
-/// A note (its row menu and its ⋯ menu both ask through `delete_doc`), a
-/// chat, and a study session.
+/// A note (its row menu and its ⋯ menu both ask through `delete_doc`), and
+/// a chat.
 #[gpui::test]
 fn each_delete_question_keeps_it_unless_delete_is_chosen(cx: &mut TestAppContext) {
     let _dir = crate::persistence::held_test_dir("delete-questions-keys");
-    let now = crate::persistence::now();
-    let session = crate::persistence::start_session("SYNC TEST session", now - 600).unwrap();
-    crate::persistence::end_session(session, now).unwrap();
     let chat = crate::persistence::save_chat(None, "SYNC TEST chat", &[]).unwrap();
     let (ws, cx) = open(cx);
     let n = notes(&ws, cx);
     ws.update(cx, |ws, cx| {
         ws.shared.update(cx, |sh, _| {
-            sh.study = crate::persistence::load_study();
             sh.chats = crate::persistence::list_chats();
         })
     });
@@ -412,11 +408,6 @@ fn each_delete_question_keeps_it_unless_delete_is_chosen(cx: &mut TestAppContext
             "a chat",
             Box::new(move |ws, w, cx| ws.delete_chat(chat, w, cx)),
             Box::new(move |_, _| crate::persistence::list_chats().iter().any(|c| c.id == chat)),
-        ),
-        (
-            "a study session",
-            Box::new(move |ws, w, cx| ws.delete_session(session, w, cx)),
-            Box::new(move |_, _| crate::persistence::load_study().sessions.iter().any(|s| s.id == session)),
         ),
     ];
     for (what, ask, there) in &questions {

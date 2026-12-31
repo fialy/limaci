@@ -1,7 +1,7 @@
-//! Settings › AI with OpenRouter chosen (the owner's own build only): the
-//! key, kept in memory only; the model (its id; prices beside it come in
-//! the next round); the highest price per question; and plainly, what
-//! works with it today.
+//! Settings' rows for OpenRouter, while it's chosen: the key, kept in the Mac's
+//! Keychain (`openrouter::Kept`), with where to make one and who bills for
+//! it; the model (its id); the highest price per question; and plainly,
+//! what works with it today.
 
 use super::*;
 use crate::openrouter;
@@ -43,20 +43,47 @@ pub enum KeyCheck {
 impl Row {
     pub fn new(cx: &mut App) -> Self {
         Row {
-            key_field: cx.new(|cx| TextField::new(cx).secret().placeholder("sk-or-v1-\u{2026}")),
-            model_field: cx.new(|cx| TextField::new(cx).placeholder(openrouter::DEFAULT_MODEL)),
-            limit_field: cx.new(|cx| TextField::new(cx).placeholder("0.05")),
+            key_field: cx.new(|cx| TextField::new(cx).plain_marks().tab_stop().secret().placeholder("sk-or-v1-\u{2026}")),
+            model_field: cx.new(|cx| TextField::new(cx).plain_marks().tab_stop().placeholder(openrouter::DEFAULT_MODEL)),
+            limit_field: cx.new(|cx| TextField::new(cx).plain_marks().tab_stop().placeholder("0.05")),
             check: KeyCheck::NotYet,
             check_n: 0,
         }
     }
 }
 
-/// Kept as it was: it warns (settings-page-a.md, step 4).
-pub const KEY_ABOUT: &str = "Kept only while the app runs: it's asked for again after each start, and never saved.";
-pub const SHORT_LIMIT: &str = "The answer stops before it would cost more.";
-pub const SHORT_WORKS: &str = "Never a locked note; only hosts that keep nothing.";
-pub const WORKS_ABOUT: &str = "Your notes go to OpenRouter only through the app's tools, never a locked note; only hosts that keep nothing are used.";
+pub const SHORT_KEY: &str = "Kept in this Mac\u{2019}s Keychain until you remove it.";
+pub const KEY_ABOUT: &str = "Kept in this Mac\u{2019}s Keychain until you remove it. It never syncs to your other devices. After an update, macOS may ask if Limaci may use it. Anyone who can use your Mac account while it\u{2019}s unlocked can use the key through Limaci.";
+/// Where a key is made.
+pub const KEYS_URL: &str = "https://openrouter.ai/keys";
+/// Without a key: what to do, around the link.
+pub const MAKE_ONE: (&str, &str, &str) = ("Make a key at ", "openrouter.ai/keys", ", then paste it here.");
+/// Beside the limit, with a model dear enough (`openrouter::stops_early`).
+pub const STOPS_EARLY: &str = "Answers with this model may stop early at this limit. You can raise it.";
+/// Beside "Off", with a model that can't.
+pub const ALWAYS_THINKS: &str = "This model always thinks: with Off it uses its own level.";
+/// Where every model is listed.
+pub const MODELS_URL: &str = "https://openrouter.ai/models";
+/// Always there: who bills, with or without a key.
+pub const BILLED: &str = "OpenRouter bills you for what you use; Limaci doesn\u{2019}t. You can set a spending limit for the key on their site.";
+/// While macOS may be asking.
+pub const LOOKING: &str = "Looking in the Keychain\u{2026} If macOS asks, allow Limaci to use the key.";
+
+/// What the Keychain didn't do, in words; `None` when all is well.
+pub fn keychain_trouble(kept: &openrouter::Kept) -> Option<String> {
+    use openrouter::Kept::*;
+    match kept {
+        ThisRunOnly(why) => Some(format!("The key couldn\u{2019}t be saved: {why}. It works until you quit Limaci; then paste it again. If you saved another key before, Limaci may use that one until you do.")),
+        ReadRefused(why) => Some(format!("Your saved key couldn\u{2019}t be read: {why}. Try again, or paste a key.")),
+        RemoveRefused(why) => Some(format!("The key is still in the Keychain: {why}. Limaci doesn\u{2019}t use it now, but would after it\u{2019}s opened again. Choose Remove once more, or delete \u{201C}{}\u{201D} in Keychain Access.", crate::keychain::OPENROUTER_LABEL)),
+        Unread | Reading | Nothing | Saving | Saved | Removing => None,
+    }
+}
+pub const SHORT_WORKS: &str = "Each question goes with this chat and the note you have open. A locked note never goes; only hosts that keep nothing are used.";
+pub const WORKS_ABOUT: &str = "Your question goes to OpenRouter with this chat so far and the whole note you have open. Your other notes go only when the assistant looks in them, or when you add them to a question. A locked note never goes, and only hosts that keep nothing are used.";
+
+/// The Live limit's second line.
+pub const LIVE_LIMIT_ABOUT: &str = "Live runs from when you turn it on until you turn it off. It turns off by itself before it would cost more than this.";
 
 /// What works with OpenRouter today, said in the row.
 pub const WORKS: &[(&str, &str)] = &[
@@ -64,10 +91,20 @@ pub const WORKS: &[(&str, &str)] = &[
     ("Undo of its changes, the live steps, Ask About", "yes"),
     ("Looking at pictures", "no, as with Ollama"),
     ("Web search and opening pages", "no; only with Claude Code"),
-    ("The answer appearing as it's written", "no, it comes all at once"),
-    ("Live (speaking)", "no"),
+    ("The answer appearing as it's written", "yes"),
+    ("Live (speaking)", "yes; only your words go, never your voice, and each session has its own price limit"),
     ("Naming chats by the AI", "no; named from the first message"),
 ];
+
+/// A rough price, from OpenRouter's list as read for the last question.
+fn price_words((reads, writes): (f64, f64)) -> String {
+    format!("About {} for a million tokens it reads and {} for a million it writes.", openrouter::dollars(reads * 1e6), openrouter::dollars(writes * 1e6))
+}
+
+/// What the model field shows: an id typed there, not one with a button.
+fn typed_model(id: &str) -> String {
+    if openrouter::MODELS.iter().any(|m| m.0 == id) { String::new() } else { id.to_string() }
+}
 
 /// The fields' texts as saved, when the card opens; the key field empty.
 pub fn opened<H: SettingsHost>(h: &mut H, cx: &mut Context<H>) {
@@ -75,8 +112,41 @@ pub fn opened<H: SettingsHost>(h: &mut H, cx: &mut Context<H>) {
     let (model, cents) = (s.values.openrouter_model.clone(), s.values.openrouter_limit_cents);
     let r = &s.openrouter;
     r.key_field.update(cx, |f, cx| f.forget(cx));
-    r.model_field.update(cx, |f, cx| f.set_text(&model, cx));
+    r.model_field.update(cx, |f, cx| f.set_text(&typed_model(&model), cx));
     r.limit_field.update(cx, |f, cx| f.set_text(&format!("{:.2}", f64::from(cents) / 100.), cx));
+}
+
+/// OpenRouter chosen, here or as the card opens: the saved key is looked
+/// for, off the main thread, and the row follows.
+pub(crate) fn look<H: SettingsHost>(h: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    if h.settings().values.provider != Provider::OpenRouter || openrouter::kept() != openrouter::Kept::Unread {
+        return;
+    }
+    keychain(openrouter::load_key, window, cx);
+}
+
+/// `ask` run off the main thread (it may wait for the person's answer to
+/// macOS); then the row, and the AI panel's line and Send, follow.
+fn keychain<H: SettingsHost>(ask: fn() -> bool, window: &mut Window, cx: &mut Context<H>) {
+    cx.spawn_in(window, async move |this, cx| {
+        let changed = cx.background_executor().spawn(async move { ask() }).await;
+        let _ = this.update_in(cx, |h: &mut H, window, cx| {
+            if changed {
+                key_changed(h, window, cx);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// Remove: gone from memory at once, then from the Keychain.
+fn remove<H: SettingsHost>(h: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    openrouter::forget_key();
+    key_set(h);
+    key_changed(h, window, cx);
+    keychain(openrouter::settle_key, window, cx);
+    cx.notify();
 }
 
 /// A field's Return or focus loss.
@@ -96,6 +166,7 @@ pub fn commit<H: SettingsHost>(h: &mut H, f: Field, window: &mut Window, cx: &mu
                     h.settings_mut().errors.remove(&f);
                     key_set(h);
                     key_changed(h, window, cx);
+                    keychain(openrouter::settle_key, window, cx);
                 }
                 Err(e) => {
                     h.settings_mut().errors.insert(f, e.into());
@@ -105,6 +176,12 @@ pub fn commit<H: SettingsHost>(h: &mut H, f: Field, window: &mut Window, cx: &mu
         }
         Field::OpenRouterModel => {
             let typed = r.model_field.read(cx).text().trim().to_string();
+            // An empty field leaves what the buttons chose.
+            if typed.is_empty() && typed_model(&h.settings().values.openrouter_model).is_empty() {
+                h.settings_mut().errors.remove(&f);
+                cx.notify();
+                return;
+            }
             match check_model(&typed) {
                 Ok(m) => {
                     h.settings_mut().errors.remove(&f);
@@ -168,10 +245,45 @@ pub(crate) fn check<H: SettingsHost>(h: &mut H, cx: &mut Context<H>) {
     .detach();
 }
 
+/// Whether a key was saved, without the key: it's read from the Keychain
+/// only while OpenRouter is chosen, and the model menu lists it before.
+pub(crate) const HAS_KEY: &str = "ai.openrouter_has_key";
+
+/// OpenRouter has a key, as far as that's known without the Keychain: by
+/// `HAS_KEY`, or, with a key from before it, by its model's setting.
+pub(crate) fn used() -> bool {
+    match crate::persistence::read_meta(HAS_KEY) {
+        Some(v) => v == "1",
+        None => crate::persistence::read_meta(crate::settings::AI_OPENROUTER_MODEL_KEY).is_some(),
+    }
+}
+
+/// `used`, kept for the page: the library isn't read at each draw.
+pub(crate) fn note_used<H: SettingsHost>(h: &mut H) {
+    #[cfg(test)]
+    if !crate::persistence::has_test_dir() {
+        return;
+    }
+    h.settings_mut().openrouter_used = used();
+}
+
+/// Writes `HAS_KEY`, when it's known: a key not read yet, or that macOS
+/// refused to read, may be there.
+pub(crate) fn remember_key() {
+    use openrouter::Kept;
+    if !matches!(openrouter::kept(), Kept::Unread | Kept::Reading | Kept::ReadRefused(_)) {
+        crate::persistence::write_meta(HAS_KEY, if openrouter::key().is_some() { "1" } else { "0" });
+    }
+}
+
 /// Added or removed: the AI panel's line and Send follow.
 fn key_changed<H: SettingsHost>(h: &mut H, window: &mut Window, cx: &mut Context<H>) {
     let v = h.settings().values.clone();
     h.apply_setting(&Change::OpenRouterModel(v.openrouter_model), window, cx);
+    // Stored there (`remember_key`); the key's row is another now, for the
+    // search too.
+    note_used(h);
+    h.settings().search_index.take();
 }
 
 /// A model id as typed: empty is the default; otherwise `maker/name`, in
@@ -196,104 +308,166 @@ pub fn check_limit(s: &str) -> Result<u32, String> {
     Ok(c as u32)
 }
 
-/// The rows, under the provider's.
-pub fn rows<H: SettingsHost>(s: &SettingsState, window: &Window, cx: &mut Context<H>) -> Vec<AnyElement> {
+/// The model in use, by its id.
+fn model_of(v: &Settings) -> String {
+    let m = v.openrouter_model.trim();
+    if m.is_empty() { openrouter::DEFAULT_MODEL.to_string() } else { m.to_string() }
+}
+
+/// The key: added (Check, Remove), or where to make one and paste it.
+pub fn key_row<H: SettingsHost>(s: &SettingsState, window: &Window, cx: &mut Context<H>) -> AnyElement {
     let r = &s.openrouter;
-    let v = &s.values;
-    let model = if v.openrouter_model.trim().is_empty() { openrouter::DEFAULT_MODEL.to_string() } else { v.openrouter_model.trim().to_string() };
-    let key = match openrouter::key() {
-        Some(_) => {
-            let remove = button("openrouter-key-remove", "Remove", cx, |h: &mut H, window, cx| {
-                openrouter::forget_key();
-                key_set(h);
-                key_changed(h, window, cx);
-                cx.notify();
-            });
-            match &r.check {
-                // Never the key, nor any part of it (the owner, 2026-12-23).
-                KeyCheck::Good => div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(note(said("Key added \u{2713}".into())).debug_selector(|| "openrouter-key-checked".into()))
-                    .child(remove),
-                state => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(note(said("Key added".into())).debug_selector(|| "openrouter-key-added".into()))
-                            .child(if *state == KeyCheck::Checking {
-                                note("Checking\u{2026}").debug_selector(|| "openrouter-key-checking".into()).into_any_element()
-                            } else {
-                                button("openrouter-key-check", "Check", cx, |h: &mut H, _, cx| check(h, cx)).debug_selector(|| "openrouter-key-check".into()).into_any_element()
-                            })
-                            .child(remove),
-                    )
-                    .children(match state {
-                        KeyCheck::Failed(why) => Some(error("openrouter-key-check-error", &said(why.clone()))),
-                        _ => None,
-                    }),
-            }
+    let kept = openrouter::kept();
+    let mut more: Vec<AnyElement> = Vec::new();
+    let control = div().flex().items_center().gap(px(8.)).min_w_0();
+    let control = if openrouter::key().is_some() {
+        // Never the key, nor any part of it (the owner, 2026-12-23).
+        let good = r.check == KeyCheck::Good;
+        if let KeyCheck::Failed(why) = &r.check {
+            more.push(error("openrouter-key-check-error", &said(why.clone())));
         }
-        None => div().flex().items_center().gap(px(8.)).child(input(&r.key_field, 280., window, cx)),
-    };
-    let key = block("OpenRouter key", Some(KEY_ABOUT))
-        .child(key)
-        .children(s.errors.get(&Field::OpenRouterKey).map(|e| error("openrouter-key-error", e)));
-
-    let models = block("Model", Some("Any model id from openrouter.ai/models can be typed."))
-        .child(div().flex().flex_wrap().gap(px(6.)).children(openrouter::MODELS.iter().enumerate().map(|(i, id)| {
-            let on = *id == model;
-            let chosen = (*id).to_string();
+        control
+            .child(note(said(if good { "Key added \u{2713}".into() } else { "Key added".into() })).debug_selector(move || if good { "openrouter-key-checked" } else { "openrouter-key-added" }.into()))
+            .children(match r.check {
+                KeyCheck::Good => None,
+                KeyCheck::Checking => Some(note("Checking\u{2026}").debug_selector(|| "openrouter-key-checking".into()).into_any_element()),
+                _ => Some(button(s, "openrouter-key-check", "Check", window, cx, |h: &mut H, _, cx| check(h, cx)).into_any_element()),
+            })
+            .child(button(s, "openrouter-key-remove", "Remove", window, cx, remove))
+    } else {
+        // Not read yet: `look` is on its way.
+        more.push(if matches!(kept, openrouter::Kept::Unread | openrouter::Kept::Reading) {
+            note(LOOKING).debug_selector(|| "openrouter-key-looking".into()).into_any_element()
+        } else {
+            let (before, words, after) = MAKE_ONE;
             div()
-                .id(("openrouter-model", i))
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(crate::design::shape::radius()))
-                .border_1()
-                .border_color(if on { color::primary() } else { color::border() })
+                .flex()
+                .flex_wrap()
                 .text_size(px(crate::design::shape::ui_small()))
-                .cursor_pointer()
-                .hover(|d| d.bg(color::muted()))
-                .on_click(cx.listener(move |h, _, window, cx| {
-                    let m = chosen.clone();
-                    h.settings().openrouter.model_field.clone().update(cx, |f, cx| f.set_text(&m, cx));
-                    change(h, Change::OpenRouterModel(m), window, cx);
+                .text_color(color::muted_foreground())
+                .child(before)
+                .child(link(s, "openrouter-keys-link", words, window, cx, |_, _, cx| cx.open_url(KEYS_URL)))
+                .child(after)
+                .into_any_element()
+        });
+        // Pasting works in each of these: what's typed wins.
+        let field = control.child(input(&r.key_field, 220., window, cx));
+        match &kept {
+            openrouter::Kept::ReadRefused(_) => field
+                .child(button(s, "openrouter-key-again", "Try Again", window, cx, |h: &mut H, window, cx| {
+                    openrouter::unread_key();
+                    look(h, window, cx);
+                    cx.notify();
                 }))
-                .child(*id)
-        })))
-        .child(input(&r.model_field, 320., window, cx))
-        .children(s.errors.get(&Field::OpenRouterModel).map(|e| error("openrouter-model-error", e)))
-        .child(note(format!("Using {model}.")).debug_selector(|| "openrouter-model-used".into()));
+                .child(button(s, "openrouter-key-remove", "Remove", window, cx, remove)),
+            openrouter::Kept::RemoveRefused(_) => field.child(button(s, "openrouter-key-remove", "Remove", window, cx, remove)),
+            _ => field,
+        }
+    };
+    more.extend(keychain_trouble(&kept).map(|t| error("openrouter-keychain", &said(t))));
+    more.push(note(BILLED).debug_selector(|| "openrouter-billed".into()).into_any_element());
+    more.extend(s.errors.get(&Field::OpenRouterKey).map(|e| error("openrouter-key-error", e)));
+    under(row_info(s, "openrouter-key", "OpenRouter key", "", SHORT_KEY, KEY_ABOUT, control, window, cx), more).into_any_element()
+}
 
-    let limit = block_with(
-        "Highest price per question",
-        Some(&info_words(SHORT_LIMIT, openrouter::LIMIT_ABOUT)),
-        Some(info(s, "openrouter-limit", SHORT_LIMIT, openrouter::LIMIT_ABOUT, window, cx)),
+/// The model: the short list, or another by its id (on More).
+pub fn model_row<H: SettingsHost>(s: &SettingsState, window: &Window, cx: &mut Context<H>) -> AnyElement {
+    let model = model_of(&s.values);
+    let mut picks: Vec<Pick<H>> = openrouter::MODELS
+        .iter()
+        .enumerate()
+        .map(|(i, &(id, name))| Pick::new(format!("openrouter-model-{i}"), name, id == model, move |h: &mut H, window: &mut Window, cx: &mut Context<H>| choose_model(h, id, window, cx)))
+        .collect();
+    let typed = typed_model(&model);
+    if !typed.is_empty() {
+        picks.push(Pick::new("openrouter-model-typed", typed, true, |_, _, _| {}));
+    }
+    picks.push(Pick::new("openrouter-model-other", OTHER_MODEL, false, |h, window, cx| open_page(h, Section::AiMore, Some(ai_page::EXACT), window, cx)));
+    let value = openrouter::shown_name(&model).to_string();
+    under(
+        row_found("Model", "OpenRouter model. From different makers. The AI panel\u{2019}s model menu has the same list.", None, popup(s, "openrouter-model", value, picks, |_, _, _| {}, window, cx)),
+        openrouter::known_model(&model).map(|m| note(price_words(m.price())).debug_selector(|| "openrouter-model-price".into()).into_any_element()),
     )
-        .child(div().flex().items_center().gap(px(6.)).child(note("$")).child(input(&r.limit_field, 90., window, cx)))
-        .children(s.errors.get(&Field::OpenRouterLimit).map(|e| error("openrouter-limit-error", e)));
+    .into_any_element()
+}
 
+fn choose_model<H: SettingsHost>(h: &mut H, id: &str, window: &mut Window, cx: &mut Context<H>) {
+    // What was typed goes with it, or closing would save it again.
+    h.settings().openrouter.model_field.clone().update(cx, |f, cx| f.set_text("", cx));
+    h.settings_mut().errors.remove(&Field::OpenRouterModel);
+    change(h, Change::OpenRouterModel(id.to_string()), window, cx);
+}
+
+/// On More: any model, by its id.
+pub fn exact_model<H: SettingsHost>(s: &SettingsState, window: &Window, cx: &mut Context<H>) -> AnyElement {
+    let model = model_of(&s.values);
+    let where_from = div()
+        .flex()
+        .flex_wrap()
+        .text_size(px(crate::design::shape::ui_small()))
+        .text_color(color::muted_foreground())
+        .child("Every model is listed at ")
+        .child(link(s, "openrouter-models-link", "openrouter.ai/models", window, cx, |_, _, cx| cx.open_url(MODELS_URL)))
+        .child(".")
+        .into_any_element();
+    let used = note(format!("Using {}.", openrouter::shown_name(&model))).debug_selector(|| "openrouter-model-used".into()).into_any_element();
+    under(
+        row_found(ai_page::EXACT, "Another model: type its id. OpenRouter model", None, input(&s.openrouter.model_field, 300., window, cx)),
+        [where_from, used].into_iter().chain(s.errors.get(&Field::OpenRouterModel).map(|e| error("openrouter-model-error", e))),
+    )
+    .into_any_element()
+}
+
+pub fn limit_row<H: SettingsHost>(s: &SettingsState, window: &Window, cx: &mut Context<H>) -> AnyElement {
+    let (v, r) = (&s.values, &s.openrouter);
+    // From the list as read for the last question, as the price.
+    let early = openrouter::known_model(&model_of(v))
+        .filter(|m| openrouter::stops_early(m.price(), f64::from(v.openrouter_limit_cents) / 100.))
+        .map(|_| note(STOPS_EARLY).debug_selector(|| "openrouter-limit-low".into()).into_any_element());
+    under(
+        row("Highest price per question", Some(openrouter::LIMIT_ABOUT), div().flex().items_center().gap(px(6.)).child(note("$")).child(input(&r.limit_field, 90., window, cx)))
+            .debug_selector(|| "openrouter-limit".into()),
+        early.into_iter().chain(s.errors.get(&Field::OpenRouterLimit).map(|e| error("openrouter-limit-error", e))),
+    )
+    .into_any_element()
+}
+
+pub fn thinking_row<H: SettingsHost>(s: &SettingsState, window: &Window, cx: &mut Context<H>) -> AnyElement {
+    let v = &s.values;
     // From the list as read for the last question: never asked here.
-    let thinks = openrouter::known_model(&model).map(|m| m.thinks);
-    let thinking = block("Thinking", Some("How long the model thinks before it answers. Thinking costs tokens too; the cost line says how many."));
-    let thinking = if thinks == Some(false) {
-        thinking.child(note("This model doesn't think.").debug_selector(|| "openrouter-thinking-none".into()))
+    let known = openrouter::known_model(&model_of(v));
+    let control = if known.as_ref().is_some_and(|m| !m.thinks) {
+        note("This model doesn't think.").debug_selector(|| "openrouter-thinking-none".into()).into_any_element()
     } else {
         let chosen: &'static str = openrouter::THINKING.iter().map(|t| t.0).find(|t| *t == v.openrouter_thinking).unwrap_or("");
-        thinking.child(choice(openrouter::THINKING, chosen, cx, |t| Change::OpenRouterThinking(t.to_string())))
+        choice(s, "openrouter-thinking", openrouter::THINKING, chosen, window, cx, |t| Change::OpenRouterThinking(t.to_string()))
     };
-    let cheapest = row("Cheapest host", Some(openrouter::CHEAPEST_ABOUT), switch("openrouter-cheapest", v.openrouter_cheapest, cx, Change::OpenRouterCheapest));
+    let always = known.is_some_and(|m| m.always_thinks) && v.openrouter_thinking == "none";
+    under(
+        row_found(ai_page::THINKING, "Effort. How long the model thinks before it answers. Usage, under the message field, counts it as output.", Some("Longer can answer better, and costs more."), control),
+        always.then(|| note(ALWAYS_THINKS).debug_selector(|| "openrouter-always-thinks".into()).into_any_element()),
+    )
+    .into_any_element()
+}
 
-    let works = block_with("What works with OpenRouter", Some(&info_words(SHORT_WORKS, WORKS_ABOUT)), Some(info(s, "openrouter-works", SHORT_WORKS, WORKS_ABOUT, window, cx))).children(
-        WORKS.iter().map(|(what, how)| note(format!("{what}: {how}"))),
-    );
-    vec![key.into_any_element(), models.into_any_element(), limit.into_any_element(), thinking.into_any_element(), cheapest.into_any_element(), works.into_any_element()]
+/// Live: when what's said goes, and what a session may cost.
+pub fn live_rows<H: SettingsHost>(s: &SettingsState, window: &Window, cx: &mut Context<H>) -> Vec<AnyElement> {
+    use crate::live_paid::{LIMITS, SENDS};
+    let v = &s.values;
+    let sends = choice(s, "live-sends", SENDS, v.live_sends, window, cx, Change::LiveSends);
+    let limit = choice(s, "live-limit", LIMITS, v.live_limit_cents, window, cx, Change::LiveLimit);
+    vec![
+        row_found("Send what I say", "Live sends after a pause of. Live voice, pause, microphone", Some(v.live_sends.about()), sends).into_any_element(),
+        row_found("Highest price per Live session", "Live voice, cost, limit, money", Some(LIVE_LIMIT_ABOUT), limit).into_any_element(),
+    ]
+}
+
+/// On More: which hosts, and what works with OpenRouter.
+pub fn more_rows<H: SettingsHost>(s: &SettingsState, window: &Window, cx: &mut Context<H>) -> Vec<AnyElement> {
+    vec![
+        row("Cheapest host", Some(openrouter::CHEAPEST_ABOUT), switch(s, "openrouter-cheapest", s.values.openrouter_cheapest, window, cx, Change::OpenRouterCheapest)).into_any_element(),
+        block("What works with OpenRouter", None).children(WORKS.iter().map(|(what, how)| note(format!("{what}: {how}")))).into_any_element(),
+    ]
 }
 
 #[cfg(test)]

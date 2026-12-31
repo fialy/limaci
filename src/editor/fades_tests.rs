@@ -28,8 +28,16 @@ fn a_notice_goes_at_once_with_fades_off(cx: &mut TestAppContext) {
     motion::set_fades(true);
 }
 
+/// Off until they're turned on; whoever used the switch keeps their choice.
+#[test]
+fn fades_are_off_until_turned_on() {
+    for (saved, on) in [(None, false), (Some("0"), false), (Some("1"), true)] {
+        assert_eq!(motion::saved_on(saved), on, "{saved:?}");
+    }
+}
+
 /// The switch in a window turns fades off at once and is saved; the next
-/// start reads it.
+/// start reads it. Before it's used, the app starts without fades.
 #[gpui::test]
 fn the_switch_works_at_once_and_after_a_restart(cx: &mut TestAppContext) {
     use crate::settings::Change;
@@ -41,14 +49,15 @@ fn the_switch_works_at_once_and_after_a_restart(cx: &mut TestAppContext) {
         crate::app::init(cx);
         super::init(cx);
     });
+    assert!(motion::reduced(), "off at first");
     let (ws, cx) = cx.add_window_view(|window, cx| crate::app::Workspace::new_in(window, cx));
-    for on in [false, true, false] {
+    for on in [true, false, true] {
         ws.update_in(cx, |ws, window, cx| { ws.store_setting(&Change::Fades(on), window, cx); });
         assert_eq!(motion::reduced(), !on || motion::system_reduced());
     }
-    // As after quitting: on, until the start reads it off again.
-    motion::set_fades(true);
+    // As after quitting: off, until the start reads what was chosen.
+    motion::set_fades(false);
     cx.update(|_, cx| crate::app::init(cx));
-    assert!(motion::reduced(), "off after a restart");
+    assert_eq!(motion::reduced(), motion::system_reduced(), "on after a restart");
     motion::set_fades(true);
 }

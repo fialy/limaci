@@ -83,20 +83,22 @@ fn every_workspace_field_is_sorted() {
         assert!(swap_body.contains(&format!("swap(&mut self.{f}, &mut p.{f})")), "`{f}` is a pane's but isn't swapped");
     }
     const WINDOW: &[&str] = &[
-        "library_error", "tab_drop", "files_over_ai", "title_strips", "shared", "renaming", "rename_slot", "naming_new", "rename_field", "sidebar_open", "subtree_open",
-        "agent_open", "helper", "assistants_found", "helper_task", "update_offer", "update_task", "sidebar_tab", "expanded_session",
-        "study_tick", "session_renaming", "agent_field", "chat", "chat_seen", "chat_shown", "chat_provider",
-        "agent_scroll", "agent_pace", "edit_fold_focus", "agent_follow", "save_seen", "save_retry", "activity_open", "ai_header", "agent_seen_len", "reply_views", "reply_wake", "copied_reply", "agent_press",
-        "copied_task", "agent_width", "agent_drag", "chat_renaming", "dictation", "dictation_prefix", "dictated", "quiz_ear", "ptt", "speech_model", "live_on", "asking_about", "about_lit", "about_scroll", "pending_ask_selection", "picture_jobs", "pending_menu", "pending_open_pack", "pending_restore", "own_window", "last_import", "trash_rows", "trash_panel",
-        "live_session", "live_recognizer", "live_last_partial", "live_gen", "live_utterance", "live_pause", "live_ending", "recording", "sidebar_highlight", "subtree_highlight", "tab_highlight", "panel_keys", "panel_focus", "panel_key_row",
+        "library_error", "tab_drop", "over_ai", "title_strips", "shared", "renaming", "rename_slot", "naming_new", "rename_from", "rename_over", "rename_field", "sidebar_open", "subtree_open", "subtree_pin",
+        "agent_open", "helper", "assistants_found", "helper_task", "update_offer", "update_task", "sidebar_tab",
+        "agent_field", "chat", "chat_seen", "chat_shown", "chat_provider",
+        "agent_scroll", "agent_pace", "edit_fold_focus", "step_pill", "agent_follow", "sent", "save_seen", "save_retry", "other_changes_open", "mark_beside", "ai_header", "agent_seen_len", "reply_views", "reply_wake", "copied_reply", "agent_press",
+        "copied_task", "agent_width", "agent_drag", "narrow", "chat_renaming", "dictation", "dictations", "dictations_ending", "quiz_ear", "ptt", "speech_model", "live_on", "asking_about", "changing", "about_lit", "about_scroll", "pending_ask_selection", "pending_ask_picture", "picture_jobs", "pending_menu", "pending_open_pack", "pending_restore", "own_window", "last_import", "trash_rows", "trash_panel",
+        "live_session", "live_recognizer", "live_last_partial", "live_gen", "live_utterance", "live_pause", "live_sound", "live_said", "live_ending", "live_due", "live_due_task", "live_note", "live_errors", "live_unattended", "live_heard_from", "live_again", "recording", "said", "sidebar_highlight", "subtree_highlight", "tab_highlight", "panel_keys", "panel_focus", "panel_key_row",
         // The window has one right panel and one `panel_focus`: `subtree_rows` is keyed by the listed note
         // (so it follows `current` through a swap by itself), `panel_keys_by_click` goes with `panel_keys`.
-        "subtree_rows", "panel_keys_by_click",
-        "sidebar_width", "sidebar_drag", "right_width", "right_drag", "divider_hover", "row_menu", "account_menu_w", "row_menu_buttons", "row_menu_focus",
+        "subtree_rows", "panel_keys_by_click", "right_side_ai",
+        "sidebar_width", "sidebar_drag", "right_width", "right_drag", "divider_hover", "row_menu", "account_menu_w", "account_page", "row_menu_buttons", "row_menu_focus",
         "sidebar_hovered", "pinned_folded", "row_drag", "row_drag_focus", "sidebar_list_scroll",
-        "subtree_list_scroll", "drop_zones", "move_picker", "last_move", "tab_picker", "subtree_outline", "outline_highlight", "outline_scroll", "phone_panel", "writes_session", "me", "window_title",
-        "search_new_tab", "tabs_written", "menus_shown", "search", "settings", "camera", "focused_once", "session",
+        "subtree_list_scroll", "drop_zones", "move_picker", "last_move", "last_moves", "row_sel", "last_deleted", "tab_picker", "subtree_outline", "outline_highlight", "outline_scroll", "phone_panel", "writes_session", "me", "left", "window_title",
+        "search_over_settings", "tabs_written", "menus_shown", "search", "settings", "camera", "focused_once", "session",
         "session_writer", "session_task", "window_task", "panes", "packs", "pdf_export",
+        // The large view of an answer's picture is over the whole window.
+        "viewer", "viewer_next",
     ];
     let mut unsorted = Vec::new();
     for f in fields(app, "Workspace") {
@@ -297,7 +299,7 @@ fn after_a_round_a_pane_that_isnt_focused_shows_the_changed_note(cx: &mut TestAp
     doc.blocks[0].text = learning_skills_core::RichText::plain("Changed on the iPhone.");
     disk.set_doc(first, doc);
     crate::persistence::save_changes(&mut disk);
-    let round = crate::phone::Round { changed: true, study: false, conflicts: vec![], from: vec![(first, "iPhone".into())], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false };
+    let round = crate::phone::Round { no_room: false, changed: true, conflicts: vec![], from: vec![(first, "iPhone".into())], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false, clock: None };
     ws.update(cx, |ws, cx| ws.after_phone_sync(round, cx));
     cx.run_until_parked();
     let left = ws.read_with(cx, |ws, _| ws.panes.parked[&0].editor.clone());
@@ -890,76 +892,25 @@ fn a_sidebar_note_held_over_the_editor_shows_where_it_would_go(cx: &mut TestAppC
     assert!(cx.debug_bounds("row-drop-mark").is_none());
 }
 
-/// The AI's button moves into its header when the panel opens
-/// (ai-button-in-its-header.md, owner 2026-12-24; before, it stayed put).
-/// The other toggles keep their right-most place: they close up.
+/// The toggles, the AI's among them, stay put when its panel opens (owner,
+/// 2026-12-27; from 2026-12-24 the AI's moved into the header).
 #[gpui::test]
-fn the_ai_header_sits_in_the_title_row_above_its_panel_and_the_ai_button_moves_into_it(cx: &mut TestAppContext) {
+fn the_ai_header_sits_in_its_sheet_and_the_toggles_stay_put(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("ai-header-strip");
     let (ws, cx) = open(cx);
-    let near = |a: Pixels, b: Pixels| (a - b).abs() < px(0.5);
-    let closed = ["toggle-phone", "toggle-live", "toggle-agent", "toggle-subtree"].map(|t| bounds(cx, t));
+    let toggles = ["toggle-phone", "toggle-live", "toggle-agent", "toggle-subtree"];
+    let closed = toggles.map(|t| bounds(cx, t));
     ws.update_in(cx, |ws, window, cx| ws.toggle_agent(window, cx));
     cx.run_until_parked();
-    let (door, strip, history) = (bounds(cx, "toggle-agent"), bounds(cx, "ai-strip"), bounds(cx, "ai-history"));
-    assert!(door.left() >= strip.left() && door.right() <= history.left(), "the AI's button is in its header, left of the history: {door:?} {history:?} in {strip:?}");
-    // The right panel's button stays; Live and the iPhone take the AI's and Live's old places.
-    let open = ["toggle-phone", "toggle-live", "toggle-subtree"].map(|t| bounds(cx, t));
-    assert!(near(open[2].right(), closed[3].right()), "the right-most toggle doesn't move: {:?} then {:?}", closed[3], open[2]);
-    assert!(near(open[1].right(), closed[2].right()) && near(open[0].right(), closed[1].right()), "the others close up: {closed:?} then {open:?}");
+    let open = toggles.map(|t| bounds(cx, t));
+    assert_eq!(open, closed, "no toggle moves");
     let (bar, title, panel) = (bounds(cx, "title-bar"), bounds(cx, "ai-chat-title"), bounds(cx, "agent-panel"));
-    assert!(title.top() >= bar.top() && title.bottom() <= bar.bottom(), "the chat title is in the title row: {title:?} in {bar:?}");
-    assert!(title.left() >= panel.left() && title.right() <= panel.right(), "above the panel's own column: {title:?} over {panel:?}");
-    assert!(title.right() <= open[0].left(), "and left of the toggles");
+    assert!(panel.top() >= bar.bottom() && title.top() >= panel.top(), "the chat's name is in the sheet, under the title row: {title:?} in {panel:?}");
+    assert!(title.left() >= panel.left() && title.right() <= panel.right(), "{title:?} in {panel:?}");
 }
 
 // ---- the tab row's +: a new note (plus-new-note.md) ----
-
-/// A group's +, the other group focused: one new top-level note, in a new
-/// tab of that group, with the caret in its title. The other group is
-/// unchanged.
-#[gpui::test]
-fn a_groups_plus_makes_a_new_note_in_a_new_tab_there(cx: &mut TestAppContext) {
-    let _look = crate::design::theme_tests::hold_look();
-    let _dir = crate::persistence::TestDir::new("plus-new-note");
-    let (ws, cx) = open(cx);
-    let (_, other) = two_notes(&ws, cx);
-    let left = ws.read_with(cx, |ws, _| ws.panes.focused);
-    ws.update_in(cx, |ws, window, cx| ws.open_to_the_right(other, window, cx));
-    cx.run_until_parked();
-    let (right, roots, left_tabs, right_tabs) = ws.read_with(cx, |ws, cx| {
-        let right = ws.panes.focused;
-        assert_ne!(right, left);
-        (right, ws.lib(cx).roots().len(), ws.panes.parked[&left].tabs.len(), ws.tabs.len())
-    });
-    let at = bounds(cx, &format!("tab-new-{left}")).center();
-    cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
-    cx.simulate_click(at, gpui::Modifiers::none());
-    cx.run_until_parked();
-    ws.update_in(cx, |ws, window, cx| {
-        assert!(gpui::Focusable::focus_handle(ws.rename_field.read(cx), cx).is_focused(window), "the keys in the title");
-        assert_eq!(ws.panes.focused, left, "its own group");
-        let note = ws.current.expect("a note shown");
-        assert_eq!(ws.lib(cx).roots().len(), roots + 1, "one new note");
-        assert!(ws.lib(cx).roots().contains(&note), "at the top level");
-        assert_eq!(ws.tabs.len(), left_tabs + 1, "in a new tab");
-        assert_eq!(ws.tabs.active_tab().map(|t| t.id), Some(note));
-        assert_eq!(ws.renaming, Some(note), "the caret in its title");
-        assert_eq!(ws.panes.parked[&right].tabs.len(), right_tabs, "the other group is unchanged");
-    });
-}
-
-/// ⌘T is still the search, for a new tab.
-#[gpui::test]
-fn cmd_t_still_opens_the_search(cx: &mut TestAppContext) {
-    let _look = crate::design::theme_tests::hold_look();
-    let _dir = crate::persistence::TestDir::new("plus-cmd-t");
-    let (ws, cx) = open(cx);
-    cx.simulate_keystrokes("cmd-t");
-    cx.run_until_parked();
-    assert!(ws.read_with(cx, |ws, _| ws.search.open), "the search is open");
-}
 
 /// The sidebar's top row is search alone, across it: no + on Notes or Chats.
 #[gpui::test]
@@ -982,6 +933,17 @@ fn the_sidebar_top_row_is_only_search(cx: &mut TestAppContext) {
     }
 }
 
+/// + in group `pane`, then a title typed and deleted again: the empty
+/// note that leaves.
+fn typed_and_cleared(ws: &mut Workspace, pane: PaneId, window: &mut gpui::Window, cx: &mut gpui::Context<Workspace>) -> DocId {
+    ws.open_new_tab(pane, window, cx);
+    for text in ["a", ""] {
+        ws.rename_field.update(cx, |f, cx| f.set_text(text, cx));
+        ws.new_tab_title_typed(cx);
+    }
+    ws.current.expect("typing made a note")
+}
+
 /// A + note left blank isn't kept: it goes, with its tab, as soon as you
 /// leave it for another tab, or close its tab.
 #[gpui::test]
@@ -993,9 +955,7 @@ fn a_blank_new_note_goes_when_you_leave_or_close_its_tab(cx: &mut TestAppContext
     let pane = ws.read_with(cx, |ws, _| ws.panes.focused);
     let new_blank = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
         let id = ws.update_in(cx, |ws, window, cx| {
-            let id = ws.new_note_tab(pane, window, cx);
-            ws.cancel_rename(window, cx);
-            id
+            typed_and_cleared(ws, pane, window, cx)
         });
         cx.run_until_parked();
         id
@@ -1033,9 +993,7 @@ fn a_blank_new_note_goes_when_another_replaces_it_in_its_tab(cx: &mut TestAppCon
     let (first, _) = two_notes(&ws, cx);
     let pane = ws.read_with(cx, |ws, _| ws.panes.focused);
     let blank = ws.update_in(cx, |ws, window, cx| {
-        let id = ws.new_note_tab(pane, window, cx);
-        ws.cancel_rename(window, cx);
-        id
+        typed_and_cleared(ws, pane, window, cx)
     });
     cx.run_until_parked();
     let tabs = ws.read_with(cx, |ws, _| ws.tabs.len());
@@ -1056,9 +1014,7 @@ fn a_second_plus_on_a_blank_new_note_only_focuses_its_title(cx: &mut TestAppCont
     let (ws, cx) = open(cx);
     let pane = ws.read_with(cx, |ws, _| ws.panes.focused);
     let blank = ws.update_in(cx, |ws, window, cx| {
-        let id = ws.new_note_tab(pane, window, cx);
-        ws.cancel_rename(window, cx);
-        id
+        typed_and_cleared(ws, pane, window, cx)
     });
     cx.run_until_parked();
     let (notes, tabs) = ws.read_with(cx, |ws, cx| (ws.lib(cx).len(), ws.tabs.len()));
@@ -1211,35 +1167,23 @@ fn the_active_tab_stays_in_view_in_a_groups_own_row(cx: &mut TestAppContext) {
 
 // ---- the title row's columns line up with the panels (desktop-polish-1.md #0b) ----
 
-/// Over each open side panel, the title row's part has the same edges as
-/// the panel below: the AI strip over the AI panel, the panels' part
-/// over the AI panel and the right column together, ending at the window's
-/// edge.
+/// The title row's part over the side panels starts where they do and ends
+/// at the window's edge; the AI's sheet ends 8pt before what's on its right.
 fn columns_line_up(cx: &mut VisualTestContext, agent: bool, right: bool, when: &str) {
     let window_w = cx.update(|window, _| window.viewport_size().width);
     let part = bounds(cx, "title-panels");
     let near = |a: Pixels, b: Pixels| (a - b).abs() < px(0.5);
     assert!(near(part.right(), window_w), "{when}: the title row's panels end at the window's edge: {part:?} in {window_w:?}");
-    if agent {
-        let (strip, panel) = (bounds(cx, "ai-strip"), bounds(cx, "agent-panel"));
-        // Its left line is the note's edge; its right one (drawn only with
-        // the right panel open, the toggles over the AI panel otherwise)
-        // is the right column's.
-        assert!(near(strip.left(), panel.left()), "{when}: the AI strip {strip:?} starts at the AI panel {panel:?}");
-        if right {
-            assert!(near(strip.right(), panel.right()), "{when}: the AI strip {strip:?} ends with the AI panel {panel:?}");
-        }
-        assert!(near(part.left(), panel.left()), "{when}: the panels' part starts at the AI panel: {part:?} {panel:?}");
-    }
-    if right {
-        let col = bounds(cx, "right-column");
+    let col = right.then(|| bounds(cx, "right-column"));
+    if let Some(col) = col {
         assert!(near(col.right(), window_w), "{when}: the right column ends at the window's edge");
-        if !agent {
-            assert!(near(part.left(), col.left()), "{when}: the panels' part starts at the right column: {part:?} {col:?}");
-        } else {
-            let strip = bounds(cx, "ai-strip");
-            assert!(near(strip.right(), col.left()), "{when}: the AI strip ends where the right column starts: {strip:?} {col:?}");
-        }
+    }
+    if agent {
+        let panel = bounds(cx, "agent-panel");
+        assert!(near(part.left(), panel.left()), "{when}: the panels' part starts at the AI panel: {part:?} {panel:?}");
+        assert!(near(panel.right() + px(8.), col.map_or(window_w, |c| c.left())), "{when}: {panel:?} {col:?}");
+    } else if let Some(col) = col {
+        assert!(near(part.left(), col.left()), "{when}: the panels' part starts at the right column: {part:?} {col:?}");
     }
 }
 
@@ -1279,7 +1223,8 @@ fn the_title_rows_columns_line_up_with_the_panels(cx: &mut TestAppContext) {
             }
         }
     }
-    cx.simulate_resize(gpui::size(px(1150.), px(800.)));
+    // (Both panels still fit beside the two notes: from 1271.)
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
     cx.run_until_parked();
     columns_line_up(cx, true, true, "after a resize");
 }
@@ -1332,6 +1277,7 @@ fn the_ai_composer_stays_inside_its_panel(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("ai-composer");
     let (ws, cx) = open(cx);
+    ws.update(cx, |ws, cx| ws.set_agent_text("words", cx));
     for w in [1920., 1440., 1100.] {
         cx.simulate_resize(gpui::size(px(w), px(1000.)));
         cx.run_until_parked();

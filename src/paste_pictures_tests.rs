@@ -246,3 +246,194 @@ fn pictures_that_couldnt_be_added_are_named_plainly() {
     assert_eq!(shown, "Couldn't add 2 pictures: a.png, b.heic. Try adding them again.");
     assert!(!shown.contains("os error"));
 }
+
+/// "/Image" typed and picked in the note shown: its file picker is open.
+fn slash_image(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.activate_window());
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("/image");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths(), "the open panel opens");
+}
+
+fn pick(cx: &mut VisualTestContext, paths: Option<Vec<PathBuf>>) {
+    cx.simulate_path_prompt_response(move |_| paths);
+    cx.run_until_parked();
+}
+
+fn go_to(ws: &Entity<Workspace>, cx: &mut VisualTestContext, id: DocId) {
+    ws.update_in(cx, |ws, window, cx| ws.open(id, window, cx));
+    cx.run_until_parked();
+}
+
+/// Another note clicked while the picker is open: the picture is in the
+/// note it was asked for in, below that line.
+#[gpui::test]
+fn a_picked_picture_goes_into_the_note_it_was_asked_for_in(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let dir = crate::persistence::TestDir::new("pick-picture-left");
+    let (ws, cx) = open(cx);
+    let (note, other) = other_note(&ws, cx);
+    caret_in_first(&ws, cx, "SYNC TEST ");
+    // On a line of its own, below the first.
+    ws.update(cx, |ws, cx| {
+        ws.editor.update(cx, |ed, cx| {
+            let b = &ed.core.doc.blocks[0];
+            ed.core.sel = Some(Sel::caret(Pos { block: b.id, offset: b.text.text.len() }));
+            cx.notify();
+        })
+    });
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    cx.simulate_keystrokes("enter");
+    slash_image(&ws, cx);
+    go_to(&ws, cx, other);
+    pick(cx, Some(files(&dir, 0, 2)));
+    assert_eq!((pictures_in(&ws, cx, note), pictures_in(&ws, cx, other)), (names(0, 2), vec![]));
+    ws.read_with(cx, |ws, cx| {
+        assert_eq!(ws.current, Some(other));
+        let blocks = &ws.lib(cx).get(note).unwrap().blocks;
+        assert!(blocks[0].text.text.contains("SYNC TEST"));
+        assert!(matches!(blocks[1].kind, BlockKind::Image { .. }), "where it was asked for: {blocks:?}");
+    });
+    let stored = crate::persistence::load().unwrap();
+    assert!(stored.get(note).unwrap().blocks.iter().any(|b| matches!(b.kind, BlockKind::Image { .. })), "saved");
+}
+
+/// Nothing else done meanwhile: in the note shown, as before.
+#[gpui::test]
+fn a_picked_picture_in_the_note_still_shown(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let dir = crate::persistence::TestDir::new("pick-picture-stay");
+    let (ws, cx) = open(cx);
+    cx.simulate_keystrokes("cmd-n");
+    cx.run_until_parked();
+    let note = ws.read_with(cx, |ws, _| ws.current).unwrap();
+    slash_image(&ws, cx);
+    let mut paths = files(&dir, 0, 1);
+    paths.push(dir.0.join("notes.txt"));
+    pick(cx, Some(paths));
+    assert_eq!(pictures_in(&ws, cx, note), names(0, 1));
+    ws.read_with(cx, |ws, cx| assert!(matches!(ws.editor.read(cx).core.doc.blocks[0].kind, BlockKind::Image { .. }), "in the empty line's place"));
+    let after = ws.read_with(cx, |ws, cx| {
+        let c = &ws.editor.read(cx).core;
+        c.sel.and_then(|s| c.doc.blocks.iter().position(|b| b.id == s.caret.block))
+    });
+    assert_eq!(after, Some(1), "the caret on the line after it");
+}
+
+/// An empty new note waits for its picture; Cancel, and it goes, as an
+/// empty note left does.
+#[gpui::test]
+fn an_empty_note_waits_for_the_picker(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let dir = crate::persistence::TestDir::new("pick-picture-empty");
+    let (ws, cx) = open(cx);
+    let first = ws.read_with(cx, |ws, _| ws.current).unwrap();
+    for picked in [true, false] {
+        cx.simulate_keystrokes("cmd-n");
+        cx.run_until_parked();
+        let note = ws.read_with(cx, |ws, _| ws.current).unwrap();
+        slash_image(&ws, cx);
+        go_to(&ws, cx, first);
+        assert!(ws.read_with(cx, |ws, cx| ws.lib(cx).contains(note)), "it waits");
+        pick(cx, picked.then(|| files(&dir, 0, 1)));
+        assert_eq!(ws.read_with(cx, |ws, cx| ws.lib(cx).contains(note)), picked);
+        assert_eq!(pictures_in(&ws, cx, note), if picked { names(0, 1) } else { vec![] });
+        assert_eq!(pictures_in(&ws, cx, first), Vec::<String>::new());
+    }
+}
+
+/// The note deleted while the picker is open: the picture goes nowhere,
+/// not even into a new note that has its id now, and that's said.
+#[gpui::test]
+fn a_picked_picture_for_a_deleted_note_goes_nowhere(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let dir = crate::persistence::TestDir::new("pick-picture-gone");
+    let (ws, cx) = open(cx);
+    let first = ws.read_with(cx, |ws, _| ws.current).unwrap();
+    let make = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| {
+        let id = sh.library.create_note("SYNC TEST picture", None).unwrap();
+        crate::persistence::save_changes(&mut sh.library);
+        id
+    }));
+    let note = make(&ws, cx);
+    go_to(&ws, cx, note);
+    slash_image(&ws, cx);
+    go_to(&ws, cx, first);
+    ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| {
+        sh.library.remove(note);
+        crate::persistence::save_changes(&mut sh.library);
+        // Read again, as after a sync round: the id is free then.
+        sh.library = crate::persistence::load().unwrap();
+    }));
+    cx.run_until_parked();
+    let new = make(&ws, cx);
+    assert_eq!(new, note, "the id is used again, or this tests less than it says");
+    pick(cx, Some(files(&dir, 0, 1)));
+    assert_eq!((pictures_in(&ws, cx, new), pictures_in(&ws, cx, first)), (vec![], vec![]));
+    let said = ws.read_with(cx, |ws, cx| ws.editor.read(cx).notice_text());
+    assert_eq!(said.as_deref(), Some("The note was deleted, so the picture wasn't added."));
+}
+
+/// Its group closed while the picker is open: in the note all the same.
+#[gpui::test]
+fn a_picked_picture_after_its_group_closed(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let dir = crate::persistence::TestDir::new("pick-picture-group");
+    let (ws, cx) = open(cx);
+    let (note, other) = other_note(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| ws.open_to_the_right(other, window, cx));
+    cx.run_until_parked();
+    ws.read_with(cx, |ws, _| assert_eq!((ws.current, ws.panes.count()), (Some(other), 2)));
+    // A caret, on a line of its own.
+    ws.update(cx, |ws, cx| {
+        ws.editor.update(cx, |ed, cx| {
+            let b = &ed.core.doc.blocks[0];
+            ed.core.sel = Some(Sel::caret(Pos { block: b.id, offset: b.text.text.len() }));
+            cx.notify();
+        })
+    });
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    cx.simulate_keystrokes("enter");
+    slash_image(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| ws.close_pane(ws.panes.focused, window, cx));
+    cx.run_until_parked();
+    pick(cx, Some(files(&dir, 0, 1)));
+    assert_eq!((pictures_in(&ws, cx, other), pictures_in(&ws, cx, note)), (names(0, 1), vec![]));
+}
+
+/// Two pickers for the same line: the second one's go after the first's.
+#[gpui::test]
+fn two_pickers_for_the_same_line(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let dir = crate::persistence::TestDir::new("pick-picture-twice");
+    let (ws, cx) = open(cx);
+    let (note, _) = other_note(&ws, cx);
+    ws.update(cx, |ws, cx| {
+        ws.editor.update(cx, |ed, cx| {
+            ed.core.doc.blocks = learning_skills_core::format::markdown::from_markdown("One\n\nTwo\n\nThree\n\n");
+            let b = &ed.core.doc.blocks[0];
+            ed.core.sel = Some(Sel::caret(Pos { block: b.id, offset: b.text.text.len() }));
+            ed.core.touch();
+            cx.notify();
+        })
+    });
+    cx.update(|window, _| window.activate_window());
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    slash_image(&ws, cx);
+    slash_image(&ws, cx);
+    pick(cx, Some(files(&dir, 0, 1)));
+    pick(cx, Some(files(&dir, 1, 1)));
+    assert_eq!(pictures_in(&ws, cx, note), names(0, 2));
+    ws.read_with(cx, |ws, cx| {
+        let blocks = &ws.lib(cx).get(note).unwrap().blocks;
+        let at = |t: &str| blocks.iter().position(|b| b.text.text == t).unwrap();
+        let pictures: Vec<usize> = (0..blocks.len()).filter(|&i| matches!(blocks[i].kind, BlockKind::Image { .. })).collect();
+        assert!(pictures.iter().all(|&i| at("One") < i && i < at("Two")), "{blocks:?}");
+    });
+}

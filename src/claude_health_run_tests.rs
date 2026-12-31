@@ -22,7 +22,7 @@ fn events(fake: std::path::PathBuf) -> (Vec<RunEvent>, Duration) {
     let dir = fake.parent().unwrap().to_path_buf();
     let prompts = Prompts { fresh: "SYNC TEST".into(), turn: None };
     let t = Instant::now();
-    let rx = crate::chat::run_claude(move || Some(fake), dir, prompts, ChildHandle::default(), crate::web_pages::Web::Off);
+    let rx = crate::chat::run_claude(move || Some(fake), dir, prompts, ChildHandle::default(), crate::web_pages::Web::Off, Default::default());
     let all: Vec<RunEvent> = std::iter::from_fn(|| rx.recv_blocking().ok()).collect();
     (all, t.elapsed())
 }

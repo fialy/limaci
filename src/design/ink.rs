@@ -1,16 +1,14 @@
 //! The Ink theme: a neutral look, white pages (charcoal in dark) with
 //! lines and washes drawn as ink (black, white in dark) at a low opacity.
 //! The values and the choices behind them are in
-//! `docs/design/ink-style-study.md`; the
-//! table with each one's contrast is `docs/design/colour-tokens.md`.
+//! `docs/design/ink-style-study.md`; the table with each one's contrast is `docs/design/colour-tokens.md`.
 //!
 //! It answers for the same tokens as Studio (`studio::get` asks here when
-//! Ink is on). Its other tokens (the destructive red, code's fill, …) are
-//! in `design::color`. The accent stays the person's own.
+//! Ink is on, and in dark for Paper too: `theme::shown_in`). Its other
+//! tokens (the destructive red, code's fill, …) are in `design::color`. The accent stays the person's own.
 
 use super::studio::Tok;
 use super::{alpha, hex};
-use crate::theme::dark;
 use gpui::Hsla;
 
 /// (light, dark) for the solid ones; `None` for the ink-based ones.
@@ -34,7 +32,8 @@ fn ink(t: Tok) -> (f32, f32) {
     match t {
         // 10% in dark: an outlined button's and a toast's only edge.
         Tok::Border => (0.08, 0.10),
-        // A field is a wash with no edge at rest (`color::field_edge`).
+        // A field is a wash with no edge at rest (`color::field_edge`);
+        // Settings' are solid and keep theirs (`color::settings::field`).
         Tok::Field => (0.05, 0.05),
         // The switch's track.
         Tok::Input => (0.20, 0.20),
@@ -44,13 +43,13 @@ fn ink(t: Tok) -> (f32, f32) {
     }
 }
 
-/// Token `t` in Ink, in the current mode.
-pub fn value(t: Tok) -> Hsla {
+/// Token `t` in Ink.
+pub fn value(t: Tok, dark: bool) -> Hsla {
     match solid(t) {
-        Some((l, d)) => hex(if dark() { d } else { l }),
+        Some((l, d)) => hex(if dark { d } else { l }),
         None => {
             let (l, d) = ink(t);
-            if dark() { alpha(hex(0xffffff), d) } else { alpha(hex(0x000000), l) }
+            if dark { alpha(hex(0xffffff), d) } else { alpha(hex(0x000000), l) }
         }
     }
 }

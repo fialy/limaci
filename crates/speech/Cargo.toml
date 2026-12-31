@@ -8,10 +8,20 @@ description = "Dictation via SFSpeechRecognizer. macOS-only; stubbed on other pl
 # Real FFI deps (objc2-speech, objc2-avf-audio, objc2-foundation) land with
 # the recognizer impl in a follow-up; the public API is settled here so the
 # UI can be wired now.
+[features]
+# A session with no microphone, for the app's tests.
+idle = []
+
 [dependencies]
 async-channel = "2"
+# Whisper's files are what their makers published (src/whisper_files.rs).
+sha2 = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Whisper (src/whisper.rs): whisper.cpp, built with cmake, on the GPU.
+whisper-rs = { version = "0.16", features = ["metal"] }
+# Whether the microphone is allowed, for Whisper.
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSLocale", "NSString", "NSError", "NSBundle", "NSDictionary", "NSArray", "NSURL", "NSValue", "NSLinguisticTagger", "NSOrthography"] }

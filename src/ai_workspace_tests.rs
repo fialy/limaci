@@ -120,9 +120,10 @@ fn actions_run_their_commands_and_the_ai_is_held_to_its_list(cx: &mut TestAppCon
     let tabs = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.read_with(cx, |ws, _| (ws.tabs.len(), ws.tabs.active()));
     cx.dispatch_action(crate::app::NewTab);
     cx.run_until_parked();
-    assert!(ws.read_with(cx, |ws, _| ws.search_new_tab), "⌘T: search, for a new tab");
+    assert!(ws.read_with(cx, |ws, _| ws.on_new_tab()), "⌘T: the new tab page");
     ws.update_in(cx, |ws, window, cx| {
-        ws.search_new_tab = false;
+        // The page's tab goes again.
+        ws.close_tab(1, window, cx);
         let first = ws.current.unwrap();
         let other = ws.lib(cx).children(first).first().copied().or_else(|| ws.lib(cx).roots().iter().copied().find(|&r| r != first)).unwrap();
         ws.open_in_new_tab(other, false, window, cx);
@@ -153,7 +154,7 @@ fn blocks_of(ws: &Entity<Workspace>, id: DocId, cx: &mut VisualTestContext) -> V
 
 fn write(ws: &Entity<Workspace>, id: DocId, md: &str, cx: &mut VisualTestContext) {
     let args = json!({ "id_or_slug": id.0.to_string(), "markdown": md });
-    let r = ws.update(cx, |ws, cx| ws.apply_tool_call("write_note", &args, crate::mcp::Asked::No, cx));
+    let r = ws.update(cx, |ws, cx| ws.apply_tool_call("write_note", &args, crate::mcp::Asked::Yes, cx));
     assert!(matches!(r, Ok(crate::mcp::Outcome::Done(_))), "{:?}", r.map(|_| ()));
     cx.run_until_parked();
 }
@@ -461,6 +462,37 @@ fn the_ai_inserts_at_your_cursor_and_cmd_z_takes_it_back(cx: &mut TestAppContext
     assert_eq!(first_text(&ws, cx), ("Hello world".into(), "Hello world".into()));
 }
 
+/// A link not shown isn't put in at a cursor in a code block, where only
+/// its words would go in and show at the next read. Elsewhere it is.
+#[gpui::test]
+fn a_link_not_shown_isnt_put_in_a_code_block_at_the_cursor(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-edit-code-link");
+    let _turn = crate::ai_ask::tests::turn();
+    crate::persistence::write_meta(crate::ai_lock::TRUST_KEY, "edits");
+    let (ws, cx) = open(cx);
+    let id = ws.read_with(cx, |ws, _| ws.current.unwrap()).0.to_string();
+    write(&ws, ws.read_with(cx, |ws, _| ws.current.unwrap()), "[[nowhere at all|Hidden words]]\n\n```\ncode\n```", cx);
+    let read = |cx: &mut VisualTestContext| text(call(&ws, "read_note", json!({ "id_or_slug": id }), cx));
+    let before = read(cx);
+    let p = before[before.find("[[link not shown ").expect("not shown")..before.find("]]").unwrap() + 2].to_string();
+    let at = |i: usize, cx: &mut VisualTestContext| {
+        ws.update(cx, |ws, cx| {
+            ws.editor.update(cx, |ed, _| {
+                let b = ed.core.doc.blocks[i].id;
+                ed.core.sel = Some(learning_skills_core::editor::Sel::caret(learning_skills_core::editor::Pos { block: b, offset: 0 }));
+            })
+        })
+    };
+    at(1, cx);
+    let e = call(&ws, "run_command", json!({ "id": "edit.insert_at_cursor", "args": { "markdown": p } }), cx).unwrap_err();
+    assert!(e.contains("code block") && e.contains("nothing was changed"), "{e}");
+    assert_eq!(read(cx), before);
+    at(0, cx);
+    call(&ws, "run_command", json!({ "id": "edit.insert_at_cursor", "args": { "markdown": format!("{p} and ") } }), cx).unwrap();
+    assert!(!read(cx).contains("Hidden words"));
+}
+
 /// The open note is hands-off, or locked: the edit is refused and nothing
 /// changes. At "Ask each time", it waits for Allow, then goes in at the
 /// cursor.
@@ -568,7 +600,7 @@ fn the_ai_shows_a_note_in_the_sidebar(cx: &mut TestAppContext) {
     let (parent, child) = parent_and_child(&ws, cx);
     ws.update(cx, |ws, cx| {
         ws.sidebar_open = false;
-        ws.set_sidebar_tab(crate::sidebar::SidebarTab::Study, cx);
+        ws.set_sidebar_tab(crate::sidebar::SidebarTab::Chats, cx);
     });
     let open_before = ws.read_with(cx, |ws, _| ws.current);
     run(&ws, "sidebar.reveal", json!({ "note": child.0.to_string() }), cx).unwrap();
@@ -731,6 +763,79 @@ fn the_ai_renames_the_open_note_and_its_undo_gives_the_title_back(cx: &mut TestA
     cx.run_until_parked();
     assert_eq!(titles(&ws, cx), ("Child for the AI".into(), "Child for the AI".into()));
     assert_eq!(crate::persistence::load().unwrap().get(child).unwrap().title.text, "Child for the AI");
+}
+
+/// A command names a visible note by its old slug, which is a locked
+/// note's id: the visible one is changed (the one that was asked about),
+/// as a note and as a new parent; the locked one never.
+#[gpui::test]
+fn a_commands_note_is_never_the_locked_one_its_slug_numbers(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-note-number");
+    let _turn = crate::ai_ask::tests::turn();
+    crate::ai_journal::journal().entries.clear();
+    crate::persistence::write_meta(crate::ai_lock::TRUST_KEY, "edits");
+    let (ws, cx) = open(cx);
+    let (parent, child) = parent_and_child(&ws, cx);
+    let shown = ws.update(cx, |ws, cx| {
+        let id = ws.shared.update(cx, |s, _| s.library.add_with_slug("Shown", None, parent.0.to_string())).unwrap();
+        ws.persist_structure(cx);
+        id
+    });
+    let other = ws.update(cx, |ws, cx| {
+        let id = ws.shared.update(cx, |s, _| s.library.create_note("Other", None)).unwrap();
+        ws.persist_structure(cx);
+        id
+    });
+    crate::persistence::with_conn(|c| {
+        crate::ai_lock_ui::set_in(c, &[parent], true).unwrap();
+    });
+    assert!(locked().contains(&parent) && !locked().contains(&shown));
+    let n = parent.0.to_string();
+    run(&ws, "note.rename", json!({ "note": n, "title": "Renamed" }), cx).unwrap();
+    run(&ws, "note.move", json!({ "note": other.0.to_string(), "parent": n }), cx).unwrap();
+    ws.read_with(cx, |ws, cx| {
+        let lib = ws.lib(cx);
+        assert_eq!(lib.get(shown).unwrap().title.text, "Renamed");
+        assert_eq!(lib.get(parent).unwrap().title.text, "Parent for the AI");
+        assert_eq!(lib.parent(other), Some(shown));
+        assert_eq!(lib.children(parent), [child]);
+    });
+}
+
+/// The same with neither locked: the number could be either, so a rename
+/// and a move do nothing; `id:` and `slug:` each reach their own note.
+#[gpui::test]
+fn a_command_never_guesses_which_note_a_number_is(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-note-unsure");
+    let _turn = crate::ai_ask::tests::turn();
+    crate::ai_journal::journal().entries.clear();
+    crate::persistence::write_meta(crate::ai_lock::TRUST_KEY, "edits");
+    let (ws, cx) = open(cx);
+    let (parent, child) = parent_and_child(&ws, cx);
+    let shown = ws.update(cx, |ws, cx| {
+        let id = ws.shared.update(cx, |s, _| s.library.add_with_slug("Shown", None, parent.0.to_string())).unwrap();
+        ws.persist_structure(cx);
+        id
+    });
+    let n = parent.0.to_string();
+    let look = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| {
+        ws.read_with(cx, |ws, cx| {
+            let lib = ws.lib(cx);
+            let title = |id: DocId| lib.get(id).unwrap().title.text.clone();
+            (title(parent), title(shown), lib.parent(child))
+        })
+    };
+    let before = look(&ws, cx);
+    for (id, args) in [("note.rename", json!({ "note": n, "title": "x" })), ("note.move", json!({ "note": n })), ("note.move", json!({ "note": child.0.to_string(), "parent": n }))] {
+        assert!(run(&ws, id, args, cx).unwrap_err().contains("more than one note"), "{id}");
+        assert_eq!(look(&ws, cx), before);
+    }
+    run(&ws, "note.rename", json!({ "note": format!("id:{n}"), "title": "By id" }), cx).unwrap();
+    run(&ws, "note.rename", json!({ "note": format!("slug:{n}"), "title": "By slug" }), cx).unwrap();
+    run(&ws, "note.move", json!({ "note": child.0.to_string(), "parent": format!("slug:{n}") }), cx).unwrap();
+    assert_eq!(look(&ws, cx), ("By id".into(), "By slug".into(), Some(shown)));
 }
 
 /// The AI moves a note to the top level; saved; the AI's Undo puts it back

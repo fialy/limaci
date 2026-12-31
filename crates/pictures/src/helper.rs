@@ -180,11 +180,15 @@ fn watch_parent() {
 }
 
 /// On Linux the kernel enforces the memory limit too (macOS ignores
-/// RLIMIT_AS, so there only the parent's watch counts).
+/// RLIMIT_AS, so there only the parent's watch counts): the one the parent
+/// gave after `HELPER_ARG`, or the usual. And if the machine itself runs
+/// short, the helper goes first, never the program it helps.
 fn limit_own_memory() {
     #[cfg(target_os = "linux")]
     {
-        let bytes = Limits::default().memory + (256 << 20);
+        let given = std::env::args().nth(2).and_then(|a| a.parse::<u64>().ok());
+        let bytes = given.unwrap_or(Limits::default().memory).saturating_add(256 << 20);
+        let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
         let r = libc::rlimit { rlim_cur: bytes, rlim_max: bytes };
         // SAFETY: a plain struct passed by pointer.
         unsafe { libc::setrlimit(libc::RLIMIT_AS, &r) };
@@ -612,6 +616,17 @@ pub fn this_program() -> Arc<dyn SvgPictures> {
     static ONE: OnceLock<Arc<dyn SvgPictures>> = OnceLock::new();
     ONE.get_or_init(|| match SvgHelper::for_this_program() {
         Ok(h) => Arc::new(SharedHelper::new(h)),
+        Err(e) => Arc::new(NoHelper(format!("this program wasn't found: {e}"))),
+    })
+    .clone()
+}
+
+/// The same with at most `memory` bytes for a picture (the server's, on a
+/// small machine). One for the program: the first caller's limit counts.
+pub fn this_program_within(memory: u64) -> Arc<dyn SvgPictures> {
+    static ONE: OnceLock<Arc<dyn SvgPictures>> = OnceLock::new();
+    ONE.get_or_init(|| match std::env::current_exe() {
+        Ok(me) => Arc::new(SharedHelper::new(SvgHelper::new(me, vec![HELPER_ARG.into(), memory.to_string().into()], Limits { memory, ..Limits::default() }))),
         Err(e) => Arc::new(NoHelper(format!("this program wasn't found: {e}"))),
     })
     .clone()

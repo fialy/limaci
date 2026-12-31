@@ -105,7 +105,7 @@ const CHECK_RUNNING: &str = "Is the program running, with its server on?";
 /// What went wrong, in plain words.
 fn plain(base: &str, e: ureq::Error) -> String {
     match e {
-        ureq::Error::Status(401 | 403, _) => "This program asks for a key. Robora can\u{2019}t use one yet.".into(),
+        ureq::Error::Status(401 | 403, _) => "This program asks for a key. Limaci can\u{2019}t use one yet.".into(),
         ureq::Error::Status(code, _) => format!("The program at {base} answered with an error ({code})."),
         // What happened, then the one thing to check.
         ureq::Error::Transport(t) => match t.kind() {
@@ -118,8 +118,13 @@ fn plain(base: &str, e: ureq::Error) -> String {
 
 /// `GET {base}/v1{path}`, after checking `base` again.
 pub fn get(base: &str, path: &str) -> Result<ureq::Response, String> {
+    get_within(base, &format!("/v1{path}"), Duration::from_secs(10))
+}
+
+/// `GET {base}{path}`, after checking `base` again; a read waits at most `wait`.
+fn get_within(base: &str, path: &str, wait: Duration) -> Result<ureq::Response, String> {
     let base = check_address(base)?;
-    let resp = agent(Some(Duration::from_secs(10))).get(&format!("{base}/v1{path}")).fetch().map_err(|e| plain(&base, e))?;
+    let resp = agent(Some(wait)).get(&format!("{base}{path}")).fetch().map_err(|e| plain(&base, e))?;
     if (300..400).contains(&resp.status()) {
         return Err(format!("The program at {base} answered with a redirect, which isn\u{2019}t followed."));
     }
@@ -136,16 +141,47 @@ pub fn read_answer(r: impl Read) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "The program\u{2019}s answer isn\u{2019}t text.".to_string())
 }
 
-/// The models the program has (`/v1/models`).
+/// The models the program has (`/v1/models`), without those it says are
+/// for searching (`search_models`): they can't chat.
 pub fn models(base: &str) -> Result<Vec<String>, String> {
     let body = read_answer(get(base, "/models")?.into_reader())?;
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|_| "That address didn\u{2019}t answer like an AI program.".to_string())?;
     let data = v["data"].as_array().ok_or("That address didn\u{2019}t answer like an AI program.")?;
-    Ok(data.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect())
+    let mut ids: Vec<String> = data.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
+    if !ids.is_empty() {
+        let search = search_models(base);
+        ids.retain(|id| !search.contains(id));
+    }
+    Ok(ids)
+}
+
+/// How long the question about kinds may wait: the list is there without it.
+const KINDS_WAIT: Duration = Duration::from_secs(2);
+
+/// The ids of the models the program itself says are embedding models.
+/// `/v1/models` doesn't say it; LM Studio's own lists do: `/api/v1/models`
+/// (0.4), and `/api/v0/models` before it (lmstudio.ai/docs/developer/rest,
+/// read 2026-12-31). Nothing is guessed from a name: where a program has
+/// neither list, or a model has no kind there, it stays.
+fn search_models(base: &str) -> Vec<String> {
+    let list = |path: &str, key: &str| -> Option<Vec<serde_json::Value>> {
+        let body = read_answer(get_within(base, path, KINDS_WAIT).ok()?.into_reader()).ok()?;
+        serde_json::from_str::<serde_json::Value>(&body).ok()?[key].as_array().cloned()
+    };
+    // One that lets the first question run out isn't asked the second.
+    let asked = std::time::Instant::now();
+    let older = || if asked.elapsed() < KINDS_WAIT { list("/api/v0/models", "data") } else { None };
+    let Some(models) = list("/api/v1/models", "models").or_else(older) else { return Vec::new() };
+    let mut ids = Vec::new();
+    for m in models.iter().filter(|m| matches!(m["type"].as_str(), Some("embedding" | "embeddings"))) {
+        let loaded = m["loaded_instances"].as_array().into_iter().flatten().map(|i| &i["id"]);
+        ids.extend([&m["key"], &m["id"]].into_iter().chain(loaded).filter_map(|v| v.as_str().map(str::to_string)));
+    }
+    ids
 }
 
 /// The name when nothing better is known.
-pub const ANY_NAME: &str = "AI on this Mac";
+pub const ANY_NAME: &str = "Other AI app";
 
 /// The program at `base`, where its port is that program's well-known
 /// default: LM Studio's 1234, llama.cpp's server's 8080 (and 9931, its
@@ -181,8 +217,14 @@ pub fn check(base: &str, model: &str) -> crate::helper_check::Helper {
     }
 }
 
+/// The model a message goes to, the program asked only when none is chosen.
+pub fn model_for(chosen: &str, base: &str) -> Option<String> {
+    let list = if chosen.is_empty() { models(base).unwrap_or_default() } else { Vec::new() };
+    model_to_use(chosen, &list)
+}
+
 /// The model a message goes to: the one chosen, or the only one there.
-pub fn model_to_use(chosen: &str, list: &[String]) -> Option<String> {
+fn model_to_use(chosen: &str, list: &[String]) -> Option<String> {
     if !chosen.is_empty() {
         return Some(chosen.to_string());
     }

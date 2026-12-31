@@ -1,6 +1,6 @@
 //! Whether the AI panel's helper is there before you type: Claude Code
 //! found on disk, or Ollama answering with the chosen model. What the
-//! empty panel says about it, and its starter prompts.
+//! empty panel says about it.
 //!
 //! Checked off the main thread when the panel opens, at launch with it
 //! open, when the provider changes, when the window becomes active again,
@@ -24,11 +24,18 @@ pub enum Helper {
     ClaudeMissing,
     /// `claude auth status` says no one is signed in.
     ClaudeSignedOut,
+    /// Signed in only by Claude Code's settings file (a key, a key program,
+    /// Bedrock…), which the app's runs don't read (`--setting-sources`).
+    ClaudeOnlyInSettings,
+    /// Claude Code is here, and whether anyone is signed in can't be told:
+    /// sending isn't held back, and "ready" isn't said.
+    ClaudeUnsure,
     OllamaNotRunning,
     OllamaNoModel(String),
-    /// OpenRouter chosen and no key typed since the app started.
-    #[cfg(feature = "openrouter")]
+    /// OpenRouter chosen: no key; or one is saved, and the Keychain didn't
+    /// let the app read it.
     OpenRouterNoKey,
+    OpenRouterKeyRefused,
     /// Another AI on this Mac (`local_ai`): no address typed yet; nothing
     /// listening there; no model chosen, or not the one chosen.
     LocalNoAddress,
@@ -47,15 +54,16 @@ impl Helper {
         match self {
             Helper::ClaudeMissing => Some("Claude Code isn't installed".into()),
             Helper::ClaudeSignedOut => Some("Claude Code isn't signed in".into()),
+            Helper::ClaudeOnlyInSettings => Some("Limaci can\u{2019}t use this Claude Code sign-in".into()),
             Helper::OllamaNotRunning => Some("Ollama isn't running".into()),
             Helper::OllamaNoModel(m) => Some(format!("The model {m} isn't downloaded")),
-            #[cfg(feature = "openrouter")]
             Helper::OpenRouterNoKey => Some("Add your OpenRouter key first".into()),
-            Helper::LocalNoAddress => Some("No address is set for the AI on this Mac".into()),
+            Helper::OpenRouterKeyRefused => Some("Your saved OpenRouter key couldn\u{2019}t be read".into()),
+            Helper::LocalNoAddress => Some("No address is set for the other AI app".into()),
             Helper::LocalNotRunning => Some("Nothing is listening at the address".into()),
             Helper::LocalNoModel => Some("No model is chosen".into()),
             Helper::NoChoice => Some(CHOOSE_FIRST.into()),
-            Helper::Checking | Helper::Ready | Helper::Unknown => None,
+            Helper::Checking | Helper::Ready | Helper::ClaudeUnsure | Helper::Unknown => None,
         }
     }
 }
@@ -94,7 +102,6 @@ pub fn provider_name(p: Provider) -> &'static str {
     match p {
         Provider::Claude => "Claude Code",
         Provider::Ollama => "Ollama",
-        #[cfg(feature = "openrouter")]
         Provider::OpenRouter => "OpenRouter",
         Provider::Local => crate::local_ai::ANY_NAME,
         Provider::Nobody => "No assistant",
@@ -111,18 +118,27 @@ pub fn state_line(p: Provider, h: &Helper) -> StateLine {
             Some("Install Claude Code from https://claude.com/claude-code (it needs a Claude account), or choose Ollama in Settings \u{2192} AI.".into()),
         ),
         Helper::ClaudeSignedOut => ("not signed in".into(), Some(SIGNED_OUT_HELP.into())),
+        Helper::ClaudeOnlyInSettings => ("sign-in not usable here".into(), Some(ONLY_IN_SETTINGS_HELP.into())),
+        Helper::ClaudeUnsure => ("sign-in not checked".into(), None),
         Helper::OllamaNotRunning => (
             "not running".into(),
-            Some("Install Ollama from https://ollama.com, or open it if it's installed. Or choose Claude Code in Settings \u{2192} AI.".into()),
+            Some("Install Ollama from https://ollama.com, or open it if it's installed. The first time, it also needs a model: a download of about 5 GB. Or choose another assistant in Settings \u{2192} AI.".into()),
         ),
-        #[cfg(feature = "openrouter")]
         Helper::OpenRouterNoKey => (
             "no key".into(),
-            Some("Add your OpenRouter key in Settings \u{2192} AI. It's kept only until the app quits.".into()),
+            Some("Add your OpenRouter key in Settings \u{2192} AI.".into()),
+        ),
+        Helper::OpenRouterKeyRefused => (
+            "saved key not read".into(),
+            Some("The Mac\u{2019}s Keychain didn\u{2019}t let Limaci read your saved key. Check again and allow it, or paste a key in Settings \u{2192} AI.".into()),
         ),
         Helper::OllamaNoModel(m) => (
             format!("model {m} not downloaded"),
-            Some(format!("Run `ollama pull {m}` in a terminal, or choose another model in Settings \u{2192} AI.")),
+            // (The size is that of the model it starts with.)
+            Some(format!(
+                "Run `ollama pull {m}` in a terminal{}, or choose another model in Settings \u{2192} AI.",
+                if m == crate::ollama::DEFAULT_MODEL { " (a download of about 5 GB)" } else { "" }
+            )),
         ),
         Helper::LocalNoAddress => (
             "no address".into(),
@@ -138,17 +154,12 @@ pub fn state_line(p: Provider, h: &Helper) -> StateLine {
     StateLine { provider: provider_name(p), state, missing: h.send_blocked().is_some(), help }
 }
 
-/// The AI composer's placeholder, naming what answers: "Ask Claude…",
-/// or the Ollama model ("Ask qwen3:8b…").
-pub fn composer_placeholder(p: Provider, model: &str) -> String {
+/// The AI composer's placeholder: the same with every assistant (the
+/// model button beside it names the one that answers).
+pub fn composer_placeholder(p: Provider) -> &'static str {
     match p {
-        Provider::Claude => "Ask Claude\u{2026}".into(),
-        Provider::Ollama => format!("Ask {model}\u{2026}"),
-        #[cfg(feature = "openrouter")]
-        Provider::OpenRouter => format!("Ask {}\u{2026}", model.rsplit('/').next().unwrap_or(model)),
-        Provider::Local if model.is_empty() => "Ask the AI on this Mac\u{2026}".into(),
-        Provider::Local => format!("Ask {model}\u{2026}"),
-        Provider::Nobody => "Choose an assistant first\u{2026}".into(),
+        Provider::Nobody => "Choose an assistant first\u{2026}",
+        _ => "Ask the AI helper\u{2026}",
     }
 }
 
@@ -176,12 +187,24 @@ pub const AUTH_WAIT: Duration = Duration::from_secs(2);
 /// What to do when Claude Code isn't signed in.
 pub const SIGNED_OUT_HELP: &str = "Open Terminal, run `claude`, and sign in. Then come back.";
 
-/// A turn failed on sign-in while `auth status` says signed in: a later
-/// Claude Code no longer uses the login here (its `--bare` mode).
-pub const SIGN_IN_GONE: &str = "This version of Claude Code no longer uses your sign-in here. Choose Ollama in Settings \u{2192} AI for now.";
+/// What to do when only Claude Code's settings file holds a sign-in.
+pub const ONLY_IN_SETTINGS_HELP: &str = "Your sign-in is in Claude Code\u{2019}s settings file, which Limaci doesn\u{2019}t read. Open Terminal, run `claude`, and sign in there with `/login`. Then come back.";
+
+/// A turn failed on sign-in, and `auth status` didn't say "signed out":
+/// expired, refused or not found. Which one isn't known, so it isn't said.
+pub const SIGN_IN_FAILED: &str = "Claude Code couldn\u{2019}t sign in. Open Terminal, run `claude`, and sign in again. Then come back.";
+
+/// What the last check found, for the words when a turn fails on sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignIn {
+    Yes,
+    No,
+    /// Only in a settings file, which the app's runs don't read.
+    OnlyInSettings,
+}
 
 /// The last `auth status` read, and the version: this app's run only.
-static SIGNED_IN: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+static SIGNED_IN: std::sync::Mutex<Option<SignIn>> = std::sync::Mutex::new(None);
 static VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// `loggedIn` from `claude auth status`'s JSON; anything else unknown.
@@ -189,19 +212,23 @@ pub fn logged_in(stdout: &str) -> Option<bool> {
     serde_json::from_str::<serde_json::Value>(stdout.trim()).ok()?.get("loggedIn")?.as_bool()
 }
 
-/// `claude` with `args`: its output, if it ends well within `wait`. The
-/// output is only returned, never logged.
-fn run_quietly(claude: &std::path::Path, args: &[&str], wait: Duration) -> Option<String> {
+/// `claude` with `args`: its output, and whether it ended well, if it ends
+/// within `wait`. The output is only returned, never logged. Started as the
+/// app's runs are: with nothing of a Claude Code session around the app.
+fn run_quietly(claude: &std::path::Path, args: &[&str], wait: Duration) -> Option<(String, bool)> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(claude).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut cmd = Command::new(claude);
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    crate::claude_bin::without_parent_session(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
     let until = std::time::Instant::now() + wait;
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
                 let mut out = String::new();
                 child.stdout.take()?.read_to_string(&mut out).ok()?;
-                return st.success().then_some(out);
+                return Some((out, st.success()));
             }
             Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
             _ => {
@@ -213,15 +240,23 @@ fn run_quietly(claude: &std::path::Path, args: &[&str], wait: Duration) -> Optio
     }
 }
 
-/// Signed in to Claude Code, by `claude auth status`; `None` when it
-/// can't be told (an older version, a time-out, odd output).
+/// Signed in to Claude Code for the app's runs, by `claude auth status`
+/// with their `--setting-sources ""`: a sign-in in a settings file doesn't
+/// count, as it doesn't in a turn. `None` when it can't be told (an older
+/// version, a time-out, odd output). The answer counts whatever the exit
+/// code: signed out, it's 1 (2.1.358).
 pub fn auth_status(claude: &std::path::Path, wait: Duration) -> Option<bool> {
-    logged_in(&run_quietly(claude, &["auth", "status"], wait)?)
+    logged_in(&run_quietly(claude, &["--setting-sources", "", "auth", "status"], wait)?.0)
+}
+
+/// Signed in as Claude Code itself sees it, its settings files read too.
+fn signed_in_with_settings(claude: &std::path::Path, wait: Duration) -> bool {
+    run_quietly(claude, &["auth", "status"], wait).and_then(|(out, _)| logged_in(&out)) == Some(true)
 }
 
 /// `claude --version`'s first line, in plain characters, at most 60.
 pub fn claude_version(claude: &std::path::Path) -> Option<String> {
-    let out = run_quietly(claude, &["--version"], AUTH_WAIT)?;
+    let (out, true) = run_quietly(claude, &["--version"], AUTH_WAIT)? else { return None };
     let line: String = out.lines().next()?.chars().filter(|c| c.is_ascii_alphanumeric() || " .()-+_".contains(*c)).collect();
     let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
     (!line.is_empty()).then(|| line.chars().take(60).collect())
@@ -234,14 +269,24 @@ pub fn claude_state(claude: Option<std::path::PathBuf>, ask: bool) -> Helper {
     if !ask {
         return Helper::Ready;
     }
-    let signed = auth_status(&claude, AUTH_WAIT);
+    let signed = match auth_status(&claude, AUTH_WAIT) {
+        Some(true) => Some(SignIn::Yes),
+        Some(false) if signed_in_with_settings(&claude, AUTH_WAIT) => Some(SignIn::OnlyInSettings),
+        Some(false) => Some(SignIn::No),
+        None => None,
+    };
     if let Ok(mut s) = SIGNED_IN.lock() {
         *s = signed;
     }
     if let (Some(v), Ok(mut slot)) = (claude_version(&claude), VERSION.lock()) {
         *slot = Some(v);
     }
-    if signed == Some(false) { Helper::ClaudeSignedOut } else { Helper::Ready }
+    match signed {
+        Some(SignIn::Yes) => Helper::Ready,
+        Some(SignIn::OnlyInSettings) => Helper::ClaudeOnlyInSettings,
+        Some(SignIn::No) => Helper::ClaudeSignedOut,
+        None => Helper::ClaudeUnsure,
+    }
 }
 
 /// The version noted by the last check.
@@ -250,7 +295,7 @@ pub fn noted_version() -> Option<String> {
 }
 
 /// What the last `auth status` said.
-pub fn last_signed_in() -> Option<bool> {
+pub fn last_signed_in() -> Option<SignIn> {
     SIGNED_IN.lock().ok().and_then(|s| *s)
 }
 
@@ -271,10 +316,11 @@ pub fn sign_in_failure(error: &str) -> bool {
 }
 
 /// The plain words for a sign-in failure, by what `auth status` last said.
-pub fn sign_in_words(signed_in: Option<bool>) -> String {
+pub fn sign_in_words(signed_in: Option<SignIn>) -> String {
     match signed_in {
-        Some(true) => SIGN_IN_GONE.to_string(),
-        _ => format!("Claude Code isn\u{2019}t signed in. {SIGNED_OUT_HELP}"),
+        Some(SignIn::No) => format!("Claude Code isn\u{2019}t signed in. {SIGNED_OUT_HELP}"),
+        Some(SignIn::OnlyInSettings) => ONLY_IN_SETTINGS_HELP.to_string(),
+        _ => SIGN_IN_FAILED.to_string(),
     }
 }
 
@@ -322,39 +368,21 @@ pub fn check_ollama(host: &str, model: &str) -> Helper {
     }
     let agent = ureq::AgentBuilder::new().timeout(OLLAMA_WAIT).build();
     match agent.get(&format!("{}/api/tags", host.trim_end_matches('/'))).fetch() {
-        Ok(resp) => match resp.into_json::<serde_json::Value>().ok().as_ref().and_then(tag_names) {
-            Some(names) if has_model(&names, model) => Helper::Ready,
-            Some(_) => Helper::OllamaNoModel(model.to_string()),
-            None => Helper::Unknown,
-        },
+        Ok(resp) => {
+            let body = resp.into_json::<serde_json::Value>().ok();
+            if let Some(models) = body.as_ref().and_then(crate::settings::models_from) {
+                crate::ollama_where::said(host, &models);
+            }
+            match body.as_ref().and_then(tag_names) {
+                Some(names) if has_model(&names, model) => Helper::Ready,
+                Some(_) => Helper::OllamaNoModel(model.to_string()),
+                None => Helper::Unknown,
+            }
+        }
         Err(ureq::Error::Transport(t)) if matches!(t.kind(), ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Dns) => {
             Helper::OllamaNotRunning
         }
         Err(_) => Helper::Unknown,
-    }
-}
-
-/// A starter prompt: its label and the text it puts in the composer (the
-/// caret goes at its end). Nothing is sent.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Chip {
-    pub label: &'static str,
-    pub fill: &'static str,
-}
-
-/// With a note open, four (they ask you to think, not to be written
-/// for: "your own words"); with none, only "Find notes about".
-pub fn chips(note_open: bool) -> Vec<Chip> {
-    let find = Chip { label: "Find notes about\u{2026}", fill: "Find notes about " };
-    if note_open {
-        vec![
-            Chip { label: "Quiz me on this note", fill: "Quiz me on this note" },
-            Chip { label: "Check my explanation", fill: "Check my explanation" },
-            Chip { label: "Break this skill into pieces", fill: "Break this skill into pieces" },
-            find,
-        ]
-    } else {
-        vec![find]
     }
 }
 
@@ -373,12 +401,6 @@ pub fn shown(known: &(Provider, Helper), now: Provider) -> Helper {
 /// "checking…".
 pub fn while_checking(known: &(Provider, Helper), now: Provider) -> (Provider, Helper) {
     (now, shown(known, now))
-}
-
-/// The chips to draw: none once anything is typed, so a click never
-/// replaces a half-written message.
-pub fn visible_chips(note_open: bool, composer: &str) -> Vec<Chip> {
-    if composer.trim().is_empty() { chips(note_open) } else { Vec::new() }
 }
 
 #[cfg(test)]
@@ -411,9 +433,11 @@ mod tests {
     }
 
     #[test]
-    fn the_composer_names_the_helper_that_answers() {
-        assert_eq!(composer_placeholder(Provider::Claude, "qwen3:8b"), "Ask Claude\u{2026}");
-        assert_eq!(composer_placeholder(Provider::Ollama, "qwen3:8b"), "Ask qwen3:8b\u{2026}");
+    fn the_composer_says_the_same_with_every_assistant() {
+        for p in [Provider::Claude, Provider::Ollama, Provider::Local] {
+            assert_eq!(composer_placeholder(p), "Ask the AI helper\u{2026}");
+        }
+        assert_eq!(composer_placeholder(Provider::Nobody), "Choose an assistant first\u{2026}");
     }
 
     #[test]
@@ -480,14 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn the_chips_follow_whether_a_note_is_open() {
-        let labels = |open| chips(open).into_iter().map(|c| c.label).collect::<Vec<_>>();
-        assert_eq!(labels(true), ["Quiz me on this note", "Check my explanation", "Break this skill into pieces", "Find notes about\u{2026}"]);
-        assert_eq!(labels(false), ["Find notes about\u{2026}"]);
-        assert_eq!(chips(false)[0].fill, "Find notes about ", "the caret goes after \u{201C}about \u{201D}");
-    }
-
-    #[test]
     fn after_a_switch_the_other_helpers_state_is_never_shown() {
         let known = (Provider::Claude, Helper::ClaudeMissing);
         // Switched to Ollama, its check not back yet.
@@ -499,13 +515,6 @@ mod tests {
         assert_eq!(shown(&known, Provider::Claude), Helper::ClaudeMissing);
     }
 
-    #[test]
-    fn the_chips_go_once_anything_is_typed() {
-        assert_eq!(visible_chips(true, "").len(), 4);
-        assert_eq!(visible_chips(true, "  \n").len(), 4, "only spaces: still empty");
-        assert!(visible_chips(true, "what did I").is_empty());
-        assert!(visible_chips(false, "x").is_empty());
-    }
 }
 
 #[cfg(test)]

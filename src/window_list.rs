@@ -32,9 +32,12 @@ pub struct WindowState {
     pub sidebar_open: bool,
     pub sidebar_width: f32,
     pub subtree_open: bool,
+    /// The note the right panel is pinned to.
+    pub subtree_pin: Option<DocId>,
     /// The right panel's width (0: none saved, the app-wide one).
     pub right_width: f32,
     pub agent_open: bool,
+    /// The AI panel's width (0: none saved, its least).
     pub agent_width: f32,
     pub layout: Node,
     pub focused: PaneId,
@@ -89,6 +92,7 @@ pub fn to_meta(windows: &[WindowState]) -> String {
                 "sidebar_open": w.sidebar_open,
                 "sidebar_width": w.sidebar_width.round(),
                 "subtree_open": w.subtree_open,
+                "subtree_pin": w.subtree_pin.map(|p| p.0),
                 "right_width": w.right_width.round(),
                 "agent_open": w.agent_open,
                 "agent_width": w.agent_width.round(),
@@ -155,6 +159,7 @@ fn window_from(v: &Value, lib: &Library) -> Option<WindowState> {
         sidebar_open: v["sidebar_open"].as_bool().unwrap_or(true),
         sidebar_width: f("sidebar_width").unwrap_or(0.),
         subtree_open: v["subtree_open"].as_bool().unwrap_or(false),
+        subtree_pin: v["subtree_pin"].as_u64().map(DocId).filter(|&p| lib.get(p).is_some()),
         right_width: f("right_width").unwrap_or(0.),
         agent_open: v["agent_open"].as_bool().unwrap_or(false),
         agent_width: f("agent_width").unwrap_or(0.),

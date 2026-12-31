@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use learning_skills_pictures::helper::{HelperError, SvgPictures};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -62,7 +63,7 @@ const REFUSED: &str = ".not-a-picture";
 /// is no file of ours, so those rows are off.
 pub fn file_of(src: &str) -> Option<PathBuf> {
     if is_remote(src) {
-        return cached_in(&remote_dir(), src);
+        return copy_of(src);
     }
     // The same rule as drawing it (`resolve`), and it must be there.
     let file = learning_skills_store::assets::path_in(&crate::persistence::assets_dir(), src)?;
@@ -122,6 +123,11 @@ pub fn clipboard_format(path: &Path) -> Option<gpui::ImageFormat> {
 // A block whose `src` is an http(s) URL keeps the URL; the picture is
 // downloaded once, in the background, into `assets/remote/`, named by a
 // hash of the URL. A cached file is used as it is.
+//
+// Only with "Load pictures from the web" on, which it isn't at first:
+// asking tells that website the reader's IP address. Off, the block says
+// where its picture is, and "Load This Picture" loads that one, from that
+// website only, until the app quits (`once_dir`).
 
 /// Whether `src` is a picture on the web.
 pub fn is_remote(src: &str) -> bool {
@@ -130,11 +136,18 @@ pub fn is_remote(src: &str) -> bool {
     starts("http://") || starts("https://")
 }
 
-/// The host of a web picture's URL, for the failed box.
-pub fn host(url: &str) -> &str {
+/// The website a web picture's URL asks, for its box: read as the request
+/// reads it, so the box never names another one.
+pub fn host(url: &str) -> String {
+    if let Ok(u) = url::Url::parse(url)
+        && let Some(h) = u.host_str()
+    {
+        return u.port().map_or_else(|| h.to_string(), |p| format!("{h}:{p}"));
+    }
+    // Not an address: nothing is asked.
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host)
+    host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host).to_string()
 }
 
 /// A hash of the URL that's the same in every build and on every run
@@ -170,36 +183,150 @@ pub fn cached_in(dir: &Path, url: &str) -> Option<PathBuf> {
     ["png", "jpg", "gif", "webp", "svg"].iter().map(|e| dir.join(format!("{h}.{e}"))).find(|p| p.is_file())
 }
 
-/// How long one download may take, connecting included.
+/// Pictures loaded one at a time with the setting off, until the app quits:
+/// in this app's own temporary folder, never in the library. It goes at
+/// quit, and a crashed app's at the next start (`reply_pictures`). Its name
+/// is new each run, so nothing left by an earlier one is ever shown.
+fn once_dir() -> PathBuf {
+    static RUN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("web-{}", uuid::Uuid::new_v4().simple()));
+    crate::reply_pictures::temporary_dir().join(&*RUN)
+}
+
+/// The copy of the web picture `url` on this Mac, for good or until the
+/// app quits.
+pub fn copy_of(url: &str) -> Option<PathBuf> {
+    cached_in(&remote_dir(), url).or_else(|| cached_in(&once_dir(), url))
+}
+
+/// With the setting on, a picture loaded by itself before is kept as any
+/// other: its copy goes to the library's, and nothing is asked again.
+pub(crate) fn keep_once(url: &str) {
+    let dir = remote_dir();
+    if cached_in(&dir, url).is_some() {
+        return;
+    }
+    let Some((once, name)) = cached_in(&once_dir(), url).and_then(|p| Some((p.clone(), p.file_name()?.to_owned()))) else { return };
+    let tmp = dir.join(format!("{}.{}.part", url_hash(url), uuid::Uuid::new_v4().simple()));
+    let kept = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(&once, &tmp)).and_then(|_| std::fs::rename(&tmp, dir.join(name)));
+    if let Err(e) = kept {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("learning-skills-app: couldn't keep a web picture: {e}");
+    }
+}
+
+/// How long one download may take, connecting and redirects included.
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Download `url` into `dir` as `<hash>.<ext>`: only png, jpeg, gif or
-/// webp by its content type, at most `MAX_BYTES`, and the bytes checked
-/// as `store_image` checks them. Written to a temporary name first, so a
-/// broken download never looks cached.
-pub fn download_into(dir: &Path, url: &str) -> Result<PathBuf, String> {
-    let agent = ureq::AgentBuilder::new().timeout(FETCH_TIMEOUT).redirects(5).build();
+/// The most times a website may send a request on to another address.
+const REDIRECTS: usize = 5;
+
+/// Why a web picture isn't here.
+#[derive(Debug, PartialEq, Eq)]
+enum NotLoaded {
+    Failed(String),
+    /// The website sent it on to another one (this address), which wasn't
+    /// asked.
+    SentOn(String),
+    /// "Load pictures from the web" was turned off meanwhile.
+    Stopped,
+}
+
+/// What one request is answered with.
+pub(crate) enum Reply {
+    /// Another address to ask (`Location`).
+    SentOn(String),
+    Picture { content_type: String, length: Option<u64>, body: Box<dyn std::io::Read> },
+}
+
+#[cfg(test)]
+type Pretend = Box<dyn Fn(&str) -> Result<Reply, String>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: who answers in place of the web. Then nothing is looked up
+    /// or connected to.
+    pub(crate) static PRETEND: RefCell<Option<Pretend>> = const { RefCell::new(None) };
+}
+
+/// The one place a web picture is asked for: one request to `url`, no
+/// redirect followed.
+fn ask_web(url: &str, timeout: Duration) -> Result<Reply, String> {
+    #[cfg(test)]
+    if let Some(r) = PRETEND.with_borrow(|p| p.as_ref().map(|f| f(url))) {
+        return r;
+    }
+    let agent = ureq::AgentBuilder::new().timeout(timeout).redirects(0).build();
     let resp = agent
         .get(url)
         // Who's asking, honestly: the app and its version, nothing more.
-        .set("User-Agent", concat!("learning-skills-app/", env!("CARGO_PKG_VERSION")))
+        .set("User-Agent", concat!("Limaci/", env!("CARGO_PKG_VERSION")))
         .set("Accept", "image/png,image/jpeg,image/gif,image/webp,image/svg+xml")
         .fetch()
         .map_err(|e| match e {
             ureq::Error::Status(code, _) => format!("the server answered {code}"),
             other => other.to_string(),
         })?;
-    let ct = resp.header("Content-Type").unwrap_or("").to_string();
-    let ext = ext_for_content_type(&ct).ok_or_else(|| format!("not a png, jpeg, gif, webp or svg ({ct})"))?;
+    if (300..400).contains(&resp.status()) {
+        return resp.header("Location").map(|to| Reply::SentOn(to.to_string())).ok_or_else(|| format!("the server answered {}", resp.status()));
+    }
+    Ok(Reply::Picture {
+        content_type: resp.header("Content-Type").unwrap_or("").to_string(),
+        length: resp.header("Content-Length").and_then(|n| n.parse().ok()),
+        body: resp.into_reader(),
+    })
+}
+
+/// Download `url` into `dir` as `<hash>.<ext>`: only png, jpeg, gif, webp
+/// or svg by its content type, at most `max_bytes`, and the bytes checked
+/// as `store_image` checks them. Written to a temporary name first, so a
+/// broken download never looks cached.
+pub fn download_into(dir: &Path, url: &str) -> Result<PathBuf, String> {
+    download(dir, url, url, false, &AtomicBool::new(false)).map_err(|e| match e {
+        NotLoaded::Failed(e) => e,
+        NotLoaded::SentOn(to) => format!("it was sent on to {}", host(&to)),
+        NotLoaded::Stopped => "stopped".into(),
+    })
+}
+
+/// The picture of the block's address `url`, asked for at `from` and named
+/// after `url`. `stay`: only that website is asked, whatever it answers.
+/// Nothing more is asked once `stop` is set.
+fn download(dir: &Path, url: &str, from: &str, stay: bool, stop: &AtomicBool) -> Result<PathBuf, NotLoaded> {
+    let failed = |e: String| NotLoaded::Failed(e);
+    let started = std::time::Instant::now();
+    let mut at = url::Url::parse(from).map_err(|e| failed(e.to_string()))?;
+    for _ in 0..=REDIRECTS {
+        if stop.load(Ordering::Relaxed) {
+            return Err(NotLoaded::Stopped);
+        }
+        let left = FETCH_TIMEOUT.checked_sub(started.elapsed()).filter(|d| !d.is_zero()).ok_or_else(|| failed("it took too long".into()))?;
+        match ask_web(at.as_str(), left).map_err(failed)? {
+            Reply::SentOn(to) => {
+                let next = at.join(&to).map_err(|e| failed(e.to_string()))?;
+                if !matches!(next.scheme(), "http" | "https") {
+                    return Err(failed("it was sent on to something that isn't a website".into()));
+                }
+                if stay && next.host_str() != at.host_str() {
+                    return Err(NotLoaded::SentOn(next.into()));
+                }
+                at = next;
+            }
+            Reply::Picture { content_type, length, body } => return keep(dir, url, &content_type, length, body).map_err(failed),
+        }
+    }
+    Err(failed("it was sent on too many times".into()))
+}
+
+/// An answer checked and written to `dir`.
+fn keep(dir: &Path, url: &str, ct: &str, length: Option<u64>, body: Box<dyn std::io::Read>) -> Result<PathBuf, String> {
+    let ext = ext_for_content_type(ct).ok_or_else(|| format!("not a png, jpeg, gif, webp or svg ({ct})"))?;
     let max = max_bytes(ext);
-    if let Some(n) = resp.header("Content-Length").and_then(|n| n.parse::<u64>().ok())
-        && n > max
-    {
+    if let Some(n) = length.filter(|n| *n > max) {
         return Err(ImageError::TooBig(n, max).to_string());
     }
     let mut bytes = Vec::new();
     use std::io::Read;
-    resp.into_reader().take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    body.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > max {
         return Err(ImageError::TooBig(bytes.len() as u64, max).to_string());
     }
@@ -221,14 +348,27 @@ pub enum Web {
     Ready(PathBuf),
     Downloading,
     Failed,
-    /// Not downloaded: "Load pictures from the web" is off.
-    Off,
+    /// Not downloaded: "Load pictures from the web" is off. With the address
+    /// its website sent it on to, when "Load This Picture" was pressed.
+    Off(Option<String>),
 }
 
 #[derive(Default)]
 struct Fetch {
     failed: bool,
     waiters: Vec<WeakEntity<Editor>>,
+    /// By "Load This Picture".
+    once: bool,
+    /// The setting was turned off: nothing more is asked.
+    stop: Arc<AtomicBool>,
+}
+
+/// "Load This Picture", for one web picture.
+#[derive(Default)]
+struct Once {
+    pressed: bool,
+    /// Where its website sent it on to: asked at the next press.
+    next: Option<String>,
 }
 
 thread_local! {
@@ -237,11 +377,67 @@ thread_local! {
     static FETCHES: RefCell<HashMap<String, Fetch>> = RefCell::new(HashMap::new());
     /// "Load pictures from the web" (Settings › Privacy). Set at start and
     /// when it's changed, on the app's thread.
-    static WEB_PICTURES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static WEB_PICTURES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The web pictures loaded one at a time, by address, until the app
+    /// quits.
+    static ONCE: RefCell<HashMap<String, Once>> = RefCell::new(HashMap::new());
 }
 
+/// Off: what's being downloaded asks nothing more either.
 pub fn set_web_pictures(on: bool) {
     WEB_PICTURES.with(|w| w.set(on));
+    if !on {
+        FETCHES.with_borrow(|f| f.values().filter(|f| !f.once).for_each(|f| f.stop.store(true, Ordering::Relaxed)));
+    }
+}
+
+/// "Load This Picture": the picture at `url` may be asked for until the app
+/// quits, in every window.
+pub fn load_once(url: &str, cx: &mut App) {
+    ONCE.with_borrow_mut(|o| o.entry(url.to_string()).or_default().pressed = true);
+    retry(url);
+    cx.refresh_windows();
+}
+
+/// A reply's web pictures are kept apart from the notes': pressed there,
+/// and downloaded for there, under this name.
+fn in_reply(url: &str) -> String {
+    format!("reply {url}")
+}
+
+/// "Load This Picture" in an AI reply: that picture may be asked for until
+/// the app quits, there only.
+pub fn load_in_reply(url: &str, cx: &mut App) {
+    let k = in_reply(url);
+    ONCE.with_borrow_mut(|o| o.entry(k.clone()).or_default().pressed = true);
+    retry(&k);
+    cx.refresh_windows();
+}
+
+/// A reply's web picture. Only its own "Load This Picture" loads it, never
+/// "Load pictures from the web", and it isn't shown before that either,
+/// also with a copy of it here: a reply a web page steers could put a
+/// note's words in a picture's address. Only its own website is asked, and
+/// it's kept until the app quits.
+pub fn web_in_reply(url: &str, cx: &mut Context<Editor>) -> Web {
+    let k = in_reply(url);
+    let (pressed, next) = pressed(&k);
+    if !pressed {
+        return Web::Off(next);
+    }
+    if let Some(p) = copy_of(url) {
+        return Web::Ready(p);
+    }
+    fetched(k, url, true, next, cx)
+}
+
+/// A reply's web picture that's shown now: its file.
+pub fn reply_copy(url: &str) -> Option<PathBuf> {
+    pressed(&in_reply(url)).0.then(|| copy_of(url)).flatten()
+}
+
+fn pressed(key: &str) -> (bool, Option<String>) {
+    ONCE.with_borrow(|o| o.get(key).map(|o| (o.pressed, o.next.clone())).unwrap_or_default())
 }
 
 pub fn web_pictures() -> bool {
@@ -255,18 +451,31 @@ pub fn fetching(url: &str) -> bool {
 }
 
 /// The web picture `url`: its cached file, or a download started (at most
-/// one per URL; the editor is notified when it ends), or a failure.
+/// one per URL; the editor is notified when it ends), or a failure. With
+/// the setting off, and it not asked for by itself: nothing is started.
 pub fn web(url: &str, cx: &mut Context<Editor>) -> Web {
-    if let Some(p) = cached_in(&remote_dir(), url) {
+    if web_pictures() {
+        keep_once(url);
+    }
+    if let Some(p) = copy_of(url) {
         return Web::Ready(p);
     }
-    if !web_pictures() {
-        return Web::Off;
+    let (pressed, next) = pressed(url);
+    let once = !web_pictures();
+    if once && !pressed {
+        return Web::Off(next);
     }
+    fetched(url.to_string(), url, once, next, cx)
+}
+
+/// `url` being downloaded, started now if it isn't (one at a time for each
+/// `key`), or failed. `once`: until the app quits, and from its own website
+/// only (or from `next`, where that sent it on to).
+fn fetched(key: String, url: &str, once: bool, next: Option<String>, cx: &mut Context<Editor>) -> Web {
     let me = cx.entity().downgrade();
     let start = FETCHES.with(|f| {
         let mut f = f.borrow_mut();
-        match f.get_mut(url) {
+        match f.get_mut(&key) {
             Some(e) if e.failed => None,
             Some(e) => {
                 if !e.waiters.iter().any(|w| w == &me) {
@@ -275,7 +484,7 @@ pub fn web(url: &str, cx: &mut Context<Editor>) -> Web {
                 Some(false)
             }
             None => {
-                f.insert(url.to_string(), Fetch { failed: false, waiters: vec![me] });
+                f.insert(key.clone(), Fetch { waiters: vec![me], once, ..Fetch::default() });
                 Some(true)
             }
         }
@@ -285,19 +494,28 @@ pub fn web(url: &str, cx: &mut Context<Editor>) -> Web {
         Some(false) => Web::Downloading,
         Some(true) => {
             let url = url.to_string();
+            let stop = FETCHES.with_borrow(|f| f.get(&key).map(|f| f.stop.clone())).unwrap_or_default();
+            let from = next.filter(|_| once).unwrap_or_else(|| url.clone());
             cx.spawn(async move |_, cx| {
                 let u = url.clone();
-                let got = cx.background_executor().spawn(async move { download_into(&remote_dir(), &u) }).await;
-                if let Err(e) = &got {
+                let got = cx
+                    .background_executor()
+                    .spawn(async move { download(&if once { once_dir() } else { remote_dir() }, &u, &from, once, &stop) })
+                    .await;
+                if let Err(NotLoaded::Failed(e)) = &got {
                     eprintln!("learning-skills-app: couldn't download {url}: {e}");
                 }
                 cx.update(|cx| {
+                    let over = !matches!(got, Err(NotLoaded::Failed(_)));
+                    if let Err(NotLoaded::SentOn(to)) = got {
+                        ONCE.with_borrow_mut(|o| o.insert(key.clone(), Once { pressed: false, next: Some(to) }));
+                    }
                     let waiters = FETCHES.with(|f| {
                         let mut f = f.borrow_mut();
-                        if got.is_ok() {
-                            f.remove(&url).map(|e| e.waiters).unwrap_or_default()
+                        if over {
+                            f.remove(&key).map(|e| e.waiters).unwrap_or_default()
                         } else {
-                            f.get_mut(&url)
+                            f.get_mut(&key)
                                 .map(|e| {
                                     e.failed = true;
                                     std::mem::take(&mut e.waiters)
@@ -317,6 +535,11 @@ pub fn web(url: &str, cx: &mut Context<Editor>) -> Web {
 }
 
 /// Retry: forget `url`'s failure, so the next draw downloads it again.
+pub fn retry_in_reply(url: &str) {
+    retry(&in_reply(url));
+}
+
+/// As `retry`, for a note's.
 pub fn retry(url: &str) {
     FETCHES.with(|f| {
         let mut f = f.borrow_mut();
@@ -334,6 +557,8 @@ pub fn retry(url: &str) {
 #[derive(Default)]
 pub struct Geom {
     pub boxes: RefCell<HashMap<learning_skills_core::BlockId, gpui::Bounds<gpui::Pixels>>>,
+    /// Every code block's box, for clicks in the room around its text.
+    pub codes: RefCell<HashMap<learning_skills_core::BlockId, gpui::Bounds<gpui::Pixels>>>,
     pub column: std::cell::Cell<f32>,
     /// A picture being resized and the width it has now (saved on release).
     pub live: std::cell::Cell<Option<(learning_skills_core::BlockId, f32)>>,
@@ -1100,7 +1325,9 @@ fn decode(path: &Path, cap: u32, t: SystemTime, thumbs: &Path) -> Result<RenderI
     if is_svg(path) {
         return decode_svg(path, cap);
     }
-    let thumb = (cap > 0).then(|| super::thumbs::path_in(thumbs, path, t, cap));
+    // One that's here until the app quits leaves no smaller copy either.
+    let kept = !path.starts_with(once_dir());
+    let thumb = (cap > 0 && kept).then(|| super::thumbs::path_in(thumbs, path, t, cap));
     if let Some(img) = thumb.as_deref().and_then(super::thumbs::load) {
         return Ok(to_frame(img));
     }
@@ -1144,6 +1371,16 @@ fn decode_svg(path: &Path, cap: u32) -> Result<RenderImage, Undrawn> {
     };
     let width = if cap > 0 { cap } else { pics.size(&bytes).map_err(undrawn)?.0.saturating_mul(2).max(1) };
     Ok(to_frame(pics.render(&bytes, width).map_err(undrawn)?))
+}
+
+/// The picture at `path`, `width` device pixels wide, for the large view:
+/// off the main thread. A photo no wider than it is.
+pub(crate) fn decode_large(path: &Path, width: u32) -> Option<RenderImage> {
+    if is_svg(path) {
+        return decode_svg(path, width).ok();
+    }
+    let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
+    Some(to_frame(if img.width() <= width { img.into_rgba8() } else { scale_down(img, width).ok()? }))
 }
 
 #[cfg(test)]
@@ -1340,8 +1577,33 @@ mod tests {
         super::download_into(&dir, &format!("http://127.0.0.1:{port}/a.png")).unwrap();
         let request = rx.recv().unwrap();
         let ua: Vec<&str> = request.lines().filter(|l| l.to_ascii_lowercase().starts_with("user-agent:")).collect();
-        assert_eq!(ua, [format!("User-Agent: learning-skills-app/{}", env!("CARGO_PKG_VERSION"))], "{request}");
+        assert_eq!(ua, [format!("User-Agent: Limaci/{}", env!("CARGO_PKG_VERSION"))], "{request}");
         assert!(!request.contains("Mozilla"), "{request}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real request follows no redirect by itself: "Load This Picture"
+    /// says where it was sent on to, and that one isn't asked.
+    #[test]
+    fn a_real_request_is_not_sent_on_to_another_website() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.read(&mut [0u8; 4096]);
+                let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/b.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+            }
+        });
+        let dir = temp("sent-on");
+        let url = format!("http://127.0.0.1:{port}/a.png");
+        let got = super::download(&dir, &url, &url, true, &std::sync::atomic::AtomicBool::new(false));
+        assert_eq!(got, Err(super::NotLoaded::SentOn(format!("http://localhost:{port}/b.png"))));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1385,6 +1647,8 @@ mod tests {
         assert_eq!(ext_for_content_type("image/svg+xml"), Some("svg"));
         assert_eq!(ext_for_content_type("image/bmp"), None);
         assert_eq!(host("https://user@img.example.com:8080/x/y.png?q=1"), "img.example.com:8080");
+        // A backslash ends the website's name in the request, so here too.
+        assert_eq!(host("https://tracker.example\\@wikipedia.org/a.png"), "tracker.example");
         assert!(is_remote("https://a.b/c.png") && is_remote("HTTP://a.b/c.png"));
         assert!(!is_remote("cat.png") && !is_remote("/Users/x/cat.png") && !is_remote("https://"));
     }

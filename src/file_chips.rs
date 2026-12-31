@@ -76,7 +76,7 @@ fn chip(f: crate::attachments::Handed, cx: &mut Context<Workspace>) -> AnyElemen
         .items_center()
         .gap(px(4.))
         .rounded(px(8.))
-        .bg(color::muted())
+        .bg(color::on_ai_box())
         .text_size(px(shape::ui_small()))
         .text_color(color::foreground())
         .child(div().flex_none().child(icon(icon_name, 14., color::muted_foreground())))
@@ -90,7 +90,7 @@ fn chip(f: crate::attachments::Handed, cx: &mut Context<Workspace>) -> AnyElemen
                 .children(warning.map(|w| div().debug_selector(move || format!("agent-file-warning-{n}")).text_color(color::muted_foreground()).child(w))),
         )
         .child(
-            crate::design::button::icon_inline(("agent-file-remove", n), "x", color::muted_foreground(), color::sidebar_hover())
+            crate::design::button::icon_inline(("agent-file-remove", n), "x", color::muted_foreground(), color::on_ai_chip())
                 .debug_selector(move || format!("agent-file-remove-{n}"))
                 .aria_label(format!("Remove \u{201C}{}\u{201D}", f.name))
                 .tip_keeping_name("Remove", None)
@@ -115,9 +115,9 @@ pub(crate) fn add_button(size: f32, radius: f32, icon_size: f32, cx: &mut Contex
         .size(px(size))
         .rounded(px(radius))
         .cursor_control()
-        .hover(|d| d.bg(color::sidebar_hover()))
+        .hover(|d| d.bg(color::on_ai_box()))
         .tip_keeping_name(ADD_LABEL, None)
-        .child(icon("file-plus", icon_size, color::muted_foreground()))
+        .child(icon("paperclip", icon_size, color::muted_foreground()))
         .on_click(cx.listener(|ws, _, _, cx| ws.pick_files(cx)))
         .into_any_element()
 }

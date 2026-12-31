@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::account::{SignInResult, SignOutResult, TokenStore};
-use learning_skills_net::account::{AccountApi, DeviceInfo, SignedIn, Verify};
+use crate::account_again::Leaving;
+use learning_skills_net::account::{AccountApi, Deletion, DeviceInfo, SignedIn, Verify};
 use std::sync::Arc;
 
 const SERVER: &str = "https://sync.example.org";
@@ -87,6 +88,20 @@ impl AccountApi for Fake {
             None => Ok(()),
         }
     }
+
+    fn delete_start(&self, token: &str) -> Result<(), TransportError> {
+        self.note(format!("delete_start {token}"));
+        Ok(())
+    }
+
+    /// `remove_fails` stands for an answer that was lost.
+    fn delete(&self, token: &str, code: &str) -> Result<Deletion, TransportError> {
+        self.note(format!("delete {token} {code}"));
+        if let Some(e) = self.remove_fails.lock().unwrap().take() {
+            return Err(e);
+        }
+        Ok(if code == CODE { Deletion::Done { revoke_failed: vec!["google".into()] } } else { Deletion::WrongCode })
+    }
 }
 
 /// The Keychain, in memory.
@@ -163,17 +178,27 @@ fn a_wrong_code_changes_nothing() {
     assert!(!e.is_paired().unwrap());
 }
 
+/// Until the Mac moves the library, the account's is another: refused, and
+/// that sign-in undone. Moved, its id is this one's: taken, with nothing
+/// started over.
 #[test]
-fn a_library_paired_with_a_mac_is_refused_before_anything_is_sent() {
+fn a_library_paired_with_a_mac_signs_in_only_where_it_moved() {
     let e = engine("paired");
     e.with(|s| Ok(log::enable_sync(&s.conn, Some("macs-lib"))?)).unwrap();
+    e.with(|s| Ok(learning_skills_store::write_meta_in(&s.conn, log::META_CURSOR, "7")?)).unwrap();
     let api = Fake::new(&e, "account-lib");
     let tokens = Tokens::default();
-    let err = e.sign_in_verify_via(&api, SERVER.into(), "me@example.org".into(), CODE.into(), "iphone".into(), &tokens).unwrap_err();
-    assert!(matches!(&err, EngineError::Other { message } if message.contains("Mac")), "{err:?}");
-    assert!(api.calls().is_empty(), "no code was used up");
+    let err = sign_in(&e, &api, &tokens).unwrap_err();
+    assert!(matches!(&err, EngineError::Other { message } if message == account::SYNCS_WITH_MAC), "{err:?}");
+    assert!(api.calls().last().unwrap().starts_with("remove tok-1 "), "the server forgets that device");
     assert_eq!(tokens.get(), None);
     assert_eq!(e.with(|s| Ok(log::library_id(&s.conn))).unwrap(), "macs-lib");
+
+    *api.library_id.lock().unwrap() = "macs-lib".into();
+    sign_in(&e, &api, &tokens).unwrap();
+    assert_eq!(token(&tokens).as_deref(), Some("tok-2"));
+    let read = |k: &str| e.with(|s| Ok(learning_skills_store::read_meta_in(&s.conn, k))).unwrap();
+    assert_eq!((read(log::META_CURSOR).as_deref(), read(log::META_HUB_ID).as_deref()), (Some("7"), Some("server-1")));
 }
 
 #[test]
@@ -298,7 +323,7 @@ fn a_store_that_cant_keep_the_token_leaves_sync_as_it_was() {
 fn protocol_2s_refusals_map_onto_todays_errors() {
     assert!(matches!(EngineError::from(TransportError::SignedOut), EngineError::Unauthorized));
     assert!(matches!(EngineError::from(TransportError::OverPlan("this account is full".into())), EngineError::Other { message } if message.contains("full")));
-    assert!(matches!(EngineError::from(TransportError::Moved("https://sync.example.org".into())), EngineError::Other { message } if message.contains("moved")));
+    assert!(matches!(EngineError::from(TransportError::Moved("https://sync.example.org".into())), EngineError::Moved));
 }
 
 /// The account calls' fields are capped before anything goes out.
@@ -318,4 +343,93 @@ fn account_fields_over_their_caps_are_refused_before_anything_goes_out() {
     assert_eq!(msg(e.devices(format!("http://{}", "h".repeat(2048)), &tokens).map(|_| ())), "The server's address is too long.");
     assert_eq!(msg(e.sign_out(format!("http://{}", "h".repeat(2048)), &tokens).map(|_| ())), "The server's address is too long.");
     assert!(tokens.get().is_none());
+}
+
+/// Deleting the account drops the token only once the server said it's
+/// gone; the notes and what waits stay, and no call holds the engine.
+#[test]
+fn deleting_the_account_drops_only_the_token() {
+    let e = engine("delete-account");
+    e.create_note(None, "SYNC TEST kept".into()).unwrap();
+    let (api, tokens) = (Fake::new(&e, "account-lib"), Tokens::default());
+    assert!(matches!(e.delete_account_start_via(&api, &tokens), Err(EngineError::Unauthorized)), "not signed in");
+    sign_in(&e, &api, &tokens).unwrap();
+    let (kept, waiting) = (tokens.get(), unpushed(&e));
+    e.delete_account_start_via(&api, &tokens).unwrap();
+    let wrong = e.delete_account_via(&api, "00000001".into(), &tokens);
+    assert!(matches!(&wrong, Err(EngineError::Other { message }) if message.contains("wrong or has expired")), "{wrong:?}");
+    assert_eq!(tokens.get(), kept, "a wrong code changes nothing");
+    *api.remove_fails.lock().unwrap() = Some(TransportError::Offline);
+    assert!(matches!(e.delete_account_via(&api, CODE.into(), &tokens), Err(EngineError::Offline)));
+    let now = account::saved(&tokens).unwrap();
+    assert!(now.token.is_some(), "still signed in after a lost answer");
+    assert_eq!(now.leaving, Some(Leaving::Deleting));
+    assert_eq!(e.delete_account_via(&api, CODE.into(), &tokens).unwrap(), ["google"]);
+    assert_eq!(token(&tokens), None);
+    let gone = account::saved(&tokens).unwrap();
+    assert_eq!((gone.library_id.as_str(), gone.leaving), ("account-lib", Some(Leaving::Deleted)), "it still knows whose notes these are");
+    assert_eq!((e.tree().unwrap().len(), unpushed(&e)), (1, waiting));
+    assert!(matches!(e.delete_account_via(&api, CODE.into(), &tokens), Err(EngineError::Unauthorized)));
+    assert!(api.lock_free.lock().unwrap().iter().all(|f| *f), "the engine is free during every call");
+}
+
+/// The server's answer to the deletion never came. Asked again, only a
+/// token nobody knows means that the account is gone; a device that was
+/// signed out, or no answer, means nothing.
+#[test]
+fn a_lost_answer_to_the_deletion_is_told_from_being_signed_out() {
+    let e = engine("delete-lost");
+    let (api, tokens) = (Fake::new(&e, "account-lib"), Tokens::default());
+    let after = |fails: TransportError| {
+        sign_in(&e, &api, &tokens).unwrap();
+        *api.remove_fails.lock().unwrap() = Some(TransportError::Offline);
+        assert!(e.delete_account_via(&api, CODE.into(), &tokens).is_err());
+        *api.remove_fails.lock().unwrap() = Some(fails);
+        let r = e.delete_account_via(&api, CODE.into(), &tokens);
+        let a = account::saved(&tokens).unwrap();
+        (r.is_ok(), a.token.is_some(), a.leaving)
+    };
+    assert_eq!(after(TransportError::Offline), (false, true, Some(Leaving::Deleting)));
+    assert_eq!(after(TransportError::RetryLater(None)), (false, true, Some(Leaving::Deleting)));
+    assert_eq!(after(TransportError::SignedOut), (false, true, None));
+    assert_eq!(after(TransportError::Unauthorized), (true, false, Some(Leaving::Deleted)));
+    // Signing out says the same, and drops the token whatever it hears.
+    for (fails, leaving) in [(TransportError::Unauthorized, Some(Leaving::Deleted)), (TransportError::SignedOut, None)] {
+        tokens.clear().unwrap();
+        sign_in(&e, &api, &tokens).unwrap();
+        *api.remove_fails.lock().unwrap() = Some(TransportError::Offline);
+        assert!(e.delete_account_via(&api, CODE.into(), &tokens).is_err());
+        *api.remove_fails.lock().unwrap() = Some(fails);
+        assert!(e.sign_out_via(&api, &tokens).unwrap().server_told);
+        let a = account::saved(&tokens).unwrap();
+        assert_eq!((a.token, a.leaving), (None, leaving));
+    }
+    // Not told: still signed in, as only the token can find out.
+    tokens.clear().unwrap();
+    sign_in(&e, &api, &tokens).unwrap();
+    *api.remove_fails.lock().unwrap() = Some(TransportError::Offline);
+    assert!(e.delete_account_via(&api, CODE.into(), &tokens).is_err());
+    *api.remove_fails.lock().unwrap() = Some(TransportError::Offline);
+    assert!(matches!(e.sign_out_via(&api, &tokens), Err(EngineError::Offline)));
+    assert!(account::saved(&tokens).unwrap().token.is_some());
+    // An unknown token without that question is no word of a deletion.
+    tokens.clear().unwrap();
+    sign_in(&e, &api, &tokens).unwrap();
+    *api.remove_fails.lock().unwrap() = Some(TransportError::Unauthorized);
+    e.sign_out_via(&api, &tokens).unwrap();
+    assert_eq!(account::saved(&tokens).unwrap().leaving, None);
+}
+
+/// Asked with the old token while the person signed in anew: the new
+/// sign-in stays.
+#[test]
+fn a_late_word_on_a_deletion_never_undoes_a_new_sign_in() {
+    let e = engine("delete-late");
+    let (api, tokens) = (Fake::new(&e, "account-lib"), Tokens::default());
+    sign_in(&e, &api, &tokens).unwrap();
+    let old = account::saved(&tokens).unwrap();
+    sign_in(&e, &api, &tokens).unwrap();
+    let now = tokens.get();
+    crate::account_again::keep(&tokens, old.token.as_deref().unwrap(), &account::Saved { token: None, leaving: Some(Leaving::Deleted), ..old.clone() }).unwrap();
+    assert_eq!(tokens.get(), now);
 }

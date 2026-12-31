@@ -108,7 +108,7 @@ fn reusing_blocks_reads_the_same_library_as_reading_it_all() {
 
     for round in 0..200 {
         // The engine's copy, clean, then another writer's batch.
-        let old = read_library(&conn).unwrap();
+        let mut old = read_library(&conn).unwrap();
         let mut w = read_library(&conn).unwrap();
         let mut changed = HashSet::new();
         for k in 0..1 + rng.below(6) {
@@ -117,7 +117,7 @@ fn reusing_blocks_reads_the_same_library_as_reading_it_all() {
         save_changes_in(&conn, &mut w, 200 + round as i64).unwrap();
 
         let full = read_library(&conn).unwrap();
-        let reused = read_library_reusing(&conn, old, &changed).unwrap();
+        let reused = read_library_reusing(&conn, &mut old, &changed).unwrap();
         assert_eq!(view(&reused), view(&full), "round {round}, changed {changed:?}");
         assert_eq!(next_id(reused), next_id(full), "round {round}");
     }
@@ -137,14 +137,14 @@ fn an_old_library_with_unsaved_changes_is_not_reused() {
     assert!(old.is_clean());
     old.get_mut(id).unwrap().blocks = from_markdown("typed, not saved");
     assert!(!old.is_clean());
-    let read = read_library_reusing(&conn, old, &HashSet::new()).unwrap();
+    let read = read_library_reusing(&conn, &mut old, &HashSet::new()).unwrap();
     assert_eq!(read.get(id).unwrap().blocks, read_library(&conn).unwrap().get(id).unwrap().blocks, "storage's text, not the unsaved");
 
     // A removal waiting to be deleted is unsaved too.
     let mut old = read_library(&conn).unwrap();
     old.remove(id);
     assert!(!old.is_clean());
-    assert!(read_library_reusing(&conn, old, &HashSet::new()).unwrap().get(id).is_some());
+    assert!(read_library_reusing(&conn, &mut old, &HashSet::new()).unwrap().get(id).is_some());
 }
 
 /// Stored blocks that aren't tidy (written by an older app, or by hand)
@@ -188,7 +188,7 @@ fn untidy_stored_blocks_load_the_same_at_start_and_after_a_batch() {
     for (id, (stored, _)) in made.iter().zip(&notes) {
         assert_eq!(read_doc_blocks(&conn, id.0 as i64).unwrap()[0].text, stored.text, "stored as written");
     }
-    let start = read_library(&conn).unwrap();
+    let mut start = read_library(&conn).unwrap();
     for (id, (_, loads)) in made.iter().zip(&notes) {
         assert_eq!(start.get(*id).unwrap().blocks[0].text, loads.text, "at the start");
     }
@@ -197,10 +197,31 @@ fn untidy_stored_blocks_load_the_same_at_start_and_after_a_batch() {
     let mut w = read_library(&conn).unwrap();
     w.set_title(made[4], "Renamed");
     save_changes_in(&conn, &mut w, 2).unwrap();
-    let reused = read_library_reusing(&conn, start, &HashSet::from([made[4]])).unwrap();
+    let reused = read_library_reusing(&conn, &mut start, &HashSet::from([made[4]])).unwrap();
     let full = read_library(&conn).unwrap();
     assert_eq!(view(&reused), view(&full));
     for (id, (_, loads)) in made.iter().zip(&notes) {
         assert_eq!(reused.get(*id).unwrap().blocks[0].text, loads.text, "after the batch");
     }
+}
+
+/// A read that fails part way takes nothing from the old library: it's
+/// all there is to look at until a read works.
+#[test]
+fn a_read_that_fails_leaves_the_old_library_whole() {
+    let conn = open_in_memory().unwrap();
+    let mut lib = read_library(&conn).unwrap();
+    let mut made = Vec::new();
+    for i in 0..5 {
+        let id = lib.create_note(format!("Note {i}"), None).unwrap();
+        lib.get_mut(id).unwrap().blocks = from_markdown(&format!("Text {i}"));
+        made.push(id);
+    }
+    save_changes_in(&conn, &mut lib, 1).unwrap();
+    let mut old = read_library(&conn).unwrap();
+    let before = view(&old);
+    // The tree reads; the changed note's blocks don't.
+    conn.execute_batch("ALTER TABLE blocks RENAME TO blocks_away").unwrap();
+    assert!(read_library_reusing(&conn, &mut old, &HashSet::from([made[4]])).is_err());
+    assert_eq!(view(&old), before);
 }

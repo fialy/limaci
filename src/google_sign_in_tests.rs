@@ -309,6 +309,8 @@ fn the_first_launch_page_offers_it_too(cx: &mut TestAppContext) {
         crate::packs_ui::first_run(ws, window, cx)
     });
     o.cx.run_until_parked();
+    // The welcome screen comes first; its link opens the page.
+    click(o.cx, "welcome-sign-in");
     assert!(o.cx.debug_bounds("first-run").is_some());
     assert!(shown(&mut o));
     let (card, g) = (o.cx.debug_bounds("first-run-card").unwrap(), o.cx.debug_bounds("sign-in-google").unwrap());
@@ -325,4 +327,23 @@ fn the_g_is_googles_own() {
     assert_eq!(sha256_hex(include_bytes!("../assets/brands/google-g-light.png")), "114d7b80704eb677a2bc6a82c8f8fcf87178f19cdf78e7c8e3b2f0851e9eebef");
     assert_eq!(sha256_hex(include_bytes!("../assets/brands/google-g-dark.png")), "d00c75d225891d6c233018137bdec057d616ed815661f56a917a036bc459a2b5");
     assert!(!std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/brands/google-g.svg")).exists());
+}
+
+/// From Settings, signed in with Google: the keys are back in Settings.
+#[gpui::test]
+fn signed_in_over_settings_the_keys_go_to_settings(cx: &mut TestAppContext) {
+    use crate::settings_overlay::{Section, open_settings};
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("google-over-settings");
+    let mut o = open(cx, true, vec![Ok(google_offered())]);
+    o.ws.update_in(o.cx, |ws, window, cx| open_settings(ws, Some(Section::Account), window, cx));
+    sheet(&mut o);
+    click(o.cx, "sign-in-google");
+    let st = o.asked("state");
+    o.finish(Ok(format!("{BACK}?state={st}&code=4%2Fg-code&scope=email")));
+    o.cx.run_until_parked();
+    assert!(matches!(state(&mut o), AccountState::SignedIn { .. }));
+    assert!(o.cx.debug_bounds("sign-in-card").is_none());
+    let inside = o.ws.update_in(o.cx, |ws, window, cx| (ws.settings.open, ws.settings.focus.contains_focused(window, cx)));
+    assert_eq!(inside, (true, true));
 }

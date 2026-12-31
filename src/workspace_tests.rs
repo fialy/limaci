@@ -62,7 +62,7 @@ fn the_footer_is_under_every_tab_and_search_is_alone_at_the_top(cx: &mut TestApp
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("footer-tabs");
     let (ws, cx) = open(cx);
-    for (tab, plus) in [(SidebarTab::Notes, None), (SidebarTab::Chats, None), (SidebarTab::Study, None::<&str>)] {
+    for (tab, plus) in [(SidebarTab::Notes, None), (SidebarTab::Chats, None::<&str>)] {
         show_tab(&ws, tab, cx);
         let chip = cx.debug_bounds("account-chip").unwrap_or_else(|| panic!("the chip on {tab:?}"));
         let gear = cx.debug_bounds("sidebar-settings").unwrap_or_else(|| panic!("the gear on {tab:?}"));
@@ -102,11 +102,10 @@ fn the_gear_and_the_account_menu_open_settings(cx: &mut TestAppContext) {
     let chip = cx.debug_bounds("account-chip").unwrap();
     let menu = cx.debug_bounds("account-menu").expect("the menu opens");
     assert!(menu.bottom() <= chip.top() + gpui::px(1.), "upwards, above the chip");
-    for off in ["account-menu-upgrade", "account-menu-sign-in"] {
-        click(cx, off);
-        assert!(cx.debug_bounds("account-menu").is_some(), "{off} does nothing: the menu stays");
-        assert_eq!(settings_section(&ws, cx), None);
-    }
+    assert!(cx.debug_bounds("account-menu-upgrade").is_none(), "nothing to upgrade to yet");
+    click(cx, "account-menu-sign-in");
+    assert!(cx.debug_bounds("account-menu").is_some(), "signing in does nothing: the menu stays");
+    assert_eq!(settings_section(&ws, cx), None);
     click(cx, "account-menu-account");
     assert_eq!(settings_section(&ws, cx), Some(Section::Account));
     assert!(cx.debug_bounds("account-menu").is_none(), "the menu closed");
@@ -252,7 +251,7 @@ fn after_a_round_every_window_shows_the_changed_note(cx: &mut TestAppContext) {
     b.update_in(bcx, |ws, window, cx| ws.open(id, window, cx));
     bcx.run_until_parked();
     change_on_disk(id, "Changed on the iPhone.");
-    let round = crate::phone::Round { changed: true, study: false, conflicts: vec![], from: vec![(id, "iPhone".into())], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false };
+    let round = crate::phone::Round { no_room: false, changed: true, conflicts: vec![], from: vec![(id, "iPhone".into())], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false, clock: None };
     a.update(acx, |ws, cx| ws.after_phone_sync(round, cx));
     acx.run_until_parked();
     bcx.run_until_parked();
@@ -591,7 +590,7 @@ fn a_turn_keeps_running_when_its_window_closes(cx: &mut TestAppContext) {
 }
 
 /// One turn at a time, app-wide: `start` while busy is refused, and
-/// sending from the other window adds nothing.
+/// what's sent from the other window waits for the turn's end.
 #[gpui::test]
 fn only_one_turn_at_a_time(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
@@ -607,8 +606,16 @@ fn only_one_turn_at_a_time(cx: &mut TestAppContext) {
     let before = log_of(&a, acx).len();
     send_from(&b, "From B meanwhile", bcx);
     assert_eq!(log_of(&b, bcx).len(), before, "nothing added");
-    assert_eq!(b.read_with(bcx, |ws, cx| ws.agent_text(cx)), "From B meanwhile", "B's text stays in its composer");
+    assert_eq!(b.read_with(bcx, |ws, cx| ws.agent_text(cx)), "", "it left the composer");
+    assert_eq!(a.read_with(acx, |ws, cx| ws.chat.read(cx).waiting().len()), 1, "and waits, in both windows");
+    // Its own turn, once the first is over.
+    let next = fake_run(&b, bcx);
+    tx.send_blocking(RunEvent::Claude(ClaudeEvent::Result { text: "Done.".into(), is_error: false, session: None, resume_failed: false })).unwrap();
     tx.send_blocking(RunEvent::Done).unwrap();
+    acx.run_until_parked();
+    assert!(a.read_with(acx, |ws, cx| ws.chat.read(cx).busy() && ws.chat.read(cx).waiting().is_empty()));
+    assert_eq!(log_of(&a, acx).iter().filter(|l| matches!(l, Line::User(u) if u == "From B meanwhile")).count(), 1);
+    next.send_blocking(RunEvent::Done).unwrap();
     acx.run_until_parked();
     assert!(!a.read_with(acx, |ws, cx| ws.chat.read(cx).busy()));
 }
@@ -643,7 +650,8 @@ fn a_turns_events_reach_every_subscriber(cx: &mut TestAppContext) {
 }
 
 /// A window at the end of the chat follows a reply streaming in, though
-/// it's the other window that sent it (B showed ↓ instead).
+/// it's the other window that sent it (B showed ↓ instead). The one that
+/// sent it stays at the message (`sent_prompt`).
 #[gpui::test]
 fn the_other_window_follows_a_reply_streaming_in(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
@@ -676,8 +684,8 @@ fn the_other_window_follows_a_reply_streaming_in(cx: &mut TestAppContext) {
     bcx.run_until_parked();
     let tall = b.read_with(bcx, |ws, _| f32::from(ws.agent_scroll.max_offset().y));
     assert!(tall > 100., "the reply is taller than the panel: {tall}");
-    assert!(a.read_with(acx, |ws, _| crate::agent_panel::at_bottom(&ws.agent_scroll)), "A, which sent it, is at the end");
-    assert!(b.read_with(bcx, |ws, _| crate::agent_panel::at_bottom(&ws.agent_scroll)), "and so is B");
+    assert!(!a.read_with(acx, |ws, _| ws.agent_follow || crate::agent_panel::at_bottom(&ws.agent_scroll)), "A, which sent it, stays at the start of it");
+    assert!(b.read_with(bcx, |ws, _| crate::agent_panel::at_bottom(&ws.agent_scroll)), "B is at the end");
 }
 
 /// A tool call before any reply text leaves no "…" above its line, and a
@@ -815,9 +823,18 @@ fn turn_on_in_the_iphone_card_starts_the_hub(cx: &mut TestAppContext) {
     let at = acx.debug_bounds("toggle-phone").expect("the iPhone button is drawn").center();
     acx.simulate_click(at, gpui::Modifiers::none());
     acx.run_until_parked();
+    assert!(acx.debug_bounds("phone-soon").is_some(), "that the iPhone app isn't out yet");
+    // One paired: its iPhone has the app, so nothing says that.
+    let conn = crate::persistence::open().unwrap();
+    learning_skills_net::pairing::schema(&conn).unwrap();
+    learning_skills_net::pairing::add(&conn, "iphone-1", "Test iPhone", "a-made-up-token", false).unwrap();
+    a.update(acx, |_, cx| cx.notify());
+    acx.run_until_parked();
+    assert!(acx.debug_bounds("phone-soon").is_none(), "paired, with the hub off");
     let at = acx.debug_bounds("phone-switch").expect("the card's switch is drawn").center();
     acx.simulate_click(at, gpui::Modifiers::none());
     acx.run_until_parked();
+    assert!(acx.debug_bounds("phone-soon").is_none(), "paired, with the hub on");
     let port = a.read_with(acx, |ws, cx| ws.sh(cx).phone_hub.as_ref().map(|h| h.server.port));
     let port = port.expect("the hub is on");
     assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), "it listens on port {port}");
@@ -883,4 +900,121 @@ fn cancelling_a_pairing_code_is_not_an_expired_code(cx: &mut TestAppContext) {
     assert!(matches!(state(&a, acx), crate::phone::PairState::Code(..)), "a code shows");
     a.update(acx, |ws, cx| ws.cancel_pairing_code(cx));
     assert_eq!(state(&a, acx), crate::phone::PairState::Idle, "back to Pair an iPhone…");
+}
+
+/// With an encrypted hub the page has the QR code, its link to copy, and
+/// the digits still; Done stops all of it.
+#[gpui::test]
+fn pairing_shows_a_qr_code_and_the_digits(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("phone-qr");
+    let (a, acx) = open(cx);
+    acx.run_until_parked();
+    a.update(acx, |ws, cx| {
+        ws.set_phone_hub(true, cx);
+        ws.toggle_phone_panel(cx);
+        // Whatever network the test runs on, or none.
+        ws.pair_phone_at(Some("192.168.0.7".into()), cx);
+    });
+    acx.run_until_parked();
+    assert!(acx.debug_bounds("pair-qr").is_some() && acx.debug_bounds("pair-digits").is_some());
+    let copy = acx.debug_bounds("pair-copy-link").unwrap().center();
+    acx.simulate_click(copy, gpui::Modifiers::none());
+    let copied = acx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    let now = crate::persistence::now() as u64;
+    assert_eq!(learning_skills_net::PairLink::parse(&copied, now).unwrap().host, "192.168.0.7");
+    let done = acx.debug_bounds("pair-done").unwrap().center();
+    acx.simulate_click(done, gpui::Modifiers::none());
+    acx.run_until_parked();
+    assert!(acx.debug_bounds("pair-page").is_none());
+    a.update(acx, |ws, cx| {
+        let h = ws.sh(cx).phone_hub.as_ref().unwrap();
+        assert!(h.server.code().is_none() && h.server.pair_link_left().is_none());
+        // The digits used up: the QR code ends with them.
+        ws.pair_phone_at(Some("192.168.0.7".into()), cx);
+        ws.sh(cx).phone_hub.as_ref().unwrap().server.cancel_code();
+        ws.end_used_code(cx);
+        let h = ws.sh(cx).phone_hub.as_ref().unwrap();
+        assert!(h.qr.is_none() && h.server.pair_link_left().is_none());
+        ws.set_phone_hub(false, cx);
+    });
+}
+
+/// One look (the owner, 2026-12-30): the app opens in Floating page whichever
+/// theme and accent are saved, light or dark as saved, and rewrites none
+/// of the three.
+#[gpui::test]
+fn it_opens_in_floating_page_whatever_theme_is_saved(cx: &mut TestAppContext) {
+    use crate::design::color;
+    use crate::settings::{ACCENT_KEY, THEME_KEY};
+    use crate::theme::{self, Theme};
+    let _look = crate::design::theme_tests::hold_look();
+    let was = theme::dark();
+    for (i, saved) in [None, Some(("paper", "purpleheart")), Some(("ink", "blue")), Some(("studio", "teal")), Some(("default", "purple")), Some(("floating", "none"))].into_iter().enumerate() {
+        let _dir = crate::persistence::TestDir::new("one-look");
+        if let Some((t, a)) = saved {
+            crate::persistence::write_meta(THEME_KEY, t);
+            crate::persistence::write_meta(ACCENT_KEY, a);
+        }
+        let mode = if i % 2 == 0 { "dark" } else { "light" };
+        crate::persistence::write_meta("appearance", mode);
+        theme::set_theme(Theme::Default);
+        let mut own = cx.clone();
+        let _app = open(&mut own);
+        for dark in [false, true] {
+            theme::set_dark(dark);
+            let of = |l: u32, d: u32| gpui::Hsla::from(gpui::rgb(if dark { d } else { l }));
+            assert_eq!((theme::window_surface(), color::background()), (of(0xe9eaed, 0x141517), of(0xffffff, 0x232427)), "{saved:?}");
+            assert_eq!(color::link(), of(0x1f5fc4, 0x8fb8f5), "{saved:?}");
+        }
+        let read = crate::persistence::read_meta;
+        // (A new library is given Paper and Purpleheart at its first start.)
+        let saved = saved.or(Some(("paper", "purpleheart")));
+        assert_eq!((read(THEME_KEY).as_deref(), read(ACCENT_KEY).as_deref()), (saved.map(|s| s.0), saved.map(|s| s.1)), "as it was saved");
+        assert_eq!(read("appearance").as_deref(), Some(mode));
+    }
+    theme::set_theme(Theme::Default);
+    theme::set_dark(was);
+}
+
+/// The path is in the middle of the page, whatever is at its two ends, and
+/// the page keeps 8 free at its right and bottom, and at its left without
+/// the sidebar.
+#[gpui::test]
+fn the_path_is_centred_on_the_page(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("path-centred");
+    let (ws, cx) = open(cx);
+    let window = cx.update(|window, _| window.viewport_size());
+    for (sidebar, agent) in [(true, false), (true, true), (false, false)] {
+        ws.update(cx, |ws, cx| {
+            (ws.sidebar_open, ws.agent_open, ws.subtree_open) = (sidebar, agent, false);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let page = cx.debug_bounds("note-sheet").unwrap();
+        let (back, more) = (cx.debug_bounds("ed-back").unwrap(), cx.debug_bounds("ed-opts").unwrap());
+        assert_eq!(back.left() - page.left(), page.right() - more.right(), "{sidebar} {agent}");
+        let room = ws.read_with(cx, |ws, _| ws.crumb_w.get());
+        assert!((f32::from(page.size.width) - 2. * (12. + 58. + 6.) - room).abs() < 1., "the path's room: {room}");
+        assert_eq!(f32::from(window.height - page.bottom()), 8.);
+        if !agent {
+            assert_eq!(f32::from(window.width - page.right()), 8.);
+        }
+        if !sidebar {
+            assert_eq!(f32::from(page.left()), 8.);
+        }
+    }
+}
+
+/// "Linked from" has each note once, however many of its blocks link here.
+#[test]
+fn a_note_that_links_twice_is_listed_once() {
+    let mut lib = learning_skills_core::Library::new();
+    let to = lib.create_note("Bread", None).unwrap();
+    let from = lib.create_note("Plan", None).unwrap();
+    lib.get_mut(from).unwrap().blocks = learning_skills_core::format::markdown::from_markdown("First [[Bread]].\n\nThen [[Bread]] again.");
+    let shown = super::shown_backlinks(&lib, Some(to));
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].block, lib.get(from).unwrap().blocks[0].id, "its first link");
 }

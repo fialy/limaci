@@ -272,38 +272,6 @@ fn the_option_command_arrows_no_longer_walk_the_sidebar(cx: &mut TestAppContext)
     assert_eq!(current(&ws, cx), Some(t.a), "the parent, not the row above");
 }
 
-/// The first three ⌥⌘ arrows of a launch say what they do now; the
-/// fourth says nothing, and the old ⌃⌘ arrows never do.
-#[gpui::test]
-fn the_new_arrows_say_so_three_times_then_no_more(cx: &mut TestAppContext) {
-    let (_dir, ws, t, cx) = open(cx, "tree-arrows-notice");
-    cx.update(|_, cx| crate::moved_keys::init(cx));
-    go(&ws, t.a2, cx);
-    let forget = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.update(cx, |ws, cx| ws.editor.update(cx, |ed, _| ed.notice = None));
-    let says = "\u{2325}\u{2318} arrows move through the note tree now.".to_string();
-    for (n, (pressed, at, said)) in [
-        ("ctrl-cmd-right", t.a3, false),
-        ("cmd-alt-left", t.a2, true),
-        ("cmd-alt-right", t.a3, true),
-        ("ctrl-cmd-left", t.a2, false),
-        ("cmd-alt-down", t.a2a, true),
-        ("cmd-alt-up", t.a2, false),
-        ("cmd-alt-right", t.a3, false),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        forget(&ws, cx);
-        keys(pressed, cx);
-        assert_eq!(current(&ws, cx), Some(at), "press {}: {pressed} still moves", n + 1);
-        assert_eq!(notice(&ws, cx), said.then(|| says.clone()), "press {}: {pressed}", n + 1);
-    }
-    // Its own count: Back's key still says its piece.
-    forget(&ws, cx);
-    keys("cmd-[", cx);
-    assert!(notice(&ws, cx).is_some_and(|n| n.contains("is Back now")), "{:?}", notice(&ws, cx));
-}
-
 /// The Shortcuts page: one "Note tree" group with the ⌥⌘ arrows (and the
 /// older ⌃⌘ ones beside them), ␣zk ␣zj and Vim's ]n [n ]N [N.
 #[gpui::test]

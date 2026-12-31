@@ -98,7 +98,7 @@ impl State {
     }
 }
 
-fn has_chats(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+pub(crate) fn has_chats(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('chats', 'chat_lines')", [], |r| r.get::<_, i64>(0)).map(|n| n == 2)
 }
 

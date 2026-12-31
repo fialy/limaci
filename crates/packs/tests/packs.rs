@@ -5,7 +5,7 @@
 use learning_skills_core::format::markdown::from_markdown;
 use learning_skills_core::links::{NoteLink, doc_links};
 use learning_skills_core::{Block, BlockId, BlockKind, DocId, Library, Marks, RichText, Table, TableCell};
-use learning_skills_packs::{FindingKind, Meta, Origin, Pack, PackError, SvgCheck, SvgProblem, build, import, scan};
+use learning_skills_packs::{FindingKind, HIDDEN_LINK, Hidden, Meta, Origin, Pack, PackError, SvgCheck, SvgProblem, build, build_hiding, import, scan, shown_title_hiding};
 
 /// A reader that takes every SVG (these tests' drawings are their own).
 struct TakeAll;
@@ -232,15 +232,18 @@ fn a_pack_round_trips_into_a_copy() {
     // Code is kept as it was.
     assert!(root.iter().any(|t| t == "let x = [[not a link]];"));
 
-    // Pictures: the local one copied by hash, the web one kept, the path
-    // on the author's Mac left out.
+    // Pictures: the local one copied by hash, the web one an ordinary
+    // link, the path on the author's Mac left out.
     assert_eq!(got.pictures.len(), 1);
     assert_eq!(std::fs::read(assets.join(&got.pictures[0])).unwrap(), a.pic);
     let srcs: Vec<String> = lib.get(got.root).unwrap().blocks.iter().filter_map(|b| match &b.kind {
         BlockKind::Image { src, .. } => Some(src.clone()),
         _ => None,
     }).collect();
-    assert_eq!(srcs, [got.pictures[0].clone(), "https://example.org/pie.png".to_string()]);
+    assert_eq!(srcs, [got.pictures[0].clone()]);
+    let web = lib.get(got.root).unwrap().blocks.iter().find(|b| b.text.text == "https://example.org/pie.png").expect("its address");
+    assert_eq!(web.kind, BlockKind::Text);
+    assert!(web.text.spans().all(|(_, m)| m.link.as_deref() == Some("https://example.org/pie.png")));
     assert!(!lib.get(got.root).unwrap().blocks.iter().any(|b| matches!(b.kind, BlockKind::Audio { .. } | BlockKind::File { .. })));
 
     // New random ids, all different, none of the author's.
@@ -718,4 +721,584 @@ fn a_refusal_quotes_the_packs_own_words() {
         assert!(!e.contains('\u{202E}') && !e.contains('\n'), "{what}: {e:?}");
         assert!(e.contains("\\u{202e}"), "{what}: still says which: {e:?}");
     }
+}
+
+// ---- links out to hidden notes (locked from AI) ----
+
+/// "Fractions" (the pack) links to "Exam answers", outside it, in every
+/// way a link can be written. Its older titles still show in some.
+fn hiding(name: &str, blocks: impl Fn(&str) -> Vec<Block>) -> (Author, DocId) {
+    let mut a = author(name);
+    let secret = a.lib.create_note("Exam answers", None).unwrap();
+    let slug = a.lib.slug(secret).unwrap().to_string();
+    let root = a.root;
+    a.lib.get_mut(root).unwrap().blocks = blocks(&slug);
+    (a, secret)
+}
+
+/// Everything readable in the zip: each file's name and text.
+fn all_text(pack: &Pack) -> String {
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(pack.to_zip().unwrap())).unwrap();
+    let mut out = String::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut bytes).unwrap();
+        out.push_str(f.name());
+        out.push('\n');
+        out.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    out
+}
+
+fn hide(ids: &[DocId]) -> Hidden {
+    Hidden { notes: ids.iter().copied().collect(), ..Default::default() }
+}
+
+fn every_link(slug: &str) -> Vec<Block> {
+    let mut table = Table::default();
+    let mut cell = RichText::default();
+    cell.push("see ", Marks::default());
+    cell.push("Exam answers", Marks { link: Some(NoteLink::note(slug).url()), ..Default::default() });
+    let typed = RichText::plain("or [[Exam answers|the key]]");
+    let cells = [RichText::plain("a"), RichText::plain("b"), cell, typed];
+    let mut cells = cells.into_iter().enumerate().map(|(i, text)| TableCell { text, id: BlockId(20 + i as u64) });
+    table.rows = vec![cells.by_ref().take(2).collect(), cells.collect()];
+    table.col_aligns = vec![Default::default(); 2];
+    let mut quote = kind(BlockKind::Quote);
+    quote.children = vec![link("Inside ", slug, "Exam answers", ".")];
+    let heading = NoteLink { heading: Some("Paper two".into()), ..NoteLink::note(slug) };
+    let mut to_heading = text("");
+    to_heading.text = RichText::default();
+    to_heading.text.push("Exam answers \u{203A} Paper two", Marks { link: Some(heading.url()), ..Default::default() });
+    vec![
+        link("Now ", slug, "Exam answers", "."),
+        link("Before ", slug, "Stolen paper", "."),
+        link("Alias ", slug, "cheat sheet", "."),
+        link("Slug ", slug, slug, "."),
+        text(&format!("Typed [[{slug}]] and [[{slug}|cheat sheet]].")),
+        text("Typed [[Exam answers]], [[exam ANSWERS|cheat sheet]], ![[Exam answers#Paper two]] and [[[Exam answers]]]."),
+        kind(BlockKind::Table(table)),
+        quote,
+        to_heading,
+        kind(BlockKind::Image { src: "https://example.org/x.png".into(), alt: Some("from [[Exam answers]]".into()), width: None }),
+    ]
+}
+
+/// A link out to a hidden note: no title, older title, alias or slug of
+/// it is anywhere in the zip or in what was left out.
+#[test]
+fn a_link_out_to_a_hidden_note_shows_nothing_of_it() {
+    let (mut a, secret) = hiding("hidden", every_link);
+    a.lib.get_mut(a.halves).unwrap().title = RichText::plain("Halves of [[Exam answers]]");
+    let slug = a.lib.slug(secret).unwrap().to_string();
+    let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[secret])).unwrap();
+    let all = all_text(&built.pack).to_lowercase();
+    let left = format!("{:?}", built.left_out).to_lowercase();
+    for private in ["exam answers", "stolen paper", "cheat sheet", "the key", "paper two", &slug] {
+        assert!(!all.contains(private), "{private} is in the pack:\n{all}");
+        assert!(!left.contains(private), "{private} is in what was left out: {left}");
+    }
+    let root = &built.pack.notes[0];
+    assert!(root.contains("Now a linked note.") && root.contains("Before a linked note.") && root.contains("Slug a linked note."), "{root}");
+    assert!(root.contains("Typed a linked note and a linked note."), "{root}");
+    assert!(root.contains("see a linked note") && root.contains("or a linked note"), "the table: {root}");
+    assert!(root.contains("Inside a linked note."), "{root}");
+    assert_eq!(built.pack.manifest.notes[1].title, "Halves of a linked note");
+    assert_eq!(built.left_out[0].hidden, [secret], "once, though linked many times");
+    assert!(built.left_out[0].links_out.iter().all(|l| l == HIDDEN_LINK));
+}
+
+/// The same pack with nothing hidden: as before, with the links' text.
+#[test]
+fn nothing_hidden_builds_the_pack_as_before() {
+    let (a, _) = hiding("hidden-none", every_link);
+    let plain = build(&a.lib, a.root, &a.assets, meta()).unwrap();
+    let none = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[])).unwrap();
+    assert_eq!(plain.pack, none.pack);
+    assert_eq!(plain.left_out, none.left_out);
+    assert!(plain.pack.notes[0].contains("Now Exam answers.") && plain.pack.notes[0].contains("Before Stolen paper."), "{}", plain.pack.notes[0]);
+    assert!(plain.left_out[0].hidden.is_empty());
+}
+
+/// One link over several formatted runs is one "a linked note"; the
+/// spaces at its ends stay. `[[…]]` typed with bold inside, too.
+#[test]
+fn a_hidden_link_in_several_runs_shows_the_words_once() {
+    let (a, secret) = hiding("hidden-runs", |slug| {
+        let url = Some(NoteLink::note(slug).url());
+        let mut b = text("");
+        b.text = RichText::default();
+        b.text.push("See", Marks::default());
+        b.text.push(" Exam ", Marks { link: url.clone(), ..Default::default() });
+        b.text.push("ans", Marks { link: url.clone(), bold: true, ..Default::default() });
+        b.text.push("wers ", Marks { link: url, italic: true, ..Default::default() });
+        b.text.push("first.", Marks::default());
+        let mut typed = text("");
+        typed.text = RichText::default();
+        typed.text.push("Or [[Exam ", Marks::default());
+        typed.text.push("answers", Marks { bold: true, ..Default::default() });
+        typed.text.push("]] then.", Marks::default());
+        vec![b, typed]
+    });
+    let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[secret])).unwrap();
+    let root = &built.pack.notes[0];
+    assert!(root.contains("See a linked note first."), "{root}");
+    assert!(root.contains("Or a linked note then."), "{root}");
+    assert!(!root.contains("answers") && !root.contains("Exam"), "{root}");
+    assert_eq!(built.left_out[0].links_out, [HIDDEN_LINK, HIDDEN_LINK]);
+}
+
+/// Code stays as it was written: `[[…]]` in it is no link.
+#[test]
+fn code_is_left_as_it_is_with_a_hidden_note() {
+    let (a, secret) = hiding("hidden-code", |_| {
+        let mut code = kind(BlockKind::Code { lang: None });
+        code.text = RichText::plain("a[[Exam answers]]");
+        vec![code]
+    });
+    let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[secret])).unwrap();
+    assert!(built.pack.notes[0].contains("a[[Exam answers]]"));
+    assert!(built.left_out.is_empty());
+}
+
+/// A hidden note inside the pack is linked as before.
+#[test]
+fn a_link_to_a_hidden_note_in_the_pack_stays() {
+    let a = author("hidden-inside");
+    let plain = build(&a.lib, a.root, &a.assets, meta()).unwrap();
+    let inside = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[a.halves, a.quarters])).unwrap();
+    assert_eq!(plain.pack, inside.pack);
+    assert!(inside.left_out.iter().all(|l| l.hidden.is_empty()));
+}
+
+/// Two notes outside share a title and one is hidden: `[[Title]]` may
+/// mean it, so it's hidden.
+#[test]
+fn a_typed_title_shared_with_a_hidden_note_is_hidden() {
+    let (mut a, secret) = hiding("hidden-shared", |_| vec![text("See [[Exam answers]].")]);
+    a.lib.create_note("Exam answers", None).unwrap();
+    let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[secret])).unwrap();
+    assert!(built.pack.notes[0].contains("See a linked note."), "{}", built.pack.notes[0]);
+}
+
+/// A hidden note that was deleted: the links to it still show its words
+/// in the library, never in the pack. It isn't named as one to ask about.
+#[test]
+fn a_link_to_a_hidden_note_thats_gone_shows_nothing_of_it() {
+    let (mut a, secret) = hiding("hidden-gone", every_link);
+    let slug = a.lib.slug(secret).unwrap().to_string();
+    a.lib.remove(secret);
+    let mut gone = Hidden::default();
+    gone.add_gone(&slug, "Exam answers");
+    let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &gone).unwrap();
+    let all = all_text(&built.pack).to_lowercase();
+    for private in ["exam answers", "stolen paper", "cheat sheet", "the key", "paper two", &slug] {
+        assert!(!all.contains(private), "{private} is in the pack:\n{all}");
+    }
+    assert!(built.left_out[0].hidden.is_empty());
+    assert!(built.left_out[0].links_out.iter().all(|l| l == HIDDEN_LINK));
+    // A note here now with that title is the one `[[Title]]` reaches.
+    a.lib.create_note("Exam answers", None).unwrap();
+    let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &gone).unwrap();
+    assert!(built.pack.notes[0].contains("Typed Exam answers, "), "{}", built.pack.notes[0]);
+    assert!(built.pack.notes[0].contains("Before a linked note."), "the old slug still hides");
+}
+
+/// Another note's title can name a hidden one, and a link to that note
+/// shows its title: inside the pack or out of it, by slug, by title or as
+/// the link was made.
+#[test]
+fn a_linked_notes_title_doesnt_show_the_hidden_note_it_names() {
+    let (mut a, secret) = hiding("hidden-in-titles", |_| vec![]);
+    let review = a.lib.create_note("Review of [[Exam answers]]", None).unwrap();
+    let slugs = [review, a.halves].map(|id| a.lib.slug(id).unwrap().to_string());
+    a.lib.get_mut(a.halves).unwrap().title = RichText::plain("Halves of [[Exam answers]]");
+    let mut blocks = Vec::new();
+    for (slug, title) in slugs.iter().zip(["Review of Exam answers", "Halves of Exam answers"]) {
+        blocks.extend([
+            text(&format!("Typed [[{slug}]], [[{title}]] and [[{slug}|{title}]].")),
+            link("Marked ", slug, slug, "."),
+            link("Made as ", slug, title, "."),
+            link("Heading ", slug, &format!("{title} \u{203A} Paper"), "."),
+        ]);
+    }
+    a.lib.get_mut(a.root).unwrap().blocks = blocks;
+    let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[secret])).unwrap();
+    let all = format!("{}{:?}", all_text(&built.pack), built.left_out);
+    assert!(!all.contains("Exam answers"), "{all}");
+    assert!(built.pack.notes[0].contains("Made as Review of a linked note."), "{}", built.pack.notes[0]);
+    assert!(built.pack.notes[0].contains("Heading Review of a linked note \u{203A} Paper."), "{}", built.pack.notes[0]);
+    assert!(built.pack.notes[0].contains("|Halves of a linked note]]"), "still a link: {}", built.pack.notes[0]);
+    assert_eq!(built.left_out[0].hidden, [secret], "asked about");
+    // The title the publish sheet starts from.
+    a.lib.get_mut(a.root).unwrap().title = RichText::plain("Revision for [[Exam answers]]");
+    assert_eq!(shown_title_hiding(&a.lib, a.root, &hide(&[secret])), "Revision for a linked note");
+    assert_eq!(shown_title_hiding(&a.lib, a.root, &hide(&[])), "Revision for Exam answers");
+}
+
+/// A hidden title typed as it's written, with characters Markdown or a
+/// link reads as something else.
+#[test]
+fn a_hidden_title_with_marks_in_it_is_hidden_as_typed() {
+    for title in ["unit_3_answers", "Q#1 answers", "Exam | answers", "Exam [v2]", "[Draft] Exam", "[Draft]", "[Draft] Exam [v2]", "*Exam* answers"] {
+        for gone in [false, true] {
+            let (mut a, secret) = hiding("hidden-odd-title", |_| vec![]);
+            a.lib.get_mut(secret).unwrap().title = RichText::plain(title);
+            a.lib.get_mut(a.root).unwrap().blocks = vec![text(&format!("See [[{title}]], [[{title}|key]] and [[{title}#Part]].")), text("Stays [[Halves]] [x]].")];
+            let mut h = hide(&[secret]);
+            if gone {
+                h = Hidden::default();
+                h.add_gone("no-such-slug", title);
+                a.lib.remove(secret);
+            }
+            let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &h).unwrap();
+            let first = built.pack.notes[0].lines().next().unwrap().to_string();
+            assert_eq!(first, "See a linked note, a linked note and a linked note.", "{title}, gone: {gone}");
+            assert!(built.pack.notes[0].contains("Halves]]"), "{}", built.pack.notes[0]);
+        }
+    }
+}
+
+/// A heading or a block that names a hidden note reads "a linked note",
+/// and so do the links to it: in their words and in where they go.
+#[test]
+fn a_link_to_a_heading_that_names_a_hidden_note_doesnt_show_it() {
+    for inside in [true, false] {
+        let (mut a, secret) = hiding(&format!("hidden-in-heading-{inside}"), |_| vec![]);
+        let slug = a.lib.slug(secret).unwrap().to_string();
+        let to = if inside { a.halves } else { a.outside };
+        let name = if inside { "Halves" } else { "Outside" };
+        let about = |anchor: Option<&str>, k: BlockKind| {
+            let mut b = link("About ", &slug, "Exam answers", " here");
+            b.kind = k;
+            b.anchor = anchor.map(str::to_string);
+            b
+        };
+        a.lib.get_mut(to).unwrap().blocks = vec![about(None, BlockKind::Heading { level: 2 }), about(Some("ab12cd"), BlockKind::Text)];
+        let there = a.lib.slug(to).unwrap().to_string();
+        let marked = |shown: &str, to: NoteLink| {
+            let mut b = text("");
+            b.text = RichText::default();
+            b.text.push(shown, Marks { link: Some(to.url()), ..Default::default() });
+            b
+        };
+        let heading = |note: &str| NoteLink { heading: Some("About Exam answers here".into()), ..NoteLink::note(note) };
+        let block = NoteLink { anchor: Some("ab12cd".into()), ..NoteLink::note(&there) };
+        a.lib.get_mut(a.root).unwrap().blocks = vec![
+            about(None, BlockKind::Heading { level: 2 }),
+            marked(&format!("{name} \u{203A} About Exam answers here"), heading(&there)),
+            marked("my own words", heading(&there)),
+            marked("About Exam answers here", block.clone()),
+            marked("About", block),
+            marked("About Exam answers here", heading("")),
+            text(&format!("Typed [[{name}#About Exam answers here]], [[{there}#about exam answers here|the part]] and [[#About Exam answers here]].")),
+            text("Embedded ![[Halves#About Exam answers here]]."),
+        ];
+        let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[secret])).unwrap();
+        let all = format!("{}{:?}", all_text(&built.pack), built.left_out).to_lowercase();
+        let body = &built.pack.notes[0];
+        if inside {
+            assert!(!all.contains("exam answers"), "{all}");
+            assert!(body.contains("#About a linked note here|Halves \u{203A} About a linked note here]]"), "still a link to it: {body}");
+        } else {
+            assert!(!body.contains("xam answers"), "{body}");
+            assert!(body.contains("Outside \u{203A} About a linked note here"), "{body}");
+        }
+        assert!(body.contains("my own words") && body.contains("the part"), "{body}");
+        assert_eq!(built.left_out[0].hidden, [secret], "asked about");
+        // Nothing hidden: every link as it was.
+        let open = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[])).unwrap();
+        assert!(open.pack.notes[0].contains(&format!("{name} \u{203A} About Exam answers here")), "{}", open.pack.notes[0]);
+    }
+}
+
+/// The words a link copied from a heading or a block stay as they were
+/// when that one is edited, moved or deleted: the hidden title in them
+/// doesn't go out either. Ordinary words there do.
+#[test]
+fn a_link_with_old_words_doesnt_show_a_hidden_note_in_them() {
+    for gone in [false, true] {
+        let (mut a, secret) = hiding(&format!("hidden-stale-{gone}"), |_| vec![]);
+        let slug = a.lib.slug(secret).unwrap().to_string();
+        let there = a.lib.slug(a.halves).unwrap().to_string();
+        let mut edited = link("Page 2 of ", &slug, "Exam answers", " now");
+        edited.anchor = Some("ab12cd".into());
+        let mut heading = text("Exam answerset");
+        heading.kind = BlockKind::Heading { level: 2 };
+        a.lib.get_mut(a.halves).unwrap().blocks = vec![edited, heading];
+        let marked = |shown: &str, to: NoteLink| {
+            let mut b = text("");
+            b.text = RichText::default();
+            b.text.push(shown, Marks { link: Some(to.url()), ..Default::default() });
+            b
+        };
+        let to_heading = |h: &str| NoteLink { heading: Some(h.into()), ..NoteLink::note(&there) };
+        let to_block = |anchor: &str| NoteLink { anchor: Some(anchor.into()), ..NoteLink::note(&there) };
+        let mut picture = kind(BlockKind::Image { src: "https://example.org/a.png".into(), alt: Some("As in [[Halves#Before the exam answers]]".into()), width: None });
+        picture.text = RichText::default();
+        a.lib.get_mut(a.root).unwrap().blocks = vec![
+            marked("Halves \u{203A} About EXAM answers", to_heading("About EXAM answers")),
+            marked("About Exam answers here", to_block("ab12cd")),
+            marked("The Exam answers, moved", to_block("ffffff")),
+            text("Typed [[#Old Exam answers]] and ![[Halves#Old Exam answers|key]]."),
+            marked("Halves \u{203A} Exam answerset", to_heading("Exam answerset")),
+            marked("Halves of Exam answers \u{203A} Exam answerset", to_heading("Exam answerset")),
+            picture,
+        ];
+        let mut h = hide(&[secret]);
+        if gone {
+            h = Hidden::default();
+            h.add_gone(&slug, "Exam answers");
+            a.lib.remove(secret);
+        }
+        let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &h).unwrap();
+        let body = &built.pack.notes[0];
+        let all = all_text(&built.pack).to_lowercase().replace("exam answerset", "");
+        assert!(!all.contains("exam answers"), "gone {gone}: {all}");
+        assert!(body.contains("#About a linked note|Halves \u{203A} About a linked note]]"), "{body}");
+        assert!(body.contains("The a linked note, moved"), "{body}");
+        assert!(body.contains("#Exam answerset|Halves \u{203A} Exam answerset]]"), "another word is left alone: {body}");
+    }
+}
+
+/// A title with a `|` or brackets in it, inside a typed link to a heading.
+#[test]
+fn an_odd_hidden_title_in_a_typed_heading_link_is_hidden() {
+    for title in ["Exam | answers", "[Draft] answers", "[Draft]"] {
+        let (mut a, secret) = hiding("hidden-odd-heading", |_| vec![]);
+        a.lib.get_mut(secret).unwrap().title = RichText::plain(title);
+        a.lib.get_mut(a.root).unwrap().blocks = vec![text(&format!("See [[Halves#About {title} here]], [[Halves#About {title}]], not [[Halves#A | B]]."))];
+        let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[secret])).unwrap();
+        for word in ["Exam", "answers", "Draft"] {
+            assert!(!built.pack.notes[0].contains(word), "{title}: {}", built.pack.notes[0]);
+        }
+        assert!(built.pack.notes[0].contains("#A|B]]"), "{}", built.pack.notes[0]);
+    }
+}
+
+/// A preview cut off in the middle of a hidden title, its block edited or
+/// gone since, doesn't show the title's start. Other words there stay.
+#[test]
+fn a_preview_cut_inside_a_hidden_title_doesnt_show_its_start() {
+    for gone in [false, true] {
+        let (mut a, secret) = hiding(&format!("hidden-cut-{gone}"), |_| vec![]);
+        let slug = a.lib.slug(secret).unwrap().to_string();
+        let there = a.lib.slug(a.halves).unwrap().to_string();
+        a.lib.get_mut(secret).unwrap().title = RichText::plain("Exam answers: unforgettably");
+        let cut = |shown: &str| {
+            let mut b = text("");
+            b.text = RichText::default();
+            let to = NoteLink { anchor: Some("ffffff".into()), ..NoteLink::note(&there) };
+            b.text.push(shown, Marks { link: Some(to.url()), ..Default::default() });
+            b
+        };
+        a.lib.get_mut(a.root).unwrap().blocks = vec![
+            cut("Page 2 of Exam answers\u{2026}"),
+            cut("Page 3 of EXAM\u{2026}"),
+            cut("Page 4 of exam answers: unforg\u{2026}"),
+            text("Typed [[Halves#^ffffff|Page 5 of Exam\u{2026}]]."),
+            cut("Page 6 of the exa\u{2026}"),
+            cut("Page 7 of examples\u{2026}"),
+            cut("Page 8 of Exam"),
+            // "Exam" is hidden as well, and "The A levels".
+            cut("Page 9 of Exam answ\u{2026}"),
+            cut("Exam, page 10 of the\u{2026}"),
+        ];
+        let short = a.lib.create_note("Exam", None).unwrap();
+        let levels = a.lib.create_note("The A levels", None).unwrap();
+        let mut h = hide(&[secret, short, levels]);
+        if gone {
+            h = hide(&[short, levels]);
+            h.add_gone(&slug, "Exam answers: unforgettably");
+            a.lib.remove(secret);
+        }
+        let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &h).unwrap();
+        let body = &built.pack.notes[0];
+        for page in [2, 3, 4, 5, 9] {
+            assert!(body.contains(&format!("Page {page} of a linked note\u{2026}")), "{page}: {body}");
+        }
+        assert!(body.contains("Page 6 of the exa\u{2026}") && body.contains("Page 7 of examples\u{2026}") && body.contains("Page 8 of a linked note]]"), "other words stay: {body}");
+        assert!(body.contains("a linked note, page 10 of the\u{2026}"), "{body}");
+        assert_eq!(built.left_out[0].hidden.contains(&secret), !gone);
+        assert!(!built.left_out[0].hidden.contains(&levels));
+        assert_eq!(built.left_out[0].gone, if gone { vec!["Exam answers: unforgettably".to_string()] } else { vec![] });
+    }
+}
+
+/// A hidden title with a `|`, typed escaped in a table (`\|`).
+#[test]
+fn a_hidden_title_with_a_bar_typed_in_a_table_is_hidden() {
+    let (mut a, secret) = hiding("hidden-bar-table", |_| vec![]);
+    a.lib.get_mut(secret).unwrap().title = RichText::plain("Exam | answers");
+    let cells = [r"[[Exam \| answers]]", r"![[Exam \| answers\|the key]]", r"[[Exam | answers]]", r"[[Halves#About Exam \| answers here]]", r"[[Halves\|my words]]", "b"];
+    let mut cells = cells.into_iter().enumerate().map(|(i, s)| TableCell { text: RichText::plain(s), id: BlockId(20 + i as u64) });
+    let rows = vec![cells.by_ref().take(3).collect(), cells.collect()];
+    let table = Table { rows, col_aligns: vec![Default::default(); 3], ..Default::default() };
+    a.lib.get_mut(a.root).unwrap().blocks = vec![kind(BlockKind::Table(table))];
+    let built = build_hiding(&a.lib, a.root, &a.assets, meta(), &hide(&[secret])).unwrap();
+    let body = &built.pack.notes[0];
+    for word in ["Exam", "answers", "the key"] {
+        assert!(!body.contains(word), "{word}: {body}");
+    }
+    assert!(body.contains("my words"), "{body}");
+    assert_eq!(built.left_out[0].hidden, [secret]);
+}
+
+/// `good` with `md` as its second note's text.
+fn with_note(good: &Pack, md: &str) -> Pack {
+    let mut p = good.clone();
+    p.notes[1] = md.into();
+    p.seal();
+    p
+}
+
+/// A picture the pack doesn't hold would be loaded from elsewhere when the
+/// note is opened: refused, however it's written, when the zip is read
+/// (the server too) and at import, and nothing is written.
+#[test]
+fn a_pack_showing_a_picture_from_elsewhere_is_refused() {
+    let a = author("elsewhere");
+    let good = build(&a.lib, a.root, &a.assets, meta()).unwrap().pack;
+    for md in [
+        "![](https://example.org/x.png)",
+        "![a pie](HTTP://example.org/x)",
+        "![a](<https://example.org/x y.png>)",
+        "![a](https://example.org/x.png \"a title\")",
+        "Before.\n\n   ![a](https://example.org/x.png)  \n\nAfter.",
+        "![[https://example.org/x.png]]",
+        "![[https://example.org/x.png|300]]",
+        "![a](//example.org/x.png)",
+        "![a](data:image/png;base64,AAAA.png)",
+        "![a](https://example.org/x.svg)",
+        "![a](https://example.org/draw?as=svg)",
+        "![a](data:image/svg+xml;base64,PHN2Zy8+.svg)",
+        "![a](file:///Users/sam/x.svg)",
+        "![a](ftp://example.org/x.png)",
+        "![a](/Users/sam/x.png)",
+        "![a](pictures/0123456789abcdef0123456789abcdef.png)",
+        "![a](pictures/../x.png)",
+        // Entities: a picture all the same once read.
+        "!&#91;a&#93;(https://example.org/x.png)",
+        "- An item\n\n  ![a](https://example.org/x.png)",
+    ] {
+        let p = with_note(&good, md);
+        assert!(matches!(Pack::from_zip(&zip_of(&p), &TakeAll), Err(PackError::Invalid(e)) if e.contains("isn't in the pack")), "{md}: the zip was taken");
+        let (mut lib, assets, _, _) = downloader("elsewhere-d");
+        let n = lib.len();
+        assert!(import(&mut lib, &p, None, &assets, DAY, None).is_err(), "{md}: imported");
+        untouched(&lib, n, &assets);
+    }
+}
+
+/// What reads as words shows no picture: these are taken, and once
+/// imported no block shows a picture.
+#[test]
+fn an_address_that_shows_no_picture_is_only_text() {
+    let a = author("only-text");
+    let good = build(&a.lib, a.root, &a.assets, meta()).unwrap().pack;
+    for md in [
+        "[a pie](https://example.org/x.png)",
+        "&#33;[a](https://example.org/x.png)",
+        "<https://example.org/x.png>",
+        "`![a](https://example.org/x.png)`",
+        "```\n![a](https://example.org/x.png)\n```",
+        "\\![a](https://example.org/x.png)",
+        "\\<!-- a -->\\\n![a](https://example.org/x.png)",
+        "\\<!-- a -->\\\n![[x.png]]",
+        "In a line ![a](https://example.org/x.png) of text.",
+        "[[elsewhere|!\\[a\\](https://example.org/x.png)]]",
+        "[[elsewhere|![a](https://example.org/x.png)]]",
+        "![a][ref]\n\n[ref]: https://example.org/x.png",
+        "![ref]\n\n[ref]: https://example.org/x.png",
+        "# ![a](https://example.org/x.png)",
+        "> ![a](https://example.org/x.png)",
+        "> [!NOTE]\n> ![a](https://example.org/x.png)",
+        "- ![a](https://example.org/x.png)",
+        "| a |\n|---|\n| ![a](https://example.org/x.png) |",
+        "<img src=\"https://example.org/x.png\">",
+        "<picture><source srcset=\"https://example.org/x.png\"></picture>",
+        "<video src=\"https://example.org/x.mp4\"></video>",
+        "<iframe src=\"https://example.org/\"></iframe>",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    ] {
+        let p = with_note(&good, md);
+        let pack = Pack::from_zip(&zip_of(&p), &TakeAll).unwrap_or_else(|e| panic!("{md}: {e}"));
+        let (mut lib, assets, _, _) = downloader("only-text-d");
+        let got = import(&mut lib, &pack, None, &assets, DAY, None).unwrap();
+        let blocks = &lib.get(got.notes[1]).unwrap().blocks;
+        assert!(!blocks.is_empty() && blocks.iter().all(|b| b.children.is_empty() && !matches!(b.kind, BlockKind::Image { .. })), "{md}: {blocks:?}");
+        // Read again from what it's written as (an edit on another device
+        // does that): still no picture.
+        let doc = learning_skills_core::Document { blocks: blocks.clone(), ..Default::default() };
+        let again = from_markdown(&learning_skills_core::format::markdown::to_markdown(&doc));
+        assert!(!again.iter().any(|b| matches!(b.kind, BlockKind::Image { .. })), "{md}: a picture on the way back: {again:?}");
+    }
+}
+
+/// Built from notes whose words look like pictures, a pack is one its
+/// readers take; the author's own notes stay as they are.
+#[test]
+fn a_web_picture_goes_out_as_a_link_wherever_it_is() {
+    let mut a = author("as-links");
+    let pic = |alt: Option<&str>| kind(BlockKind::Image { src: "https://example.org/a_b (1).png".into(), alt: alt.map(str::to_string), width: Some(200.) });
+    let mut quote = kind(BlockKind::Quote);
+    quote.children = vec![pic(Some("in a quote"))];
+    let mut exclaimed = text("");
+    exclaimed.text = RichText::plain("!");
+    exclaimed.text.push("a link", Marks { link: Some("https://example.org/typed.png".into()), ..Default::default() });
+    let mut underlined = text("");
+    underlined.text = RichText::default();
+    underlined.text.push("![underlined](https://example.org/typed.png)", Marks { underline: true, ..Default::default() });
+    let mut callout = kind(BlockKind::Callout);
+    callout.text = RichText::plain("![typed](https://example.org/typed.png)");
+    a.lib.get_mut(a.halves).unwrap().blocks = vec![pic(Some("two *halves*")), pic(None), quote, callout, text("![typed](https://example.org/typed.png)"), text("![[typed.png]]"), text("<!-- a -->\n![under a comment](https://example.org/typed.png)"), exclaimed, underlined];
+    let before = a.lib.get(a.halves).unwrap().blocks.clone();
+    let built = build(&a.lib, a.root, &a.assets, meta()).unwrap();
+    assert_eq!(a.lib.get(a.halves).unwrap().blocks, before, "the author's note");
+    let lost = built.left_out.iter().find(|l| l.key == "p2").unwrap();
+    assert_eq!(lost.web_pictures[..3], ["https://example.org/a_b (1).png"; 3]);
+    assert!(lost.web_pictures[3..].iter().all(|u| u == "https://example.org/typed.png"), "{:?}", lost.web_pictures);
+
+    let pack = Pack::from_zip(&zip_of(&built.pack), &TakeAll).unwrap();
+    let (mut lib, assets, _, _) = downloader("as-links-d");
+    let got = import(&mut lib, &pack, None, &assets, DAY, None).unwrap();
+    let blocks = &lib.get(got.notes[1]).unwrap().blocks;
+    assert!(!blocks.iter().any(|b| matches!(b.kind, BlockKind::Image { .. })), "{blocks:?}");
+    assert_eq!(blocks[0].text.text, "two *halves*: https://example.org/a_b (1).png");
+    assert_eq!(blocks[0].text.spans().last().unwrap().1.link.as_deref(), Some("https://example.org/a_b (1).png"));
+}
+
+/// Notes made to be slow, or to come out far bigger than they are, are
+/// refused in seconds; a long real one is read.
+#[test]
+fn a_note_made_to_be_slow_is_refused_in_time() {
+    let a = author("slow");
+    let good = build(&a.lib, a.root, &a.assets, meta()).unwrap().pack;
+    let most = learning_skills_packs::MAX_NOTE_BYTES as usize - 100;
+    let fill = |s: &str| format!("!\n\n{}", s.repeat(most / s.len()));
+    for (what, md) in [
+        ("lone brackets", fill("[[\n")),
+        ("many links", fill("[[p1]] ")),
+        ("highlights in one line", fill("==a==")),
+        ("code and links", fill("`a` [[b]] ")),
+        ("backslashes", fill("\\")),
+        ("a list in a quote, very deep", format!("!\n\n> {}a", "- ".repeat(most / 2 - 2))),
+        // The parser looks at every open list again for every empty line.
+        ("deep lists, then empty lines in code", format!("{}```\n{}!", "- ".repeat(most / 4), "\n".repeat(most / 2 - 10))),
+        ("the same, after another kind of line end, and no picture in sight", format!("a\r\r{}```\n{}", "- ".repeat(most / 4), "\n".repeat(most / 2 - 10))),
+        ("deep quotes, then lines", format!("{}a!\n{}", "> ".repeat(most / 4), "a\n".repeat(most / 4 - 10))),
+        ("a long address, many words", format!("!\n\n[{}](https://example.org/{})", "*a*b".repeat(most / 8), "x".repeat(most / 2))),
+    ] {
+        let p = with_note(&good, &md);
+        let t = std::time::Instant::now();
+        let got = p.check();
+        assert!(t.elapsed() < std::time::Duration::from_secs(30), "{what}: {:?}", t.elapsed());
+        assert!(matches!(&got, Ok(()) | Err(PackError::Invalid(_))), "{what}: {got:?}");
+    }
+    let p = with_note(&good, &"A line of a long note, with **bold** in it!\n\n".repeat(5_000));
+    p.check().unwrap();
+    // Nested as deep as people do, with long digits, rules and indents.
+    let deep: String = (0..60).map(|i| format!("{}- item {i}!\n", "  ".repeat(i))).collect();
+    with_note(&good, &format!("{deep}\n\n{}\n\n{}\n\n{}\n\n```\n{}x\n```", "3141592653".repeat(200), "-".repeat(900), "* ".repeat(40), " ".repeat(900))).check().unwrap();
 }

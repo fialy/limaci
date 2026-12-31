@@ -19,6 +19,7 @@ pub(crate) fn asks(ev: &MouseDownEvent) -> bool {
 pub(crate) fn open_row(ws: &mut Workspace, row: RowKey, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Workspace>) {
     // From a row of the history: it gives way.
     ws.ai_header.history = None;
+    ws.menu_of(row, cx);
     ws.row_menu = Some(RowMenu { row, pos: at, corner: Anchor::TopLeft });
     window.focus(&ws.row_menu_focus, cx);
     cx.notify();

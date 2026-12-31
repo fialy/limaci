@@ -70,7 +70,9 @@ fn the_calendar_date_of_a_day() {
 
 #[test]
 fn the_chip_names_claude_code_or_the_model() {
-    assert_eq!(chip_label(Provider::Claude, "qwen3:8b"), "Claude Code");
+    assert_eq!(chip_label(Provider::Claude, ""), "Claude Code", "its own choice");
+    assert_eq!(chip_label(Provider::Claude, "haiku"), "Claude Haiku");
+    assert_eq!(chip_label(Provider::Claude, "claude-haiku-5-5"), "Claude Haiku 5.5");
     assert_eq!(chip_label(Provider::Ollama, "qwen3:8b"), "qwen3:8b");
 }
 
@@ -102,6 +104,24 @@ fn drawn(cx: &mut VisualTestContext, selector: &str) -> bool {
     cx.debug_bounds(Box::leak(selector.to_string().into_boxed_str())).is_some()
 }
 
+/// Every button of the AI panel that opens a list: its hint goes as the
+/// list opens, and comes back after.
+#[gpui::test]
+fn no_hint_shows_over_the_lists_of_the_panel(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-header-hints");
+    let (ws, cx) = open(cx);
+    let [_, _, c] = three_chats(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| ws.open_chat(c, window, cx));
+    cx.run_until_parked();
+    let esc = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    };
+    crate::design::tooltip::tests::opens_without_its_hint(cx, "ai-history", "ai-history-menu", esc);
+    crate::design::tooltip::tests::opens_without_its_hint(cx, "ai-chat-options", "chat-menu-rename", esc);
+}
+
 /// Three saved chats, the last saved newest; the sidebar's list read.
 fn three_chats(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> [i64; 3] {
     let line = |t: &str| vec![Line::User(t.into()), Line::Assistant("ok".into())];
@@ -116,7 +136,7 @@ fn three_chats(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> [i64; 3] {
     [a, b, c]
 }
 
-/// History lists the chats newest first, the current one ticked; a click
+/// History lists the chats newest first, the current one highlighted; a click
 /// switches to it; + starts a new one.
 #[gpui::test]
 fn history_switches_chats_and_plus_starts_a_new_one(cx: &mut TestAppContext) {
@@ -135,6 +155,94 @@ fn history_switches_chats_and_plus_starts_a_new_one(cx: &mut TestAppContext) {
     assert_eq!(title, "Middle", "the header names it");
     click(cx, "ai-new-chat");
     assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).current_chat), None, "a new chat, not saved until its first message");
+}
+
+/// `n` saved chats, the sidebar's list read; their ids, oldest first.
+fn many_chats(n: usize, ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<i64> {
+    let ids = (0..n).map(|i| crate::persistence::save_chat(None, &format!("Chat {i}"), &[Line::User("x".into())]).unwrap()).collect();
+    ws.update(cx, |ws, cx| ws.shared.update(cx, |s, cx| {
+        s.chats = crate::persistence::list_chats();
+        cx.notify();
+    }));
+    cx.run_until_parked();
+    ids
+}
+
+/// The current chat's row has the selected look and no tick, and its
+/// title starts where the others' do: no room kept for a tick.
+#[gpui::test]
+fn the_current_chat_is_highlighted_not_ticked(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-header-current");
+    let (ws, cx) = open(cx);
+    let [a, b, c] = three_chats(&ws, cx);
+    click(cx, "ai-history");
+    click(cx, &format!("ai-history-{b}"));
+    click(cx, "ai-history");
+    let selected = |cx: &mut VisualTestContext| [a, b, c].map(|id| drawn(cx, &format!("ai-history-{id}-selected")));
+    assert_eq!(selected(cx), [false, true, false], "only the current one");
+    assert!(![a, b, c].iter().any(|id| drawn(cx, &format!("ai-history-{id}-checked"))), "no tick");
+    for id in [a, b, c] {
+        let mut left = |s: String| f32::from(cx.debug_bounds(Box::leak(s.into_boxed_str())).expect("drawn").left());
+        let gap = left(format!("ai-history-{id}-label")) - left(format!("ai-history-{id}"));
+        assert_eq!(gap, crate::design::shape::menu_row_px(), "the title starts at the row's own padding");
+    }
+    // Under the pointer it keeps the selected look, and still takes a click.
+    let at = cx.debug_bounds(Box::leak(format!("ai-history-{b}").into_boxed_str())).unwrap().center();
+    cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(selected(cx), [false, true, false]);
+    let ring = format!("ai-history-{b}-ring");
+    assert!(!drawn(cx, &ring), "no ring for the pointer");
+    // The keys on it show: down to the newest, then to it.
+    cx.simulate_mouse_move(gpui::point(gpui::px(1.), gpui::px(1.)), None, gpui::Modifiers::none());
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert!(!drawn(cx, &ring) && drawn(cx, &format!("ai-history-{c}-lit")));
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert!(drawn(cx, &ring), "the keys' ring");
+    click(cx, &format!("ai-history-{b}"));
+    assert!(!drawn(cx, "ai-history-menu"), "closed by the pick");
+}
+
+/// More chats than fit: the bar shows as the list opens, before any
+/// scrolling, and the list opens at its top each time.
+#[gpui::test]
+fn a_long_history_shows_its_scroll_bar(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-header-bar");
+    let (ws, cx) = open(cx);
+    many_chats(30, &ws, cx);
+    click(cx, "ai-history");
+    let menu = cx.debug_bounds("ai-history-menu").expect("open");
+    let top = crate::design::scroll::painted_thumb("ai-history-bar").expect("shown without scrolling");
+    assert!(menu.contains(&top.center()), "in the menu: {top:?} {menu:?}");
+    cx.simulate_event(gpui::ScrollEvent { position: menu.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-200.))), ..Default::default() });
+    cx.run_until_parked();
+    let down = crate::design::scroll::painted_thumb("ai-history-bar").expect("still shown");
+    assert!(down.top() > top.top(), "it follows the list");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!drawn(cx, "ai-history-menu"), "Esc closes it");
+    click(cx, "ai-history");
+    assert_eq!(crate::design::scroll::painted_thumb("ai-history-bar").expect("shown").top(), top.top(), "from the top again");
+}
+
+/// A few chats: nothing scrolls and there's no bar.
+#[gpui::test]
+fn a_short_history_has_no_scroll_bar(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-header-no-bar");
+    let (ws, cx) = open(cx);
+    let [_, _, c] = three_chats(&ws, cx);
+    click(cx, "ai-history");
+    let row: &'static str = Box::leak(format!("ai-history-{c}").into_boxed_str());
+    let at = cx.debug_bounds(row).expect("listed");
+    cx.simulate_event(gpui::ScrollEvent { position: at.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-200.))), ..Default::default() });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds(row).expect("listed").top(), at.top(), "nothing scrolls");
+    assert!(crate::design::scroll::painted_thumb("ai-history-bar").is_none());
 }
 
 /// Past 10 chats the history has a search field, and it narrows the list.
@@ -252,13 +360,16 @@ fn the_picker_lists_ollama_s_models_and_the_choice_is_saved(cx: &mut TestAppCont
     click(cx, "ai-model-chip");
     wait_for(cx, |cx| ws.read_with(cx, |ws, _| ws.ai_header.models.is_some()));
     assert_eq!(ws.read_with(cx, |ws, _| ws.ai_header.models.clone()), Some(Ok(vec![crate::settings::OllamaModel { name: "qwen3:8b".into(), cloud: false }, crate::settings::OllamaModel { name: "llama3.2:3b".into(), cloud: false }])));
+    click(cx, "ai-with-ollama");
     click(cx, "ai-model-llama3.2:3b");
     assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).provider), Provider::Ollama);
     assert_eq!(ws.read_with(cx, |ws, _| ws.ai_header.model.clone()), "llama3.2:3b", "the chip and the placeholder (\u{201C}Ask llama3.2:3b\u{2026}\u{201D}) name it");
     // As the next launch reads them.
     let s = crate::persistence::open().map(|c| crate::settings::Settings::load_in(&c)).unwrap();
     assert_eq!((s.provider, s.ollama_model.as_str()), (Provider::Ollama, "llama3.2:3b"));
+    ws.update(cx, |ws, _| ws.assistants_found.claude = true);
     click(cx, "ai-model-chip");
+    click(cx, "ai-with-claude");
     click(cx, "ai-model-claude");
     let s = crate::persistence::open().map(|c| crate::settings::Settings::load_in(&c)).unwrap();
     assert_eq!(s.provider, Provider::Claude);
@@ -279,6 +390,7 @@ fn with_ollama_stopped_the_picker_says_so_and_sending_doesn_t_hang(cx: &mut Test
     let (ws, cx) = open(cx);
     click(cx, "ai-model-chip");
     wait_for(cx, |cx| ws.read_with(cx, |ws, _| ws.ai_header.models.is_some()));
+    click(cx, "ai-with-ollama");
     assert!(drawn(cx, "ai-models-down"), "\u{201C}{OLLAMA_DOWN}\u{201D}");
     click(cx, "ai-models-down");
     assert!(drawn(cx, "ai-models-menu"), "disabled: nothing happens");
@@ -370,7 +482,6 @@ fn a_chats_menu_is_the_same_in_four_places_and_delete_asks_in_each(cx: &mut Test
         open_menu(cx);
         let ys: Vec<f32> = ITEMS.iter().map(|i| f32::from(cx.debug_bounds(i).unwrap_or_else(|| panic!("{place}: no {i}")).origin.y)).collect();
         assert!(ys[0] < ys[1] && ys[1] < ys[2], "{place}: {ys:?}");
-        assert!(!drawn(cx, "chat-menu-new"), "{place}: New Chat has its button");
         assert!(!drawn(cx, "ai-history-menu"), "{place}: one menu at a time");
         click(cx, "chat-menu-delete");
         let (msg, detail) = cx.pending_prompt().unwrap_or_else(|| panic!("{place}: it asks"));
@@ -501,71 +612,70 @@ fn copy_chat_has_no_steps(cx: &mut TestAppContext) {
     }
 }
 
-/// What gives way, and in what order, as the header gets narrower.
+/// The narrowest panel has the name; a narrower sheet, only its buttons.
 #[test]
 fn the_header_keeps_what_fits() {
-    let _look = crate::design::theme_tests::hold_look();
-    for live in [false, true] {
-        let mut last = super::fit(700., live);
-        assert!(last.title && last.new_chat && last.roomy && [last.live, last.mark, last.word] == [live; 3]);
-        for w in (0..700).rev() {
-            let p = super::fit(w as f32, live);
-            for (was, is) in [(last.new_chat, p.new_chat), (last.live, p.live), (last.mark, p.mark), (last.word, p.word), (last.title, p.title)] {
-                assert!(was || !is, "{w}: nothing comes back");
-            }
-            assert!(!p.title || p.new_chat, "the title goes first");
-            assert!(!live || !p.title || p.word);
-            assert!(!live || !p.new_chat || p.mark, "New Chat goes before the mark");
-            last = p;
-        }
-    }
-    // Three buttons are always there (the AI's, the history, the dots):
-    // New Chat needs room for a fourth.
-    use super::{BTN, GAP, PAD_TIGHT};
-    let four = 4. * BTN + 3. * GAP + PAD_TIGHT;
-    assert!(super::fit(four, false).new_chat && !super::fit(four - 1., false).new_chat, "New Chat from {four}pt");
+    assert!(super::fit(crate::agent_panel::AGENT_MIN_W) && super::fit(700.));
+    assert!(!super::fit(super::LEAST));
 }
 
-/// At each width, with and without Live, and with a study session's chip:
-/// every button is inside its part and clear of the window's own, none on
-/// another, and New Chat is always somewhere.
+fn at_x(cx: &mut VisualTestContext, part: &'static str) -> (gpui::Pixels, gpui::Pixels) {
+    let b = cx.debug_bounds(part).unwrap();
+    (b.left(), b.right())
+}
+
+/// At each width, with and without Live:
+/// every part is inside the sheet and none on another. The name
+/// is in the middle (Live has no sign here, 2026-12-30); once it's 8pt from New Chat it grows to
+/// the left only, up to 8pt from the chats, and there it's cut.
 #[gpui::test]
-fn nothing_in_the_header_goes_under_the_windows_buttons(cx: &mut TestAppContext) {
+fn the_name_grows_from_the_middle_of_the_sheet(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("ai-header-room");
     let (ws, cx) = open(cx);
     let [a, _, _] = three_chats(&ws, cx);
     show(&ws, a, cx);
-    for live in [false, true] {
-        for session in [false, true] {
-            for w in [280., 320., 360., 420., 560.] {
-                ws.update(cx, |ws, cx| {
-                    ws.live_on = live;
-                    ws.shared.update(cx, |s, _| s.active_session = session.then(|| crate::study::ActiveSession { id: 1, name: "SYNC TEST".into(), started: crate::persistence::now(), paused_at: None, paused_ms: 0, visited: Default::default() }));
-                });
+    let mut seen = [false; 3];
+    for long in ["Bread".to_string(), "Water for the bread".into(), "Water for the bread, twice".into(), "Water for the bread, twice a week".into(), "SYNC TEST a very long name ".repeat(8)] {
+        ws.update(cx, |ws, cx| ws.shared.update(cx, |s, _| s.chats.iter_mut().for_each(|c| c.title = long.clone())));
+        for live in [false, true] {
+            for w in [400., 420., 480., 560., 640.] {
+                ws.update(cx, |ws, _| ws.live_on = live);
                 width(&ws, w, cx);
-                let at = format!("{w} live {live} session {session}");
-                let end = cx.debug_bounds("session-chip").or(cx.debug_bounds("toggle-phone")).unwrap().left();
-                let mut x = cx.debug_bounds("ai-strip").unwrap().left();
-                for part in ["toggle-agent", "ai-history", "ai-chat-title", "agent-live-sign", "ai-live-badge", "ai-new-chat", "ai-chat-options"] {
+                let at = format!("{w} live {live} long {long}");
+                let sheet = cx.debug_bounds("agent-panel").unwrap();
+                let head = cx.debug_bounds("ai-header").unwrap();
+                assert_eq!((head.origin, head.size.height), (sheet.origin, gpui::px(44.)), "{at}");
+                let mut x = sheet.left();
+                let mut middle = None::<(gpui::Pixels, gpui::Pixels)>;
+                for part in ["ai-history", "ai-chat-title", "ai-new-chat", "ai-chat-options"] {
                     let Some(b) = cx.debug_bounds(part) else {
-                        assert!(!["toggle-agent", "ai-history", "ai-chat-options"].contains(&part), "{at}: no {part}");
+                        assert!(!["ai-history", "ai-new-chat", "ai-chat-options"].contains(&part), "{at}: no {part}");
                         continue;
                     };
-                    assert!(b.left() >= x && b.right() <= end, "{at}: {part} {b:?} from {x:?} to {end:?}");
-                    assert!(part != "ai-chat-title" || b.size.width >= gpui::px(40.), "{at}: a stray title");
+                    assert!(b.left() >= x && b.right() <= sheet.right() - gpui::px(super::PAD), "{at}: {part} {b:?} from {x:?} in {sheet:?}");
+                    if part == "ai-chat-title" {
+                        middle = Some((b.left(), b.right()));
+                    }
                     x = b.right();
                 }
-                let button = drawn(cx, "ai-new-chat");
+                let (l, r) = middle.expect("a name");
+                let (from, to) = (at_x(cx, "ai-history").1 + gpui::px(8.), at_x(cx, "ai-new-chat").0 - gpui::px(8.));
+                let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() <= gpui::px(1.);
+                assert!(l >= from - gpui::px(0.5) && r <= to + gpui::px(0.5), "{at}: {l:?} {r:?} between {from:?} and {to:?}");
+                let centred = near((l + r) / 2., sheet.center().x);
+                assert!(centred || near(r, to), "{at}: {l:?} {r:?} in {sheet:?}");
+                let cut = cx.update(|_, cx| super::name_cut(&super::title_of(&ws.read(cx).sh(cx).chats, Some(a), |c| c.title.clone()), ws.read(cx), cx));
+                assert!(!cut || !drawn(cx, "ai-chat-title") || near(l, from) && near(r, to), "{at}: cut only when it fills the room");
+                seen[if cut { 2 } else if centred { 0 } else { 1 }] = true;
                 press(cx, "ai-chat-options", gpui::MouseButton::Left);
                 assert!(drawn(cx, "chat-menu-delete"), "{at}: the dots can be clicked");
-                assert_eq!(drawn(cx, "chat-menu-new"), !button, "{at}: New Chat, in one place");
-                click(cx, if button { "ai-new-chat" } else { "chat-menu-new" });
-                assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).current_chat), None, "{at}");
+                click(cx, "ai-new-chat");
                 show(&ws, a, cx);
             }
         }
     }
+    assert_eq!(seen, [true; 3], "in the middle, grown to the left, and cut");
 }
 
 /// 2m: a cloud model is marked in the picker, and choosing it says once,
@@ -585,17 +695,20 @@ fn the_picker_marks_a_cloud_model_and_choosing_it_says_where_the_text_goes(cx: &
     };
     click(cx, "ai-model-chip");
     wait_for(cx, |cx| ws.read_with(cx, |ws, _| ws.ai_header.models.is_some()));
-    assert!(!drawn(cx, "ai-model-qwen3:8b-hint"), "the local one isn't marked");
+    click(cx, "ai-with-ollama");
+    assert!(drawn(cx, "ai-model-qwen3:8b") && !drawn(cx, "ai-model-qwen3:8b-hint"), "the local one isn't marked");
     assert!(drawn(cx, "ai-model-gpt-oss:120b-cloud-hint"), "the cloud one is");
     click(cx, "ai-model-qwen3:8b");
     assert_eq!(told(&ws, cx), 0);
     click(cx, "ai-model-chip");
     wait_for(cx, |cx| ws.read_with(cx, |ws, _| ws.ai_header.models.is_some()));
+    click(cx, "ai-with-ollama");
     click(cx, "ai-model-gpt-oss:120b-cloud");
     assert_eq!(told(&ws, cx), 1);
     // Chosen again: said once, not again.
     click(cx, "ai-model-chip");
     wait_for(cx, |cx| ws.read_with(cx, |ws, _| ws.ai_header.models.is_some()));
+    click(cx, "ai-with-ollama");
     click(cx, "ai-model-gpt-oss:120b-cloud");
     assert_eq!(told(&ws, cx), 1);
 }
@@ -621,20 +734,19 @@ fn the_model_picker_sits_below_the_title_bar(cx: &mut TestAppContext) {
     }
 }
 
-// ---- The AI's button travels with its panel (ai-button-in-its-header.md) ----
+// ---- The AI's button stays in the title row (owner, 2026-12-27) ----
 
-/// Closed, it's in the title row's right group, between Live and the right
-/// panel's button; a click shows the panel and it's the header's first
-/// button, left of the history; a click there hides the panel and it's
-/// back where it was. One button, with the right panel open or closed.
+/// In the title row's right group, between Live and the right panel's
+/// button: the same spot with the AI panel open or closed, over the right
+/// panel when that's open, never in the AI panel's header. A click shows
+/// the panel, a click on the same spot hides it.
 #[gpui::test]
-fn the_ai_button_travels_with_its_panel(cx: &mut TestAppContext) {
+fn the_ai_button_stays_put_above_the_right_panel(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("ai-header-door");
     let (ws, cx) = open(cx);
     let at = |cx: &mut VisualTestContext, s: &'static str| cx.debug_bounds(s).unwrap_or_else(|| panic!("{s} isn't drawn"));
     let near = |a: gpui::Pixels, b: gpui::Pixels| (a - b).abs() < gpui::px(0.5);
-    let inside = |a: gpui::Bounds<gpui::Pixels>, b: gpui::Bounds<gpui::Pixels>| a.left() >= b.left() && a.right() <= b.right() && a.top() >= b.top() && a.bottom() <= b.bottom();
     let keys_in_field = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.update_in(cx, |ws, window, cx| gpui::Focusable::focus_handle(ws.agent_field.read(cx), cx).is_focused(window));
     for right in [false, true] {
         ws.update_in(cx, |ws, window, cx| {
@@ -647,34 +759,73 @@ fn the_ai_button_travels_with_its_panel(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
         let window_w = cx.update(|window, _| window.viewport_size().width);
+        let group = |cx: &mut VisualTestContext| ["toggle-phone", "toggle-live", "toggle-agent", "toggle-subtree"].map(|s| at(cx, s));
 
-        // Closed: where it always was.
-        let closed = at(cx, "toggle-agent");
-        let (live, sub) = (at(cx, "toggle-live"), at(cx, "toggle-subtree"));
-        assert!(!drawn(cx, "ai-strip") && inside(closed, at(cx, "title-panels")), "right {right}: closed, in the right group: {closed:?}");
-        assert!(near(closed.left() - live.right(), gpui::px(4.)) && near(sub.left() - closed.right(), gpui::px(4.)), "right {right}: between Live and the right panel's: {live:?} {closed:?} {sub:?}");
+        let closed = group(cx);
+        let [_, live, ai, sub] = closed;
+        assert!(near(ai.left() - live.right(), gpui::px(4.)) && near(sub.left() - ai.right(), gpui::px(4.)), "right {right}: between Live and the right panel's: {closed:?}");
         assert!(near(window_w - sub.right(), gpui::px(8.)), "right {right}: 8pt from the window's edge: {sub:?}");
-        if right {
-            assert!(closed.left() >= at(cx, "right-column").left(), "over the right panel");
-        }
+        assert!(near(ai.size.width, gpui::px(28.)) && near(ai.size.height, gpui::px(28.)), "{ai:?}");
 
-        // A click shows the panel: the header's first button now.
+        // A click shows the panel; nothing in the group moves.
         click(cx, "toggle-agent");
         assert!(ws.read_with(cx, |ws, _| ws.agent_open) && keys_in_field(&ws, cx), "right {right}: shown, the keys in its field");
-        let (open, history) = (at(cx, "toggle-agent"), at(cx, "ai-history"));
-        assert!(inside(open, at(cx, "ai-strip")), "right {right}: open, in the header: {open:?}");
-        assert!(near(history.left() - open.right(), gpui::px(4.)) && near(open.center().y, history.center().y), "right {right}: left of the history: {open:?} {history:?}");
-        assert!(near(open.size.width, gpui::px(28.)) && near(open.size.height, gpui::px(28.)), "{open:?}");
-        // The right-most never moves; Live closes up to it.
-        let (live, sub) = (at(cx, "toggle-live"), at(cx, "toggle-subtree"));
-        assert!(near(window_w - sub.right(), gpui::px(8.)) && near(sub.left() - live.right(), gpui::px(4.)), "right {right}: {live:?} {sub:?}");
+        assert_eq!(group(cx), closed, "right {right}: the group stays put");
+        let (sheet, history) = (at(cx, "agent-panel"), at(cx, "ai-history"));
+        assert!(!ai.intersects(&sheet), "right {right}: not in the AI panel: {ai:?} {sheet:?}");
+        // After the header's padding.
+        assert!(near(history.left() - sheet.left(), gpui::px(super::PAD)), "right {right}: the history is the header's first button: {history:?} {sheet:?}");
+        if right {
+            assert!(closed[0].left() >= at(cx, "right-column").left(), "the group is over the right panel: {closed:?}");
+        }
 
-        // A click there hides it: back where it was.
+        // A click on the same spot hides it.
         click(cx, "toggle-agent");
         assert!(!ws.read_with(cx, |ws, _| ws.agent_open) && !keys_in_field(&ws, cx), "right {right}: hidden, the keys back");
         assert!(ws.update_in(cx, |ws, window, cx| ws.editor.read(cx).focus.is_focused(window)), "right {right}: the keys in the note");
-        assert_eq!(at(cx, "toggle-agent"), closed, "right {right}: back in its place");
+        assert_eq!(group(cx), closed, "right {right}: still there");
     }
+}
+
+/// The right panel at its narrowest: the group fits over it.
+#[gpui::test]
+fn the_group_fits_over_the_narrowest_right_panel(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-header-narrow-right");
+    let (ws, cx) = open(cx);
+    ws.update_in(cx, |ws, window, cx| {
+        ws.right_width = crate::app::SIDEBAR_MIN_W;
+        if !ws.agent_open {
+            ws.toggle_agent(window, cx);
+        }
+        if !ws.subtree_open {
+            ws.toggle_subtree(window, cx);
+        }
+    });
+    cx.run_until_parked();
+    let (col, phone) = (cx.debug_bounds("right-column").unwrap(), cx.debug_bounds("toggle-phone").unwrap());
+    assert!(phone.left() >= col.left(), "{phone:?} over {col:?}");
+}
+
+/// Renaming in the header: the field has the middle, the buttons stay.
+#[gpui::test]
+fn renaming_keeps_the_buttons_that_fit(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-header-rename-room");
+    let (ws, cx) = open(cx);
+    let [a, _, _] = three_chats(&ws, cx);
+    show(&ws, a, cx);
+    ws.update_in(cx, |ws, window, cx| {
+        if ws.subtree_open {
+            ws.toggle_subtree(window, cx);
+        }
+    });
+    width(&ws, crate::agent_panel::AGENT_MIN_W, cx);
+    ws.update_in(cx, |ws, window, cx| ws.start_header_rename(window, cx));
+    cx.run_until_parked();
+    let field = cx.debug_bounds("rename-input").expect("renaming");
+    assert!(field.size.width >= gpui::px(120.), "room to type: {field:?}");
+    assert!(drawn(cx, "ai-new-chat") && drawn(cx, "ai-chat-options"), "both buttons stay beside it");
 }
 
 /// Its tooltip's key is the one bound to Go to AI Panel, not typed by
@@ -694,5 +845,51 @@ fn the_ai_buttons_key_is_read_from_the_binding(cx: &mut TestAppContext) {
     });
     assert!(!include_str!("app.rs").contains(concat!("(\"AI panel\", ", "Some(")), "the title row no longer types the key");
     assert_eq!((super::door_label(false), super::door_label(true)), ("Show AI Panel", "Hide AI Panel"));
-    assert_eq!(super::AI_ICON, "sparkles");
+    assert_eq!(super::AI_ICON, "snail");
+}
+
+/// ⌘N in the AI panel is a new chat, and in the note a new note, as
+/// before; while the AI is busy it says to stop it first. The button's
+/// tooltip shows the key.
+#[gpui::test]
+fn cmd_n_in_the_panel_is_a_new_chat(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ai-header-cmd-n");
+    let (ws, cx) = open(cx);
+    let [a, _, _] = three_chats(&ws, cx);
+    ws.update_in(cx, |ws, window, cx| ws.open_chat(a, window, cx));
+    cx.run_until_parked();
+    let state = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| (ws.chat.read(cx).current_chat, ws.lib(cx).len()));
+    let to_field = |cx: &mut VisualTestContext| {
+        ws.update_in(cx, |ws, window, cx| ws.agent_keys_to_field(window, cx));
+        cx.run_until_parked();
+    };
+    let (_, notes) = state(cx);
+    // Busy: a notice, the same chat and no note.
+    let (tx, rx) = async_channel::unbounded();
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.fake_runs.push_back(rx)));
+    ws.update_in(cx, |ws, window, cx| {
+        ws.set_agent_text("Hello", cx);
+        ws.send_agent_message(window, cx);
+    });
+    to_field(cx);
+    assert!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).busy()));
+    cx.simulate_keystrokes("cmd-n");
+    cx.run_until_parked();
+    assert_eq!(state(cx), (Some(a), notes), "busy: nothing new");
+    ws.update(cx, |ws, cx| ws.stop_ai(cx));
+    drop(tx);
+    cx.run_until_parked();
+    // Then a new chat.
+    to_field(cx);
+    cx.simulate_keystrokes("cmd-n");
+    cx.run_until_parked();
+    assert_eq!(state(cx), (None, notes), "a new chat, and no new note");
+    assert_eq!(crate::shortcuts_tests::tip_of(cx, "ai-new-chat"), ("New Chat".to_string(), crate::shortcuts_tests::drawn("cmd-n")));
+    // In the note: a note.
+    ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-n");
+    cx.run_until_parked();
+    assert_eq!(state(cx).1, notes + 1);
 }

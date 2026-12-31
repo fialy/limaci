@@ -136,15 +136,15 @@ fn a_pending_server_carries_on() {
 #[test]
 fn a_structured_cause_always_beats_the_text() {
     let login = "Invalid API key \u{b7} Please run /login";
-    let signed_out = crate::helper_check::sign_in_words(Some(false));
+    let signed_out = crate::helper_check::sign_in_words(Some(crate::helper_check::SignIn::No));
     // Fields: a limit stays a limit, and an error's words are only shown.
-    let limit = shown_error(&PanelState::Limit, true, login, Some(false));
+    let limit = shown_error(&PanelState::Limit, true, login, Some(crate::helper_check::SignIn::No));
     assert!(limit.contains("usage limit"), "{limit}");
-    assert_eq!(shown_error(&PanelState::Error, true, login, Some(false)), login);
-    assert_eq!(shown_error(&PanelState::NotSignedIn, true, "anything", Some(false)), signed_out);
+    assert_eq!(shown_error(&PanelState::Error, true, login, Some(crate::helper_check::SignIn::No)), login);
+    assert_eq!(shown_error(&PanelState::NotSignedIn, true, "anything", Some(crate::helper_check::SignIn::No)), signed_out);
     assert_eq!(shown_error(&PanelState::OurToolsMissing, true, "x", None), TOOLS_DIDNT_LOAD);
     // No fields at all: the words are the fallback.
-    assert_eq!(shown_error(&PanelState::Error, false, login, Some(false)), signed_out);
+    assert_eq!(shown_error(&PanelState::Error, false, login, Some(crate::helper_check::SignIn::No)), signed_out);
     assert_eq!(shown_error(&PanelState::Error, false, "claude: something broke", None), "claude: something broke");
     // Whether a turn had fields.
     assert!(!health_of([&result(true)]).structured());

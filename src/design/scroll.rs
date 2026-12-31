@@ -47,7 +47,7 @@ pub const EDGE: f32 = 3.;
 /// The shortest thumb: still easy to grab in a very long note.
 pub const MIN_THUMB: f32 = 24.;
 /// The strip along the edge where the pointer shows the bar.
-const STRIP_W: f32 = 12.;
+pub const STRIP_W: f32 = 12.;
 /// Shown this long after the last scroll, then faded out over `motion::settle()`.
 const SHOW: Duration = Duration::from_millis(1000);
 const OPACITY: f32 = 0.5;
@@ -230,7 +230,7 @@ struct BarState {
 /// The overlay scrollbar for `source`. Add it after the scroll area, in
 /// the same parent; it takes no room.
 pub fn bar(id: impl Into<ElementId>, source: impl Into<Source>) -> Scrollbar {
-    Scrollbar { id: id.into(), source: source.into(), axis: Axis::Vertical, inset: Edges::default(), fade: None }
+    Scrollbar { id: id.into(), source: source.into(), axis: Axis::Vertical, inset: Edges::default(), fade: None, always: false }
 }
 
 /// The sideways bar for `source` (a `div` scrolling sideways), along its
@@ -245,9 +245,17 @@ pub struct Scrollbar {
     axis: Axis,
     inset: Edges<f32>,
     fade: Option<Hsla>,
+    always: bool,
 }
 
 impl Scrollbar {
+    /// Shown whenever there's more than fits, not only while it scrolls:
+    /// for a list open briefly, where a hidden bar hides that there's more.
+    pub fn always(mut self) -> Self {
+        self.always = true;
+        self
+    }
+
     /// The bar keeps `inset` off the viewport's sides (a table's grips and
     /// + bars stay the table's).
     pub fn inset(mut self, inset: Edges<f32>) -> Self {
@@ -278,6 +286,17 @@ pub struct Prepared {
 thread_local! {
     /// When a note's own (vertical) bar last saw its offset change.
     static NOTE_SCROLLED_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// The last press on a shown thumb.
+    static PRESSED: std::cell::Cell<Option<Point<Pixels>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether press `ev` is on a list's shown thumb: a panel's divider, whose
+/// strip lies over the list's edge, leaves it to the bar.
+pub fn thumb_pressed(ev: &MouseDownEvent) -> bool {
+    PRESSED.with(|p| p.take()) == Some(ev.position)
 }
 
 /// After the note's last scroll, this long before a move wakes a sideways
@@ -393,6 +412,7 @@ impl Element for Scrollbar {
                 st.active_at = Some(now);
             }
             let shown = match (p.thumb, st.active_at) {
+                (Some(_), _) if self.always => 1.,
                 (Some(_), Some(at)) => visibility(now - at),
                 _ => 0.,
             };
@@ -428,7 +448,7 @@ impl Element for Scrollbar {
             let at = st.active_at.unwrap_or(now);
             if shown < 1. {
                 window.request_animation_frame();
-            } else if !held && st.drag.is_none() && !st.wake_pending {
+            } else if !self.always && !held && st.drag.is_none() && !st.wake_pending {
                 // Redraw when the showing ends, to start fading (or to
                 // wait again, if it scrolled meanwhile).
                 st.wake_pending = true;
@@ -449,7 +469,7 @@ impl Element for Scrollbar {
 
 impl Scrollbar {
     fn listen(&self, p: &Prepared, window: &mut Window) {
-        let axis = self.axis;
+        let (axis, always) = (self.axis, self.always);
         let horizontal = axis == Axis::Horizontal;
         let along = move |p: Point<Pixels>| f32::from(if horizontal { p.x } else { p.y });
         let (view, track) = if horizontal {
@@ -462,7 +482,7 @@ impl Scrollbar {
         {
             let (state, source, strip, thumb, content) = (p.state.clone(), self.source.clone(), p.strip.clone(), p.thumb, p.content);
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                if ev.button != MouseButton::Left {
                     return;
                 }
                 let Some(t) = thumb else { return };
@@ -471,8 +491,15 @@ impl Scrollbar {
                 let in_strip = strip.is_hovered(window);
                 let on_thumb = in_strip && at >= f32::from(start) && at <= f32::from(end);
                 let mut st = state.borrow_mut();
-                let visible = st.active_at.is_some_and(|at| visibility(at.elapsed()) > 0.);
+                let visible = always || st.active_at.is_some_and(|at| visibility(at.elapsed()) > 0.);
                 if !in_strip || !visible {
+                    return;
+                }
+                // Said before anything over it takes the press.
+                if phase == DispatchPhase::Capture {
+                    if on_thumb {
+                        PRESSED.with(|p| p.set(Some(ev.position)));
+                    }
                     return;
                 }
                 let (_, offset, _) = source.metrics(axis);
@@ -735,6 +762,51 @@ mod tests {
         cx.run_until_parked();
         let want = super::drag_offset(200., 1000., 100., 10.);
         assert!(close(-f32::from(handle.offset().y), want), "{:?} want {want}", handle.offset());
+    }
+
+    /// `Area`, its bar always shown.
+    struct AlwaysArea {
+        handle: ScrollHandle,
+        content: f32,
+    }
+
+    impl Render for AlwaysArea {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(vertical(div().id("area").size_full().track_scroll(&self.handle)).child(div().h(px(self.content))))
+                .child(super::bar("always-bar", self.handle.clone()).always())
+        }
+    }
+
+    #[gpui::test]
+    fn an_always_shown_bar_is_there_before_and_long_after_a_scroll(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let h = handle.clone();
+        let (area, cx) = cx.add_window_view(move |_, _| AlwaysArea { handle: h, content: 1000. });
+        cx.simulate_resize(size(px(300.), px(200.)));
+        cx.run_until_parked();
+        let t = super::painted_thumb("always-bar").expect("shown before any scrolling");
+        // It drags as any bar does.
+        let at = t.center();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(point(at.x, at.y + px(10.)), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(point(at.x, at.y + px(10.)), MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        cx.run_until_parked();
+        assert!(close(-f32::from(handle.offset().y), super::drag_offset(200., 1000., 0., 10.)), "{:?}", handle.offset());
+        // The fade reads the real clock: past it, drawn again, still there.
+        std::thread::sleep(super::SHOW + std::time::Duration::from_millis(500));
+        area.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(super::painted_thumb("always-bar").is_some(), "it doesn't fade");
+        // Everything fits: none.
+        area.update(cx, |a, cx| {
+            a.content = 150.;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(super::painted_thumb("always-bar").is_none());
     }
 
     #[gpui::test]

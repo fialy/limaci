@@ -41,7 +41,7 @@ pub struct PhoneHub {
     /// The Mac's sync loop; dropping it stops the loop (and its ticker).
     _task: Task<()>,
     /// A round is running.
-    syncing: bool,
+    pub(crate) syncing: bool,
     /// A round was asked for while one ran: run another after.
     again: bool,
     /// The last round's error, if it failed.
@@ -51,7 +51,10 @@ pub struct PhoneHub {
     pub unencrypted: Option<String>,
     /// Since Pair an iPhone…: the devices paired before, so the card can
     /// tell a code that paired from one that ran out (`pair_state`).
-    pub pairing: Option<Vec<String>>,
+    pub pairing: Option<Vec<(String, i64)>>,
+    /// The QR code beside the digits, while it's offered: only a hub with
+    /// TLS has one (`pair_code`).
+    pub qr: Option<crate::pair_code::PairQr>,
 }
 
 /// Where pairing is, for the card. Its debug form never shows the code.
@@ -79,15 +82,15 @@ impl std::fmt::Debug for PairState {
 }
 
 /// The card's pairing state: `code` while it's good; after, a device not
-/// in `before` means it paired.
-pub(crate) fn pair_state(code: Option<(String, u64)>, before: Option<&[String]>, devices: &[PairedDevice]) -> PairState {
-    if let Some((c, left)) = code {
-        return PairState::Code(c, left);
-    }
-    let Some(before) = before else { return PairState::Idle };
-    match devices.iter().find(|d| !before.contains(&d.device_id)) {
-        Some(d) => PairState::Paired(d.name.clone()),
-        None => PairState::Expired,
+/// in `before` (each with when it paired) means it paired, or did again.
+pub(crate) fn pair_state(code: Option<(String, u64)>, before: Option<&[(String, i64)]>, devices: &[PairedDevice]) -> PairState {
+    // By either way: the QR code leaves the digits unused.
+    let new = before.and_then(|b| devices.iter().find(|d| !b.iter().any(|(id, at)| (id, at) == (&d.device_id, &d.paired_at))));
+    match (new, code, before) {
+        (Some(d), _, _) => PairState::Paired(d.name.clone()),
+        (None, Some((c, left)), _) => PairState::Code(c, left),
+        (None, None, None) => PairState::Idle,
+        (None, None, Some(_)) => PairState::Expired,
     }
 }
 
@@ -159,12 +162,12 @@ impl Workspace {
                     while wake_rx.recv().await.is_ok() {
                         // Several wakes in a row: one round.
                         while wake_rx.try_recv().is_ok() {}
-                        if this.update(cx, |ws, cx| ws.sync_with_phones(cx)).is_err() {
+                        if this.update(cx, |ws, cx| ws.hub_tick(cx)).is_err() {
                             break;
                         }
                     }
                 });
-                self.shared.update(cx, |s, cx| { cx.notify(); s.phone_hub = Some(PhoneHub { server, _task: task, syncing: false, again: false, error: None, unencrypted, pairing: None }) });
+                self.shared.update(cx, |s, cx| { cx.notify(); s.phone_hub = Some(PhoneHub { server, _task: task, syncing: false, again: false, error: None, unencrypted, pairing: None, qr: None }) });
                 self.sync_with_phones(cx);
             }
             Err(e) => {
@@ -177,11 +180,17 @@ impl Workspace {
     }
 
     pub fn pair_phone(&mut self, cx: &mut Context<Self>) {
+        self.pair_phone_at(lan_address(), cx);
+    }
+
+    /// `ip`: this Mac on the local network; without one there's no QR code.
+    pub(crate) fn pair_phone_at(&mut self, ip: Option<String>, cx: &mut Context<Self>) {
         let paired = self
             .shared
             .update(cx, |s, _| {
                 let h = s.phone_hub.as_mut()?;
-                h.pairing = Some(h.server.devices().into_iter().map(|d| d.device_id).collect());
+                h.pairing = Some(h.server.devices().into_iter().map(|d| (d.device_id, d.paired_at)).collect());
+                h.qr = ip.and_then(|ip| h.server.new_pair_link(&ip)).and_then(|(link, _)| crate::pair_code::PairQr::new(link));
                 Some(h.server.new_code())
             })
             .is_some();
@@ -193,6 +202,7 @@ impl Workspace {
                     let showing = this
                         .update(cx, |ws, cx| {
                             cx.notify();
+                            ws.end_used_code(cx);
                             ws.phone_panel && ws.sh(cx).phone_hub.as_ref().is_some_and(|h| h.server.code().is_some())
                         })
                         .unwrap_or(false);
@@ -206,13 +216,30 @@ impl Workspace {
         cx.notify();
     }
 
+    /// A device paired by one way, or one way ran out: the other stops
+    /// working too, so what's on screen always works.
+    pub(crate) fn end_used_code(&mut self, cx: &mut Context<Self>) {
+        self.shared.update(cx, |s, _| {
+            if let Some(h) = s.phone_hub.as_mut()
+                && (matches!(pair_state(None, h.pairing.as_deref(), &h.server.devices()), PairState::Paired(_))
+                    || h.server.code().is_none()
+                    || (h.qr.is_some() && h.server.pair_link_left().is_none()))
+            {
+                h.server.cancel_pairing();
+                h.server.cancel_code();
+                h.qr = None;
+            }
+        });
+    }
+
     /// Cancel: the code stops working, and the card goes back to Pair an
     /// iPhone… (not "expired").
     pub fn cancel_pairing_code(&mut self, cx: &mut Context<Self>) {
         self.shared.update(cx, |s, _| {
             if let Some(h) = s.phone_hub.as_mut() {
                 h.server.cancel_code();
-                h.pairing = None;
+                h.server.cancel_pairing();
+                (h.pairing, h.qr) = (None, None);
             }
         });
         cx.notify();
@@ -230,9 +257,67 @@ impl Workspace {
         r
     }
 
+    /// The hub's clock, or a device's change: a round with the hub. (Notes
+    /// in an account have a clock of their own, which waits longer when the
+    /// server says so.)
+    pub(crate) fn hub_tick(&mut self, cx: &mut Context<Self>) {
+        if self.sh(cx).account_sync.place == crate::account_sync::Place::Wifi {
+            self.sync_with_phones(cx);
+        }
+    }
+
+    /// Before a round, with the hub or the account: what's typed in any
+    /// window is taken in and saved, so the round sees it. An error: it
+    /// can't be saved, and there's no round, as what it brings would take
+    /// the place of those words.
+    pub(crate) fn begin_round(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.flush_current(cx);
+        let me = cx.entity_id();
+        crate::shared::for_other_windows(cx, me, |ws, _, cx| ws.flush_current(cx));
+        self.take_given_titles(cx);
+        let refused = self.shared.update(cx, |s, _| {
+            s.round_start = Default::default();
+            let saved = s.library.is_clean() || persistence::save_changes_result(&mut s.library).is_ok();
+            let top = s.library.card_states().iter().map(|(d, _)| d.0).max().unwrap_or(0);
+            s.library.reserve_ids_through(top + crate::unsaved::ID_GAP);
+            if saved { crate::unsaved::RoundStart::now().map(|r| s.round_start = r).err() } else { Some(persistence::save_failure().map_or_else(String::new, |f| f.raw)) }
+        });
+        match refused {
+            None => Ok(()),
+            Some(e) if persistence::failure_of(&e).kind == persistence::SaveFail::DiskFull => Err(learning_skills_engine::DISK_FULL.into()),
+            Some(e) => Err(e),
+        }
+    }
+
+    /// After it, what it brought is shown (`None`: it failed). True: a merge
+    /// of typing with a change from elsewhere goes out in another round at
+    /// once.
+    pub(crate) fn end_round(&mut self, round: Option<Round>, cx: &mut Context<Self>) -> bool {
+        // A round that failed after it applied something (its pictures,
+        // say, couldn't be read) reports nothing of it, but its cursor
+        // moved: the notes are read again.
+        let late = round.is_none() && self.sh(cx).round_start.applied_something();
+        let round = if late { Some(Round { changed: true, ..Round::default() }) } else { round };
+        let merged = round.is_some_and(|round| self.after_phone_sync(round, cx));
+        self.shared.update(cx, |s, _| s.round_start = Default::default());
+        self.titles_into_links(cx);
+        merged
+    }
+
     /// One round of the Mac's own sync with its hub: the open note saved,
     /// the round on a background thread, then the library reloaded.
     pub(crate) fn sync_with_phones(&mut self, cx: &mut Context<Self>) {
+        // The notes are in an account, or on the way there or back: no hub
+        // here takes changes. (It runs on: an iPhone that asks hears where.)
+        match self.sh(cx).account_sync.place {
+            crate::account_sync::Place::Wifi => {}
+            crate::account_sync::Place::Account => return self.sync_with_account(cx),
+            _ => return,
+        }
+        // Nor beside the account's last round, from before it was left.
+        if self.sh(cx).account_sync.busy() || self.sh(cx).account_sync.syncing {
+            return;
+        }
         let hub = self.shared.update(cx, |s, cx| { cx.notify();
             let h = s.phone_hub.as_mut()?;
             if h.syncing {
@@ -243,19 +328,51 @@ impl Workspace {
             Some(h.server.hub())
         });
         let Some(hub) = hub else { return };
-        // What's typed in any window is taken in first, so the round sees it.
-        self.flush_current(cx);
-        let me = cx.entity_id();
-        crate::shared::for_other_windows(cx, me, |ws, _, cx| ws.flush_current(cx));
+        // Refused: the hub's ticks try again.
+        if let Err(e) = self.begin_round(cx) {
+            self.shared.update(cx, |s, cx| {
+                cx.notify();
+                if let Some(h) = s.phone_hub.as_mut() {
+                    h.syncing = false;
+                    h.error = Some(e);
+                }
+            });
+            return;
+        }
         // The chats' cuts as they are before the round: a round that cut
         // them and then failed reports no `ChatsCut` (`after_round`).
         let cuts_before = persistence::read_meta(CHAT_CUT_KEY);
         let job = cx.background_executor().spawn(async move { run_round(hub) });
         cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |ws, cx| ws.after_round(result, cuts_before, cx));
+            let mut done = Some((job.await, cuts_before));
+            let mut end = |ws: &mut Workspace, cx: &mut Context<Workspace>| {
+                if let Some((result, cuts)) = done.take() {
+                    ws.after_round(result, cuts, cx);
+                }
+            };
+            if this.update(cx, &mut end).is_ok() {
+                return;
+            }
+            // Its window closed meanwhile: another ends it.
+            cx.update(|cx| crate::account_sync::with_a_window(cx, &mut end));
+            if done.is_some() {
+                cx.update(crate::account_sync::round_unseen);
+            }
         })
         .detach();
+    }
+
+    /// A batch that cut the chats was applied, and a later step of the round
+    /// failed: no `Round` says so, but the store is cut. What a lock does,
+    /// now, not at the next send. (Both reads failing reads as unchanged:
+    /// the library is unreadable then, and the catch-up before each send is
+    /// the backstop.)
+    pub(crate) fn after_failed_cut(&mut self, failed: bool, cuts_before: Option<String>, cx: &mut Context<Self>) {
+        if failed && persistence::read_meta(CHAT_CUT_KEY) != cuts_before {
+            // How it was cut isn't known: a lock's words.
+            write_cut_by(false);
+            crate::ai_lock_ui::after_pulled_cut(self, cx);
+        }
     }
 
     /// A round is over: its state, what it brought, another if needed.
@@ -263,32 +380,19 @@ impl Workspace {
         let ws = self;
         {
             {
-                // A batch that cut the chats was applied, and a later step
-                // of the round failed: no `Round` says so, but the store
-                // is cut. What a lock does, now, not at the next send.
-                // (Both reads failing reads as unchanged: the library is
-                // unreadable then, and the catch-up before each send is the
-                // backstop.)
-                if result.is_err() && persistence::read_meta(CHAT_CUT_KEY) != cuts_before {
-                    // How it was cut isn't known: a lock's words.
-                    write_cut_by(false);
-                    crate::ai_lock_ui::after_pulled_cut(ws, cx);
-                }
+                ws.after_failed_cut(result.is_err(), cuts_before, cx);
                 let again = ws.shared.update(cx, |s, cx| { cx.notify(); match s.phone_hub.as_mut() {
                     Some(h) => {
                         h.syncing = false;
                         h.error = match &result {
                             Err(e) => Some(e.clone()),
-                            Ok(round) if round.disk_full => Some(learning_skills_engine::DISK_FULL.into()),
-                            Ok(_) => None,
+                            Ok(round) => said_after(round),
                         };
                         std::mem::take(&mut h.again)
                     }
                     None => false,
                 } });
-                // A merge of typing with a change from elsewhere goes out
-                // in another round at once.
-                let merged = result.is_ok_and(|round| ws.after_phone_sync(round, cx));
+                let merged = ws.end_round(result.ok(), cx);
                 if again || merged {
                     ws.sync_with_phones(cx);
                 }
@@ -312,14 +416,12 @@ impl Workspace {
             write_cut_by(by_move);
             crate::ai_lock_ui::after_pulled_cut(self, cx);
         }
-        if round.study {
-            self.shared.update(cx, |s, cx| { cx.notify(); s.study = persistence::load_study() });
-            cx.notify();
-            let me = cx.entity_id();
-            crate::shared::for_other_windows(cx, me, |_, _, cx| cx.notify());
-        }
         if round.changed {
             if let Some(lib) = persistence::load() {
+                // Words here that no save has taken go into it, before it
+                // takes the place of the library in memory.
+                let (lib, carried) = self.carry_unsaved(lib, &round.from, cx);
+                merged |= carried;
                 // Every window's open note as it was, then the library
                 // swapped in once, then each window reconciles its note.
                 // Every pane's, the ones not focused included.
@@ -402,12 +504,14 @@ impl Workspace {
         // differs, so a round that changed no chat redraws nothing. A
         // read that failed is not "no chats": the list stays as it is
         // (emptied, the open chat's own title would go at its next save).
+        crate::waiting::prune(self.chat.read(cx).current_chat);
         let chats = persistence::list_chats_checked().filter(|c| *c != self.sh(cx).chats);
         if names_lost || chats.is_some() {
             self.shared.update(cx, |sh, cx| {
                 cx.notify();
                 if let Some(chats) = chats {
                     sh.chats = chats;
+                    persistence::forget_last_ai_of_deleted();
                 }
             });
             let me = cx.entity_id();
@@ -423,7 +527,7 @@ impl Workspace {
 
     /// A notice of a loss that opens note `doc` (at its top) when clicked;
     /// `list`, if any, is what a click shows instead.
-    fn notice_of_loss(&mut self, msg: String, doc: DocId, list: Vec<String>, cx: &mut Context<Self>) {
+    pub(crate) fn notice_of_loss(&mut self, msg: String, doc: DocId, list: Vec<String>, cx: &mut Context<Self>) {
         // A block that isn't there opens the note at its top.
         let block = self.lib(cx).get(doc).and_then(|d| d.blocks.first()).map_or(BlockId(0), |b| b.id);
         let open = list.is_empty().then_some((doc, block));
@@ -613,8 +717,6 @@ pub(crate) fn add_opened(round: &mut Round, notes: &[learning_skills_store::ai_m
 #[derive(Default)]
 pub(crate) struct Round {
     pub(crate) changed: bool,
-    /// Study sessions came from another device.
-    pub(crate) study: bool,
     /// (note, its title, the added block, the other device).
     pub(crate) conflicts: Vec<(DocId, String, BlockId, String)>,
     /// Notes whose body came from another device, and its name.
@@ -642,6 +744,12 @@ pub(crate) struct Round {
     pub(crate) opened: Vec<(DocId, crate::ai_lock::Opened)>,
     /// A picture had no space to be written: the pictures stopped.
     pub(crate) disk_full: bool,
+    /// Changes wait, for a clock (`ClockReport::message`) or for good
+    /// (`note_waits`): shown as the round's error, everything else having
+    /// synced.
+    pub(crate) clock: Option<String>,
+    /// The account is full: changes wait here.
+    pub(crate) no_room: bool,
 }
 
 /// The notices for titles that clashed in a round: one per note (its last
@@ -808,6 +916,11 @@ pub(crate) fn renamed_both(kept: &str, dropped: &str, device: &str) -> String {
     format!("Renamed here and on {device}: \u{201C}{kept}\u{201D} was kept, \u{201C}{dropped}\u{201D} was dropped.")
 }
 
+/// One note renamed elsewhere while its title was typed here (`keep_name`).
+pub(crate) fn renamed_while_typed(kept: &str, dropped: &str) -> String {
+    format!("Renamed while you were typing: \u{201C}{kept}\u{201D} was kept, \u{201C}{dropped}\u{201D} was dropped.")
+}
+
 /// A failed round in words for the card's details: a full disk (here,
 /// or the hub's, which is on this Mac too) in its own sentence.
 pub(crate) fn round_error(e: &learning_skills_sync::SyncError) -> String {
@@ -830,15 +943,64 @@ pub(crate) fn others_couldnt_sync(refused: &[String]) -> Option<String> {
     }
 }
 
-/// What the card says for the last round's error.
-pub(crate) fn card_words(error: &str) -> &'static str {
-    if error == learning_skills_engine::DISK_FULL { learning_skills_engine::DISK_FULL } else { LAST_SYNC_FAILED }
+/// The line for files that changed in this Mac's library since they came,
+/// so no device got them: the one's name, or how many.
+pub(crate) fn damaged_line(names: &[String]) -> Option<String> {
+    let rest = "since it was added, so your other devices can\u{2019}t get it. Putting the original back in the library\u{2019}s folder fixes that.";
+    match names {
+        [] => None,
+        [one] => Some(format!("The file \u{201C}{}\u{201D} on this Mac was changed or damaged {rest}", one.strip_prefix("files/").unwrap_or(one))),
+        many => Some(format!("{} files on this Mac were changed or damaged since they were added, so your other devices can\u{2019}t get them. Putting the originals back in the library\u{2019}s folder fixes that.", many.len())),
+    }
 }
 
-fn run_round(hub: learning_skills_hub::SharedHub) -> Result<Round, String> {
+/// What the card says for the last round's error: a full disk and a wrong
+/// clock in their own words, as only the person can put those right.
+pub(crate) fn card_words(error: &str) -> &str {
+    if error == learning_skills_engine::DISK_FULL || error.contains(learning_skills_sync::CLOCK_WORDS) { error } else { LAST_SYNC_FAILED }
+}
+
+/// What a round that went through still has to say.
+pub(crate) fn said_after(round: &Round) -> Option<String> {
+    if round.disk_full {
+        return Some(learning_skills_engine::DISK_FULL.into());
+    }
+    round.clock.clone().or_else(|| round.no_room.then(|| crate::account_sync::no_room(true)))
+}
+
+pub(crate) fn run_round(hub: learning_skills_hub::SharedHub) -> Result<Round, String> {
     let conn = persistence::open().map_err(|e| e.to_string())?;
-    let report = sync_once(&conn, &LocalWithAssets { hub, assets: persistence::assets_dir() }).map_err(|e| round_error(&e))?;
-    let mut round = Round { disk_full: report.files.disk_full, ..Round::default() };
+    round_with(&conn, &LocalWithAssets { hub, assets: persistence::assets_dir() }, learning_skills_engine::DISK_FULL).map_err(|e| round_error(&e))
+}
+
+/// A round with the account's server.
+pub(crate) fn run_account_round(t: &learning_skills_net::HttpTransport) -> Result<Round, crate::account_sync::Failed> {
+    let conn = persistence::open().map_err(|e| crate::account_sync::Failed::Said(e.to_string()))?;
+    round_with(&conn, t, learning_skills_engine::account_sync::SERVER_DISK_FULL).map_err(crate::account_sync::round_failed)
+}
+
+/// The note a server wouldn't take a change of, named.
+fn note_waits(conn: &rusqlite::Connection, report: &learning_skills_sync::SyncReport) -> Option<String> {
+    let title = |uid: &str| {
+        let t: String = conn.query_row("SELECT title FROM cards WHERE uid = ?", [uid], |r| r.get(0)).unwrap_or_default();
+        if t.trim().is_empty() { "Untitled".to_string() } else { t.trim().to_string() }
+    };
+    if let Some(uid) = report.too_big.first() {
+        return Some(format!("\u{201C}{}\u{201D} is over 2 MB, so it can\u{2019}t sync. Shorten it or split it.", title(uid)));
+    }
+    report.not_taken.first().map(|uid| learning_skills_sync::apply::cant_sync(&title(uid)))
+}
+
+/// The account has room for the notes, and none for new pictures and files.
+fn files_wait(report: &learning_skills_sync::SyncReport) -> Option<String> {
+    (report.files.over_plan.is_some() && report.over_plan.is_none()).then(|| crate::account_sync::no_room(false))
+}
+
+/// `full`: what's said when the other side has no room for the pictures and
+/// files this Mac has for it (the notes went).
+fn round_with(conn: &rusqlite::Connection, t: &dyn learning_skills_sync::Transport, full: &str) -> Result<Round, learning_skills_sync::SyncError> {
+    let report = sync_once(conn, t)?;
+    let mut round = Round { disk_full: report.files.disk_full, clock: report.clock.message("this Mac").or_else(|| (report.hub_full.is_some() || matches!(report.files.stopped, Some(learning_skills_sync::TransportError::HubDiskFull(_)))).then(|| full.to_string())).or_else(|| note_waits(conn, &report)).or_else(|| files_wait(&report)), no_room: report.over_plan.is_some(), ..Round::default() };
     let id_of = |uid: &str| -> Option<DocId> {
         conn.query_row("SELECT id FROM cards WHERE uid = ?", [uid], |r| r.get::<_, i64>(0)).ok().map(|id| DocId(id as u64))
     };
@@ -859,7 +1021,9 @@ fn run_round(hub: learning_skills_hub::SharedHub) -> Result<Round, String> {
                     round.from.push((id, device));
                 }
             }
-            Event::StudyChanged => round.study = true,
+            // Study sessions from another device: kept and passed on, with
+            // nothing here that shows them.
+            Event::StudyChanged => {}
             // A pulled lock (or move) cut the saved chats, in the apply's
             // transaction: the open chat is cut on the main thread after.
             Event::ChatsCut { by_move } => round.chats_cut = cut_kind(round.chats_cut, by_move),
@@ -915,21 +1079,23 @@ pub(crate) fn test_hub() -> PhoneHub {
     o.bind = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     o.advertise = false;
     let server = HubServer::start(o).expect("the hub starts");
-    PhoneHub { server, _task: Task::ready(()), syncing: false, again: false, error: None, unencrypted: None, pairing: None }
+    PhoneHub { server, _task: Task::ready(()), syncing: false, again: false, error: None, unencrypted: None, pairing: None, qr: None }
+}
+
+/// This Mac's own hub's id: made once.
+pub(crate) fn own_hub_id() -> String {
+    persistence::read_meta(META_ID).unwrap_or_else(|| {
+        let id = log::new_uid();
+        persistence::write_meta(META_ID, &id);
+        id
+    })
 }
 
 /// The hub, the sender of its rounds' ticks, and where its wakes come.
 #[allow(clippy::type_complexity)]
 fn start_server(relay: crate::ai_relay::MacRelay) -> std::io::Result<(HubServer, Option<String>, async_channel::Sender<()>, async_channel::Receiver<()>)> {
     let conn = persistence::open().map_err(|e| std::io::Error::other(e.to_string()))?;
-    let hub_id = match persistence::read_meta(META_ID) {
-        Some(id) => id,
-        None => {
-            let id = log::new_uid();
-            persistence::write_meta(META_ID, &id);
-            id
-        }
-    };
+    let hub_id = own_hub_id();
     let name = log::device_name(&conn);
     let library_id = log::library_id(&conn);
     let (tx, rx) = async_channel::unbounded::<()>();
@@ -1026,7 +1192,7 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: boo
 }
 
 /// The "Sync with iPhone" card, while it's open.
-pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement> {
+pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> Option<AnyElement> {
     if !ws.phone_panel {
         return None;
     }
@@ -1051,6 +1217,15 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement>
                         .into_any_element()
                 }),
         );
+    // Someone with one paired has the app.
+    let paired = match &ws.sh(cx).phone_hub {
+        Some(h) => !h.server.devices().is_empty(),
+        None => !crate::settings_overlay::SettingsHost::paired_phones(ws).is_empty(),
+    };
+    if !paired {
+        card = card.child(div().id("phone-soon").debug_selector(|| "phone-soon".into()).child(muted(IPHONE_SOON.into())));
+    }
+    let mut page = None;
     match &ws.sh(cx).phone_hub {
         None => {
             card = card.child(muted(PHONE_OFF.into()));
@@ -1064,7 +1239,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement>
                 .when_some(h.unencrypted.clone(), |d, why| {
                     d.child(div().id("phone-unencrypted").text_size(px(crate::design::shape::ui_small())).text_color(color::destructive()).child(why))
                 })
-                .when_some(card_error(h.error.as_deref(), &refused), |d, e| {
+                .when_some(card_error(h.error.as_deref(), &refused).or_else(|| h.server.clock_refused_words()), |d, e| {
                     // The address is for whoever helps: in the details.
                     let details = crate::feedback::details("The last sync didn\u{2019}t finish", &format!("{e} (this Mac at {addr})"));
                     d.child(
@@ -1072,7 +1247,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement>
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().flex_1().min_w_0().text_size(px(crate::design::shape::ui_small())).text_color(color::destructive()).child(card_words(&e)))
+                            .child(div().flex_1().min_w_0().text_size(px(crate::design::shape::ui_small())).text_color(color::destructive()).child(card_words(&e).to_string()))
                             // Beside an error it's a link, as everywhere else.
                             .child(
                                 div()
@@ -1090,12 +1265,20 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement>
                 })
                 .when_some(others_couldnt_sync(&refused), |d, line| {
                     d.child(div().id("phone-disk-full-others").text_size(px(crate::design::shape::ui_small())).text_color(color::destructive()).child(line))
+                })
+                .when_some(damaged_line(&h.server.damaged_files()), |d, line| {
+                    d.child(div().id("phone-damaged-files").text_size(px(crate::design::shape::ui_small())).text_color(color::destructive()).child(line))
                 });
             let devices: Vec<PairedDevice> = h.server.devices();
+            let qr = h.qr.clone();
             let pair_button = |cx: &mut Context<Workspace>| {
                 div().flex().child(button("phone-pair", "Pair an iPhone\u{2026}", true).on_click(cx.listener(|ws, _, _, cx| ws.pair_phone(cx))))
             };
             card = match pair_state(h.server.code(), h.pairing.as_deref(), &devices) {
+                PairState::Code(code, left) if qr.is_some() => {
+                    page = qr.map(|qr| crate::pair_code::render(&qr, &code, left, window, cx));
+                    card
+                }
                 PairState::Code(code, left) => card.child(muted(CODE_HOW.into())).child(
                     div()
                         .flex()
@@ -1146,6 +1329,7 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> Option<AnyElement>
             .pt(px(96.))
             .on_mouse_down(MouseButton::Left, cx.listener(|ws, _, _, cx| ws.toggle_phone_panel(cx)))
             .child(card)
+            .children(page)
             .into_any_element(),
     )
 }
@@ -1224,8 +1408,12 @@ pub(crate) const PHONE_ON: &str = "Your notes sync over this Wi-Fi.";
 /// The card's line while sync with iPhone is off.
 pub(crate) const PHONE_OFF: &str = "Off. Turn it on to sync your notes with your iPhone over this Wi-Fi.";
 
+/// Until the iPhone app is in the App Store: take it out then, here, in
+/// Settings › Sync and in the welcome note "Your iPhone".
+pub(crate) const IPHONE_SOON: &str = "The iPhone app isn\u{2019}t out yet.";
+
 /// Above a pairing code: where to type it (the iPhone's own button).
-pub(crate) const CODE_HOW: &str = "On your iPhone, open Robora and choose Pair with my Mac, then type this code.";
+pub(crate) const CODE_HOW: &str = "On your iPhone, open Limaci and choose Pair with Your Mac, then type this code.";
 
 /// Beside a pairing code, `left` seconds before it expires.
 pub(crate) fn code_left(left: u64) -> String {
@@ -1314,6 +1502,46 @@ mod words_tests {
         let other = super::round_error(&SyncError::Transport(TransportError::Permanent("something else".into())));
         assert_eq!(other, "something else");
         assert_eq!(super::card_words(&other), super::LAST_SYNC_FAILED);
+        let clock = format!("Turn on Set Automatically in {}.", learning_skills_sync::CLOCK_WORDS);
+        assert_eq!(super::card_words(&clock), clock);
+    }
+
+    /// An account without room for files says so, and that writing goes on;
+    /// full for the notes as well, only that is said.
+    #[test]
+    fn a_full_account_says_what_waits() {
+        use crate::persistence;
+        use learning_skills_sync::{Change, PullResult, PushResult, Transport, TransportError};
+        struct Full {
+            to: super::LocalWithAssets,
+            notes: bool,
+        }
+        impl Transport for Full {
+            fn push(&self, changes: &[Change]) -> Result<PushResult, TransportError> {
+                if self.notes { Err(TransportError::OverPlan("full".into())) } else { self.to.push(changes) }
+            }
+            fn pull(&self, after: Option<u64>, limit: usize) -> Result<PullResult, TransportError> {
+                self.to.pull(after, limit)
+            }
+            fn put_asset(&self, _: &str, _: &[u8], _: &str) -> Result<(), TransportError> {
+                Err(TransportError::OverPlan("full".into()))
+            }
+        }
+        let _dir = persistence::TestDir::new("account-no-room");
+        let mut lib = learning_skills_core::Library::new();
+        lib.create_note("SYNC TEST", None).unwrap();
+        persistence::save_changes(&mut lib);
+        let conn = persistence::open().unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        learning_skills_store::assets::add(&conn, png.get_ref(), "png", None).unwrap();
+        let said = |notes: bool| {
+            let hub = std::sync::Arc::new(std::sync::Mutex::new(learning_skills_hub::Hub::in_memory(&learning_skills_store::log::library_id(&conn))));
+            let t = Full { to: super::LocalWithAssets { hub, assets: persistence::assets_dir() }, notes };
+            super::said_after(&super::round_with(&conn, &t, "the disk").unwrap()).unwrap()
+        };
+        assert_eq!(said(true), "Your account is full. For now, new changes stay on the device where you make them. You can keep writing. Need more room? Write to feedback@limaci.com.");
+        assert_eq!(said(false), "Your account has no room for new pictures, recordings and files. They stay on this Mac for now. Notes need much less room, so you can keep writing. Need more room? Write to feedback@limaci.com.");
     }
 
     /// A device the Mac's full disk refused: the card says the full disk
@@ -1332,13 +1560,25 @@ mod words_tests {
         assert_eq!(others_couldnt_sync(&three).as_deref(), Some("Your other devices couldn\u{2019}t sync either."));
     }
 
+    /// Files changed in the library's folder, so no device got them: the
+    /// card names one, or says how many.
+    #[test]
+    fn the_card_names_a_damaged_file() {
+        use super::damaged_line;
+        assert_eq!(damaged_line(&[]), None);
+        let one = damaged_line(&["files/ab12cd34-SYNC TEST.pdf".to_string()]).unwrap();
+        assert!(one.starts_with("The file \u{201C}ab12cd34-SYNC TEST.pdf\u{201D} on this Mac was changed or damaged"), "{one}");
+        assert!(damaged_line(&["a.png".to_string(), "b.png".to_string()]).unwrap().starts_with("2 files on this Mac"));
+    }
+
     /// mac-pairing-words.md: one idea a line, the iPhone's own button
     /// named, and Title Case on the buttons.
     #[test]
     fn the_phone_card_speaks_plainly() {
         assert_eq!(super::PHONE_ON, "Your notes sync over this Wi-Fi.");
         assert_eq!(super::PHONE_OFF, "Off. Turn it on to sync your notes with your iPhone over this Wi-Fi.");
-        assert_eq!(super::CODE_HOW, "On your iPhone, open Robora and choose Pair with my Mac, then type this code.");
+        assert_eq!(super::IPHONE_SOON, "The iPhone app isn\u{2019}t out yet.");
+        assert_eq!(super::CODE_HOW, "On your iPhone, open Limaci and choose Pair with Your Mac, then type this code.");
         assert_eq!(super::code_left(299), "This code works for 4:59");
         assert_eq!(super::code_left(5), "This code works for 0:05");
         assert_eq!(super::CODE_EXPIRED, "This code has expired.");
@@ -1355,7 +1595,7 @@ mod words_tests {
         // Copy Details beside the error is a link, as in the other five places.
         assert!(!src.contains(&format!("button(\"phone-copy-{}\"", "details")), "Copy Details is a link, not a button");
         let welcome = include_str!("welcome.rs");
-        assert!(welcome.contains("choose **Turn On**, then **Pair an iPhone\\u{2026}**. On your iPhone, choose **Pair with my Mac** and type the code."));
+        assert!(welcome.contains("choose **Turn On**, then **Pair an iPhone\\u{2026}**. On your iPhone, choose **Pair with Your Mac** and type the code."));
         assert!(!welcome.contains("pick this Mac from the list"), "a single Mac skips the list");
         for s in [super::START_FAILED, super::LAST_SYNC_FAILED] {
             assert!(s.contains("unchanged"), "says what was kept: {s}");
@@ -1376,12 +1616,15 @@ mod pair_state_tests {
     /// means it paired, and none means the code ran out.
     #[test]
     fn a_code_ends_paired_or_expired() {
-        let before = vec!["a".to_string()];
+        let before = vec![("a".to_string(), 0)];
         let devices = [dev("a", "Old iPhone")];
         assert_eq!(pair_state(Some(("123456".into(), 30)), Some(&before), &devices), PairState::Code("123456".into(), 30));
         assert_eq!(pair_state(None, Some(&before), &devices), PairState::Expired);
         let now = [dev("a", "Old iPhone"), dev("b", "Sam\u{2019}s iPhone")];
         assert_eq!(pair_state(None, Some(&before), &now), PairState::Paired("Sam\u{2019}s iPhone".into()));
+        assert_eq!(pair_state(Some(("123456".into(), 30)), Some(&before), &now), PairState::Paired("Sam\u{2019}s iPhone".into()), "by the QR code: the digits are good still");
+        let again = [PairedDevice { paired_at: 9, ..dev("a", "Old iPhone") }];
+        assert_eq!(pair_state(None, Some(&before), &again), PairState::Paired("Old iPhone".into()), "paired once more");
         assert_eq!(pair_state(None, None, &now), PairState::Idle, "no code asked for (or cancelled)");
     }
 }

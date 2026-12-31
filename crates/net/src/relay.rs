@@ -152,7 +152,7 @@ pub enum StartError {
     Answered,
     /// The chat has lines on the Mac the phone hadn't seen: 409.
     Behind,
-    /// Its clock time is more than a day ahead of the Mac's: 400.
+    /// Its clock time is more than ten minutes ahead of the Mac's: 400.
     FarAhead,
     /// The Mac's chats aren't converted for sync: 409.
     NotReady,

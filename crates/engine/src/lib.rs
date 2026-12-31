@@ -19,6 +19,8 @@
 compile_error!("the `test-files` feature is for tests only, never a release build");
 
 pub mod account;
+pub mod account_again;
+pub mod account_sync;
 #[cfg(test)]
 mod test_ports;
 pub mod agent;
@@ -29,13 +31,21 @@ mod block_edit;
 mod blocks;
 pub mod drawers;
 mod ids;
+pub mod left_here;
+pub mod pack_hidden;
+pub mod pack_server;
 pub mod packs;
+pub mod pair_library;
+mod range;
+pub mod recordings;
 mod study;
+pub mod sync_place;
 pub mod trash;
 pub use study::{SessionView, StudyItemView};
 pub use packs::{PackFinding, PackImported, PackLeftOut, PackLicence, PackMeta, PackNote, PackPicture, PackPreview, pack_licences, pack_subjects};
-pub use block_edit::{BlockEdit, Mark};
+pub use block_edit::{BlockEdit, Mark, MarksOn};
 pub use blocks::{BackspaceDone, BlockKindChoice, NOT_A_TABLE, SeenBlock, SplitDone, TableView};
+pub use range::{RangeCopy, RangePreview, SelectableNote, TextPlace};
 pub use ai_levels::{AiLevelChoice, AiLevelView};
 /// The round-trip check the phone's Markdown editing uses (for the
 /// corpus example).
@@ -103,7 +113,7 @@ pub enum EngineError {
     /// to go once the note is shorter. Everything else synced.
     #[error("\u{201C}{title}\u{201D} is over 2 MB; shorten it or split it")]
     TooBig { title: String },
-    /// A scanned or pasted code that isn't a Robora pairing code, or is
+    /// A scanned or pasted code that isn't a Limaci pairing code, or is
     /// damaged: what it is, in words.
     #[error("{message}")]
     NotOurCode { message: String },
@@ -119,6 +129,10 @@ pub enum EngineError {
     /// and it never falls back to HTTP.
     #[error("{}", MAC_NOT_ENCRYPTING)]
     MacNotEncrypting,
+    /// The Mac moved its notes to an account: sign in to it to go on.
+    /// Nothing waiting here is lost.
+    #[error("Your Mac moved your notes to an account. Sign in with the same email to keep this device in sync.")]
+    Moved,
 }
 
 /// `EngineError::MacNotEncrypting`'s words, as the Mac's own card says it.
@@ -217,7 +231,7 @@ pub(crate) fn checked_links(runs: &[Run], stored: &RichText) -> Result<(), Engin
     }
 }
 
-fn capped_markdown_len(bytes: usize) -> Result<(), EngineError> {
+pub(crate) fn capped_markdown_len(bytes: usize) -> Result<(), EngineError> {
     if bytes > caps::MARKDOWN {
         return Err(EngineError::Other { message: "This note is too long to save (over 16 MB).".into() });
     }
@@ -238,7 +252,9 @@ impl From<TransportError> for EngineError {
             // Protocol 2's refusals, as today's cases until the apps have
             // their own (with the Swift switch that lists every case).
             TransportError::SignedOut => EngineError::Unauthorized,
-            e @ (TransportError::OverPlan(_) | TransportError::Moved(_)) => EngineError::Other { message: e.to_string() },
+            // Where to isn't the Mac's to say: the app has its own server.
+            TransportError::Moved(_) => EngineError::Moved,
+            e @ (TransportError::OverPlan(_) | TransportError::WentBack | TransportError::Clock(_)) => EngineError::Other { message: e.to_string() },
         }
     }
 }
@@ -557,6 +573,9 @@ struct State {
     /// The device each note's body last came from (for "also edited on").
     last_editor: HashMap<String, String>,
     lib: Library,
+    /// `lib` may not be what's stored, and reading it again failed
+    /// (`reread_library`): nothing is saved from it until a read works.
+    stale: bool,
     uid_of: HashMap<DocId, String>,
     id_of: HashMap<String, DocId>,
     search: SearchIndex,
@@ -575,24 +594,33 @@ impl State {
             open_note: None,
             last_editor: HashMap::new(),
             lib,
+            stale: false,
             uid_of: HashMap::new(),
             id_of: HashMap::new(),
             search: SearchIndex::default(),
             live_turns: HashMap::new(),
         };
         s.refresh_ids()?;
+        // One that can't go in now is tried again at the next open.
+        _ = s.settle_recordings();
         Ok(s)
     }
 
     fn refresh_ids(&mut self) -> rusqlite::Result<()> {
+        (self.uid_of, self.id_of) = self.read_ids()?;
+        Ok(())
+    }
+
+    /// Each note's uid by its id, and its id by its uid, as stored.
+    #[allow(clippy::type_complexity)]
+    fn read_ids(&self) -> rusqlite::Result<(HashMap<DocId, String>, HashMap<String, DocId>)> {
         let rows: Vec<(i64, String)> = self
             .conn
             .prepare("SELECT id, uid FROM cards")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        self.uid_of = rows.iter().map(|(id, uid)| (DocId(*id as u64), uid.clone())).collect();
-        self.id_of = rows.into_iter().map(|(id, uid)| (uid, DocId(id as u64))).collect();
-        Ok(())
+        let uid_of = rows.iter().map(|(id, uid)| (DocId(*id as u64), uid.clone())).collect();
+        Ok((uid_of, rows.into_iter().map(|(id, uid)| (uid, DocId(id as u64))).collect()))
     }
 
     fn id(&self, uid: &str) -> Result<DocId, EngineError> {
@@ -607,16 +635,21 @@ impl State {
     /// note, it's locked from the AI too, in the same transaction (0a §3):
     /// on every device, by the engine, never a moment open.
     fn create(&mut self, title: String, parent: Option<DocId>) -> Result<String, EngineError> {
+        self.writable()?;
         let id = self.lib.create_note(title, parent).ok_or(EngineError::NotFound)?;
         let parent_uid = parent.map(|p| self.uid(p));
-        learning_skills_store::save_changes_then_in(&self.conn, &mut self.lib, learning_skills_store::now(), |conn| {
+        let saved = learning_skills_store::save_changes_then_in(&self.conn, &mut self.lib, learning_skills_store::now(), |conn| {
             let Some(p) = parent_uid.as_deref().filter(|p| !p.is_empty()) else { return Ok(()) };
             if ai_marks::ai_level_in(conn, p)? == ai_marks::AiLevel::Locked {
                 let uid: String = conn.query_row("SELECT uid FROM cards WHERE id = ?", [id.0 as i64], |r| r.get(0))?;
                 ai_marks::set_ai_level_in(conn, &uid, ai_marks::AiLevel::Locked)?;
             }
             Ok(())
-        })?;
+        });
+        if saved.is_err() {
+            let _ = self.reread_library();
+        }
+        saved?;
         self.refresh_ids()?;
         Ok(self.uid(id))
     }
@@ -634,10 +667,75 @@ impl State {
         blocks
     }
 
+    ///
+    /// Refused (a full disk, say): the notes in memory are what's stored
+    /// again. Left changed, the same edit tried once more would find
+    /// nothing to change and say it was saved.
     fn save(&mut self) -> Result<(), EngineError> {
-        self.unlink_new_unsafe()?;
-        save_changes_in(&self.conn, &mut self.lib, learning_skills_store::now())?;
+        self.save_then(|_| Ok(()))
+    }
+
+    /// `save`, with `after` in the same transaction: if it fails, nothing
+    /// is saved.
+    fn save_then(&mut self, after: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> Result<(), EngineError> {
+        self.writable()?;
+        let saved = self
+            .unlink_new_unsafe()
+            .and_then(|()| Ok(learning_skills_store::save_changes_then_in(&self.conn, &mut self.lib, learning_skills_store::now(), after)?));
+        if saved.is_err() {
+            // The save's own error is the one told.
+            let _ = self.reread_library();
+        }
+        saved?;
         Ok(self.refresh_ids()?)
+    }
+
+    /// The notes in memory become what's stored, whatever was changed in
+    /// memory and not saved. Call it whenever the two may differ: after a
+    /// write that failed, or one made past this memory.
+    ///
+    /// If the read fails, the notes stay as they are, to look at, and
+    /// every save is refused (`writable`) until a read works: the next
+    /// call to the engine tries first (`Engine::with`).
+    fn reread_library(&mut self) -> Result<(), EngineError> {
+        self.stale = true;
+        #[cfg(test)]
+        {
+            REREADS.with(|r| r.set(r.get() + 1));
+            if FAIL_REREADS.with(|f| f.get()) {
+                return Err(EngineError::Other { message: "a read failed for a test".into() });
+            }
+        }
+        let lib = learning_skills_store::read_library(&self.conn)?;
+        self.refresh_ids()?;
+        self.lib = lib;
+        self.stale = false;
+        Ok(())
+    }
+
+    /// `reread_library`, reading only the notes in `changed` again: after
+    /// a sync's batch. If the read fails, the notes stay as they are and
+    /// every save is refused, as there.
+    fn reread_changed(&mut self, changed: &[&str]) -> Result<(), EngineError> {
+        self.stale = true;
+        #[cfg(test)]
+        if FAIL_REREADS.with(|f| f.get()) {
+            return Err(EngineError::Other { message: "a read failed for a test".into() });
+        }
+        // The ids first: once the notes are read, nothing may fail. A
+        // changed note is found by the ids before and after: one missing
+        // from either would keep its old blocks.
+        let (uid_of, id_of) = self.read_ids()?;
+        let ids = changed.iter().flat_map(|u| [self.id_of.get(*u), id_of.get(*u)]).flatten().copied().collect();
+        self.lib = learning_skills_store::read_library_reusing(&self.conn, &mut self.lib, &ids)?;
+        (self.uid_of, self.id_of) = (uid_of, id_of);
+        self.stale = false;
+        Ok(())
+    }
+
+    /// First in everything that changes the notes, before memory does.
+    fn writable(&self) -> Result<(), EngineError> {
+        if self.stale { Err(EngineError::Other { message: NOT_READ.into() }) } else { Ok(()) }
     }
 
     /// A link new to its note, to a plainly dangerous target
@@ -730,6 +828,9 @@ pub struct Engine {
     off_wifi: std::sync::atomic::AtomicBool,
     /// The last sync round's hub didn't take File blocks' files.
     files_wait: std::sync::atomic::AtomicBool,
+    /// A Mac with another library took this device's code, and the person
+    /// hasn't said what then (`pair_library`). In memory only.
+    other_mac: Mutex<Option<pair_library::OtherMac>>,
     /// The longest a sync round has held `state` (tests measure it).
     #[cfg(test)]
     longest_hold: Mutex<std::time::Duration>,
@@ -754,6 +855,10 @@ impl Engine {
     fn with<T>(&self, f: impl FnOnce(&mut State) -> Result<T, EngineError>) -> Result<T, EngineError> {
         guard(|| {
             let mut s = self.state.lock().map_err(|_| EngineError::Other { message: "engine poisoned".into() })?;
+            if s.stale {
+                // Still not: the notes can be read as they are.
+                let _ = s.reread_library();
+            }
             f(&mut s)
         })
     }
@@ -779,6 +884,7 @@ impl Engine {
                 ai_links: Mutex::new(Default::default()),
                 off_wifi: std::sync::atomic::AtomicBool::new(false),
                 files_wait: std::sync::atomic::AtomicBool::new(false),
+                other_mac: Mutex::default(),
                 #[cfg(test)]
                 longest_hold: Mutex::default(),
             })
@@ -853,6 +959,7 @@ impl Engine {
     /// " (copy)" fits.
     pub fn duplicate_note(&self, uid: String) -> Result<String, EngineError> {
         self.with(|s| {
+            s.writable()?;
             let src = s.id(&uid)?;
             let doc = s.lib.get(src).ok_or(EngineError::NotFound)?.clone();
             let parent = s.lib.parent(src);
@@ -863,7 +970,7 @@ impl Engine {
             if let Some(d) = s.lib.get_mut(copy) {
                 d.blocks = blocks;
             }
-            learning_skills_store::save_changes_then_in(&s.conn, &mut s.lib, learning_skills_store::now(), |conn| {
+            let saved = learning_skills_store::save_changes_then_in(&s.conn, &mut s.lib, learning_skills_store::now(), |conn| {
                 // Under a locked parent it reads locked already; its own
                 // mark says so too, wherever it's moved later.
                 if level != ai_marks::AiLevel::None {
@@ -871,7 +978,11 @@ impl Engine {
                     ai_marks::set_ai_level_in(conn, &uid, level)?;
                 }
                 Ok(())
-            })?;
+            });
+            if saved.is_err() {
+                let _ = s.reread_library();
+            }
+            saved?;
             s.refresh_ids()?;
             Ok(s.uid(copy))
         })
@@ -880,6 +991,7 @@ impl Engine {
     pub fn rename(&self, uid: String, title: String) -> Result<(), EngineError> {
         capped("title", &title, caps::TITLE)?;
         self.with(|s| {
+            s.writable()?;
             let id = s.id(&uid)?;
             s.lib.set_title(id, title);
             s.save()
@@ -919,6 +1031,7 @@ impl Engine {
         capped_markdown(&md)?;
         capped_markdown(base.as_deref().unwrap_or_default())?;
         self.with(|s| {
+            s.writable()?;
             let id = s.id(&uid)?;
             let doc = s.lib.get(id).ok_or(EngineError::NotFound)?;
             // Blocks Markdown can't show weren't in what was edited: the
@@ -935,10 +1048,12 @@ impl Engine {
                     // the same block has the same id on all three sides.
                     ids::keep_ids(&current, &mut base);
                     ids::keep_ids(&base, &mut ours);
+                    let mut theirs = current.clone();
+                    ids::tables_as_edited(&base, &ours, &mut theirs);
                     let rows = learning_skills_store::rows_of;
                     let device = s.last_editor.get(&uid).cloned().unwrap_or_else(|| "another device".into());
                     // Ours is the later side: an edit in progress.
-                    let (merged, added) = learning_skills_sync::merge::merge(&rows(&base), &rows(&ours), &rows(&current), "2", "1", &device);
+                    let (merged, added) = learning_skills_sync::merge::merge(&rows(&base), &rows(&ours), &rows(&theirs), "2", "1", &device);
                     twins = added.into_iter().map(|b| b as u64).collect();
                     learning_skills_store::blocks_from_rows(merged)
                 }
@@ -970,6 +1085,7 @@ impl Engine {
     /// this session, never one that came in by sync.
     pub fn delete_if_blank(&self, uid: String) -> Result<bool, EngineError> {
         self.with(|s| {
+            s.writable()?;
             let Ok(id) = s.id(&uid) else { return Ok(false) };
             if !s.lib.is_blank(id) {
                 return Ok(false);
@@ -983,6 +1099,7 @@ impl Engine {
     /// Delete the note and everything under it.
     pub fn delete(&self, uid: String) -> Result<(), EngineError> {
         self.with(|s| {
+            s.writable()?;
             let id = s.id(&uid)?;
             s.lib.remove(id);
             s.save()
@@ -993,6 +1110,7 @@ impl Engine {
     /// `before_uid` (`None`: last).
     pub fn move_note(&self, uid: String, parent_uid: Option<String>, before_uid: Option<String>) -> Result<(), EngineError> {
         self.with(|s| {
+            s.writable()?;
             let id = s.id(&uid)?;
             let parent = parent_uid.as_deref().map(|p| s.id(p)).transpose()?;
             let siblings: Vec<DocId> = match parent {
@@ -1137,6 +1255,7 @@ impl Engine {
     /// The request to the Mac is made with the engine released, so the
     /// notes stay usable while it waits.
     pub fn pair(&self, host: String, port: u16, code: String) -> Result<PairResult, EngineError> {
+        self.leave_other_mac();
         capped("address", &host, caps::ADDRESS)?;
         capped("code", &code, caps::CODE)?;
         let (device_id, device_name) = self.with(|s| Ok((log::device_id(&s.conn), log::device_name(&s.conn))))?;
@@ -1153,6 +1272,7 @@ impl Engine {
         // token go, or a new Mac or new keys would be "MacKeyChanged" on
         // every sync. It upgrades to TLS again from here (§5).
         self.with(|s| {
+            pair_library::check(&s.conn, &p.library_id)?;
             log::enable_sync(&s.conn, Some(&p.library_id))?;
             // Another hub than before (a new Mac): read from its start,
             // and what it lacks goes to it (hub-went-back.md).
@@ -1162,7 +1282,8 @@ impl Engine {
             }
             write_meta_in(&s.conn, META_HUB_NEXT_TOKEN, "")?;
             Ok(())
-        })?;
+        })
+        .inspect_err(|e| self.hold_other_mac(e, &p, None, &host, port))?;
         Ok(PairResult { token: p.token, hub_id: p.hub_id })
     }
 
@@ -1179,6 +1300,9 @@ impl Engine {
     /// sent; then the key is pinned here for every sync. The network runs
     /// with the engine released.
     pub fn pair_with_link(&self, link: String) -> Result<PairLinkResult, EngineError> {
+        // First: what waits is an earlier Mac's answer, and a code that's no
+        // good any more must not leave it standing for this one's.
+        self.leave_other_mac();
         let l = learning_skills_net::PairLink::parse(&link, unix_now()).map_err(link_error)?;
         let (device_id, device_name) = self.with(|s| Ok((log::device_id(&s.conn), log::device_name(&s.conn))))?;
         let p = guard(|| {
@@ -1188,6 +1312,7 @@ impl Engine {
             })
         })?;
         self.with(|s| {
+            pair_library::check(&s.conn, &p.library_id)?;
             log::enable_sync(&s.conn, Some(&p.library_id))?;
             learning_skills_sync::paired_with(&s.conn, &p.hub_id)?;
             write_meta_in(&s.conn, META_HUB_PIN, &l.pin.to_text())?;
@@ -1195,7 +1320,8 @@ impl Engine {
             // A new pairing: no upgrade's token pending any more.
             write_meta_in(&s.conn, META_HUB_NEXT_TOKEN, "")?;
             Ok(())
-        })?;
+        })
+        .inspect_err(|e| self.hold_other_mac(e, &p, Some(&l), &l.host, l.port))?;
         Ok(PairLinkResult { token: p.token, hub_id: p.hub_id, hub_name: l.name, host: l.host, port: l.port })
     }
 
@@ -1207,6 +1333,7 @@ impl Engine {
         capped("picture's type", &ext, caps::EXT)?;
         capped("picture's name", name.as_deref().unwrap_or_default(), caps::TITLE)?;
         self.with(|s| {
+            s.writable()?;
             let id = s.id(&uid)?;
             let src = learning_skills_store::assets::add(&s.conn, &bytes, &ext, name.as_deref())
                 .map_err(|e| EngineError::Other { message: format!("can't add the picture: {e}") })?;
@@ -1227,11 +1354,16 @@ impl Engine {
     /// The pictures that couldn't sync, with the note each is in: names
     /// and reasons only.
     pub fn picture_failures(&self) -> Result<Vec<PictureFailure>, EngineError> {
-        let failed: Vec<(String, String)> = self.picture_failures.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(n, r)| (n.clone(), r.clone())).collect();
-        if failed.is_empty() {
-            return Ok(Vec::new());
-        }
+        let mut failed = self.picture_failures.lock().unwrap_or_else(|e| e.into_inner()).clone();
         self.with(|s| {
+            // Refused here before the app was last opened: still said.
+            let before: Vec<String> = learning_skills_store::assets::refused_here(&s.conn)?.into_iter().filter(|n| !failed.contains_key(n)).collect();
+            for name in &before {
+                failed.entry(name.clone()).or_insert_with(|| picture_reason(&learning_skills_sync::files::PictureProblem::NotAPicture));
+            }
+            if failed.is_empty() {
+                return Ok(Vec::new());
+            }
             // Which note shows each, in tree order (the first one found).
             let mut found: std::collections::HashMap<String, DocId> = std::collections::HashMap::new();
             fn walk(s: &State, ids: &[DocId], found: &mut std::collections::HashMap<String, DocId>) {
@@ -1247,6 +1379,8 @@ impl Engine {
             walk(s, s.lib.roots(), &mut found);
             Ok(failed
                 .into_iter()
+                // From before, and in no note any more: nothing to say.
+                .filter(|(name, _)| found.contains_key(name) || !before.contains(name))
                 .map(|(name, reason)| {
                     // A drawing (`x.svg.png`) is shown by its SVG's note.
                     let id = found.get(&name).or_else(|| name.strip_suffix(".png").and_then(|svg| found.get(svg))).copied();
@@ -1267,6 +1401,7 @@ impl Engine {
     #[cfg(feature = "test-files")]
     pub fn add_file_for_tests(&self, uid: String, after_block: Option<u64>, bytes: Vec<u8>, name: String) -> Result<u64, EngineError> {
         self.with(|s| {
+            s.writable()?;
             let id = s.id(&uid)?;
             let path = learning_skills_store::files::add(&s.conn, &bytes, &name).map_err(|message| EngineError::Other { message })?;
             let block = Block::new(BlockId(random_block_id()), BlockKind::File { path, name });
@@ -1347,12 +1482,12 @@ impl Engine {
     pub fn sync_once(&self, host: String, port: u16, token: String, on_wifi: bool, svg_width: u32) -> Result<SyncReport, EngineError> {
         capped("address", &host, caps::ADDRESS)?;
         capped("token", &token, caps::TOKEN)?;
-        let pinned = self.with(|s| hub_pin(&s.conn))?;
+        let (pinned, library) = self.with(|s| Ok((hub_pin(&s.conn)?, log::library_id(&s.conn))))?;
         let t = match pinned {
             Some((pin, tls_port)) => HttpTransport::pinned(&format!("{host}:{tls_port}"), &token, &pin),
             None => HttpTransport::new(&format!("{host}:{port}"), &token),
         };
-        let report = match self.sync_via(&t, on_wifi, svg_width) {
+        let report = match self.sync_via_for(&t, &library, on_wifi, svg_width) {
             // Pinned, and the TLS port doesn't answer: ask the hello (it
             // carries no token, and nothing else goes over HTTP; the
             // engine isn't held). No TLS there: say so. TLS on another
@@ -1367,7 +1502,7 @@ impl Engine {
                     Ok(Some(p)) if p != stored => p,
                     _ => return Err(EngineError::Offline),
                 };
-                let report = self.sync_via(&HttpTransport::pinned(&format!("{host}:{moved}"), &token, &pin), on_wifi, svg_width)?;
+                let report = self.sync_via_for(&HttpTransport::pinned(&format!("{host}:{moved}"), &token, &pin), &library, on_wifi, svg_width)?;
                 self.with(|s| Ok(write_meta_in(&s.conn, META_HUB_TLS_PORT, &moved.to_string())?))?;
                 report
             }
@@ -1398,26 +1533,37 @@ impl Engine {
     pub fn upgrade_to_tls(&self, host: String, port: u16, token: String) -> Result<Option<String>, EngineError> {
         capped("address", &host, caps::ADDRESS)?;
         capped("token", &token, caps::TOKEN)?;
-        let (pinned, pending, device_id) = self.with(|s| {
+        let mac = |s: &State| (log::library_id(&s.conn), learning_skills_store::read_meta_in(&s.conn, log::META_HUB_ID), hub_pin(&s.conn).ok().flatten());
+        let (pinned, pending, device_id, before) = self.with(|s| {
             let pending = learning_skills_store::read_meta_in(&s.conn, META_HUB_NEXT_TOKEN).filter(|h| !h.is_empty());
-            Ok((hub_pin(&s.conn)?, pending, log::device_id(&s.conn)))
+            Ok((hub_pin(&s.conn)?, pending, log::device_id(&s.conn), mac(s)))
         })?;
         let given = learning_skills_net::token_hash(&token);
-        let new = match (pinned, pending) {
+        let (new, pin) = match (pinned, pending) {
             (None, _) => {
                 let Some(up) = guard(|| Ok(learning_skills_net::upgrade(&host, port, &token, &device_id)?))? else { return Ok(None) };
-                self.with(|s| {
-                    write_meta_in(&s.conn, META_HUB_PIN, &up.pin.to_text())?;
-                    write_meta_in(&s.conn, META_HUB_TLS_PORT, &up.tls_port.to_string())?;
-                    Ok(())
-                })?;
-                up.token
+                (up.token, Some((up.pin, up.tls_port)))
             }
             // Still the old token: the new one was lost. Another, pinned.
-            (Some((pin, tls_port)), Some(pending)) if pending != given => guard(|| Ok(learning_skills_net::rotate(&host, tls_port, &token, &pin)?))?,
+            (Some((pin, tls_port)), Some(pending)) if pending != given => (guard(|| Ok(learning_skills_net::rotate(&host, tls_port, &token, &pin)?))?, None),
             _ => return Ok(None),
         };
-        self.with(|s| Ok(write_meta_in(&s.conn, META_HUB_NEXT_TOKEN, &learning_skills_net::token_hash(&new))?))?;
+        // Paired with another Mac meanwhile: this one's key and token are
+        // nothing to it.
+        let kept = self.with(|s| {
+            if mac(s) != before {
+                return Ok(false);
+            }
+            if let Some((pin, tls_port)) = pin {
+                write_meta_in(&s.conn, META_HUB_PIN, &pin.to_text())?;
+                write_meta_in(&s.conn, META_HUB_TLS_PORT, &tls_port.to_string())?;
+            }
+            write_meta_in(&s.conn, META_HUB_NEXT_TOKEN, &learning_skills_net::token_hash(&new))?;
+            Ok(true)
+        })?;
+        if !kept {
+            return Ok(None);
+        }
         Ok(Some(new))
     }
 
@@ -1464,6 +1610,10 @@ impl Engine {
     }
 }
 
+/// What a save says while the notes couldn't be read again, after a write
+/// that failed or a sync.
+pub const NOT_READ: &str = "Your notes couldn\u{2019}t be read again, so nothing was saved. Try again in a moment.";
+
 /// What a round says when it stopped for lack of space, here or on the
 /// Mac's own hub (the Mac's app says the same).
 pub const DISK_FULL: &str = "Your disk is full, so syncing stopped. Nothing was lost; it goes on once there\u{2019}s space.";
@@ -1476,6 +1626,14 @@ pub const MAC_DISK_FULL: &str = "Your Mac\u{2019}s disk is full, so syncing stop
 thread_local! {
     /// Tests: the pictures' writes find the disk full.
     pub(crate) static FULL_FOR_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread's engines read the whole library again.
+    pub(crate) static REREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: reading it again fails.
+    pub(crate) static FAIL_REREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -1511,7 +1669,12 @@ impl Engine {
 
 /// The engine's database as a sync round sees it: held step by step,
 /// never across a network call.
-struct Held<'a>(&'a Engine);
+struct Held<'a> {
+    engine: &'a Engine,
+    /// What the batches stored so far changed: also there when a later
+    /// call of the round fails, for the screen to be told (`sync_via`).
+    stored: std::cell::RefCell<Vec<Event>>,
+}
 
 fn poisoned() -> SyncError {
     SyncError::Caller("engine poisoned".into())
@@ -1519,19 +1682,47 @@ fn poisoned() -> SyncError {
 
 impl Locked for Held<'_> {
     fn run<R>(&self, f: impl FnOnce(&Connection) -> Result<R, SyncError>) -> Result<R, SyncError> {
-        let s = self.0.state.lock().map_err(|_| poisoned())?;
+        let s = self.engine.state.lock().map_err(|_| poisoned())?;
         #[cfg(test)]
-        let _hold = self.0.hold();
+        let _hold = self.engine.hold();
         f(&s.conn)
     }
 
     /// A batch applied: the notes in memory become what's stored, before
     /// any edit here can save over it.
     fn run_apply(&self, f: impl FnOnce(&Connection) -> Result<Vec<Event>, SyncError>) -> Result<Vec<Event>, SyncError> {
-        let mut s = self.0.state.lock().map_err(|_| poisoned())?;
+        let mut s = self.engine.state.lock().map_err(|_| poisoned())?;
         #[cfg(test)]
-        let _hold = self.0.hold();
-        let events = f(&s.conn)?;
+        let _hold = self.engine.hold();
+        let s = &mut *s;
+        let unread = |e: EngineError| SyncError::Caller(e.to_string());
+        if s.stale {
+            // As `Engine::with` does: nothing is applied beside notes
+            // that can't be read.
+            s.reread_library().map_err(unread)?;
+        }
+        let writes = s.conn.total_changes();
+        let events = match f(&s.conn) {
+            Ok(events) => events,
+            Err(e) => {
+                // It may have stored the batch, and failed after (the
+                // cursor's write). The next round finds that batch already
+                // applied and says nothing of it, so it's read, and told,
+                // now: which notes it changed isn't known, so all of them.
+                if s.conn.total_changes() != writes {
+                    let mut all: std::collections::BTreeSet<String> = s.id_of.keys().cloned().collect();
+                    // Not read: no save until it is (`stale`).
+                    let _ = s.reread_library();
+                    // As after a batch that went through: a recording's
+                    // note may be back.
+                    _ = s.settle_recordings();
+                    all.extend(s.id_of.keys().cloned());
+                    self.stored.borrow_mut().push(Event::NotesChanged(all.into_iter().collect()));
+                }
+                return Err(e);
+            }
+        };
+        self.stored.borrow_mut().extend(events.iter().cloned());
         let mut changed: Vec<&str> = Vec::new();
         for e in &events {
             match e {
@@ -1556,38 +1747,41 @@ impl Locked for Held<'_> {
             // keep their blocks (the tree is read whole). Every call here
             // saves before it returns, so normally nothing is unsaved; after
             // a failed save (a full disk) the whole library is read.
-            let ids: std::collections::HashSet<DocId> = changed.iter().filter_map(|u| s.id_of.get(*u).copied()).collect();
-            let old = std::mem::take(&mut s.lib);
-            s.lib = learning_skills_store::read_library_reusing(&s.conn, old, &ids).map_err(SyncError::from)?;
-            s.refresh_ids()?;
+            s.reread_changed(&changed).map_err(unread)?;
+            // A note deleted while its recording ran may be back.
+            _ = s.settle_recordings();
         }
         Ok(events)
     }
 }
 
+/// Who a round is with: how its errors name it, and what it says when
+/// there's no space there.
+pub(crate) struct RoundWith {
+    name: &'static str,
+    disk_full: &'static str,
+    /// The account has no room (402): what's said (`no_room`). The round goes
+    /// on without sending, whatever it then ends in.
+    pub(crate) full: std::cell::RefCell<Option<String>>,
+}
+
+impl RoundWith {
+    pub(crate) fn new(name: &'static str, disk_full: &'static str) -> RoundWith {
+        RoundWith { name, disk_full, full: std::cell::RefCell::new(None) }
+    }
+}
+
+/// Held for a whole round: one at a time.
+pub(crate) type Round<'a> = std::sync::MutexGuard<'a, ()>;
+
 impl Engine {
-    /// `sync_once` over any transport (a fake hub in tests).
-    pub fn sync_via(&self, t: &dyn Transport, on_wifi: bool, svg_width: u32) -> Result<SyncReport, EngineError> {
-        self.off_wifi.store(!on_wifi, std::sync::atomic::Ordering::Relaxed);
-        let sync_err = |e: SyncError| match e {
-            // The Mac's disk, not this device's: before the arm below.
-            SyncError::Transport(TransportError::HubDiskFull(_)) => EngineError::Other { message: MAC_DISK_FULL.into() },
-            e if learning_skills_sync::is_disk_full(&e) => EngineError::Other { message: DISK_FULL.into() },
-            SyncError::Transport(t) => EngineError::from(t),
-            // The Swift API's error for "update this app".
-            SyncError::UpdateNeeded(_) => EngineError::UpgradeRequired,
-            e => EngineError::Other { message: e.to_string() },
-        };
-        let _round = guard(|| self.syncing.lock().map_err(|_| EngineError::Other { message: "engine poisoned".into() }))?;
-        // The notes: the engine held only between network calls, so
-        // edits made meanwhile save at once (and go next round).
-        let r = guard(|| sync_notes_locked(&Held(self), t).map_err(sync_err))?;
-        let too_big = r.too_big.clone();
-        let dropped = titles_dropped(&r.events);
-        let (started_over, notes_sent_back) = (r.started_over.is_some(), r.restated as u32);
+    /// The listener told what a round stored: the notes that changed, and
+    /// the blocks kept twice. Called with `state` not held: a listener may
+    /// call back in.
+    fn tell_stored(&self, events: Vec<Event>) {
         let mut changed = Vec::new();
         let mut conflicts = Vec::new();
-        for e in r.events {
+        for e in events {
             match e {
                 Event::NotesChanged(uids) => changed.extend(uids),
                 // Also reported (`titles_dropped`), and a changed note.
@@ -1604,11 +1798,82 @@ impl Engine {
                 | Event::NotesOpened { .. } => {}
             }
         }
-        let notes: std::collections::BTreeSet<&String> = conflicts.iter().map(|c| &c.0).collect();
+        let Some(l) = self.listener.lock().ok().and_then(|l| l.clone()) else { return };
+        if !changed.is_empty() {
+            changed.sort();
+            changed.dedup();
+            l.on_notes_changed(changed);
+        }
+        for (uid, block) in conflicts {
+            l.on_conflict(uid, block);
+        }
+    }
+
+    /// `sync_once` over any transport (a fake hub in tests).
+    pub fn sync_via(&self, t: &dyn Transport, on_wifi: bool, svg_width: u32) -> Result<SyncReport, EngineError> {
+        let library = self.with(|s| Ok(log::library_id(&s.conn)))?;
+        self.sync_via_for(t, &library, on_wifi, svg_width)
+    }
+
+    /// `sync_via` with the Mac of `library`. A round that waited while this
+    /// device took another library (`put_notes_on_other_mac`) would send
+    /// that one's notes to the old Mac: nothing goes, and the next round is
+    /// with the new one.
+    fn sync_via_for(&self, t: &dyn Transport, library: &str, on_wifi: bool, svg_width: u32) -> Result<SyncReport, EngineError> {
+        let with = RoundWith::new("the Mac", MAC_DISK_FULL);
+        let round = self.round()?;
+        if self.with(|s| Ok(log::library_id(&s.conn)))? != library {
+            return Err(EngineError::Offline);
+        }
+        let report = self.sync_round(&round, t, &with, on_wifi, svg_width)?;
+        drop(round);
+        // A Mac's hub never says it.
+        match with.full.take() {
+            Some(m) => Err(TransportError::OverPlan(m).into()),
+            None => Ok(report),
+        }
+    }
+
+    /// Wait for the round that's running, and hold the next.
+    pub(crate) fn round(&self) -> Result<Round<'_>, EngineError> {
+        guard(|| self.syncing.lock().map_err(|_| EngineError::Other { message: "engine poisoned".into() }))
+    }
+
+    /// One round over `t`: the notes, then the pictures and files.
+    pub(crate) fn sync_round(&self, _round: &Round<'_>, t: &dyn Transport, with: &RoundWith, on_wifi: bool, svg_width: u32) -> Result<SyncReport, EngineError> {
+        self.off_wifi.store(!on_wifi, std::sync::atomic::Ordering::Relaxed);
+        let sync_err = |e: SyncError| match e {
+            // The other side's disk, not this device's: before the arm below.
+            SyncError::Transport(TransportError::HubDiskFull(_)) => EngineError::Other { message: with.disk_full.into() },
+            e if learning_skills_sync::is_disk_full(&e) => EngineError::Other { message: DISK_FULL.into() },
+            SyncError::Transport(t) => EngineError::from(t),
+            // The Swift API's error for "update this app".
+            SyncError::UpdateNeeded(_) => EngineError::UpgradeRequired,
+            e => EngineError::Other { message: e.to_string() },
+        };
+        // The notes: the engine held only between network calls, so
+        // edits made meanwhile save at once (and go next round).
+        let held = Held { engine: self, stored: Default::default() };
+        let r = guard(|| sync_notes_locked(&held, t).map_err(sync_err));
+        // Told first, whether or not the round got to its end: a batch
+        // stored before the connection broke is never pulled again, so no
+        // later round would say it, and an open note would stay old.
+        self.tell_stored(held.stored.into_inner());
+        let r = r?;
+        if r.over_plan.is_some() {
+            with.full.replace(Some(account_sync::no_room("this device", true)));
+        }
+        let (too_big, not_taken) = (r.too_big.clone(), r.not_taken.clone());
+        let clock = r.clock.message(with.name);
+        let hub_full = r.hub_full.is_some();
+        let dropped = titles_dropped(&r.events);
+        let (started_over, notes_sent_back) = (r.started_over.is_some(), r.restated as u32);
+        // (Its notes and blocks were told above.)
+        let conflicted: std::collections::BTreeSet<&String> = r.events.iter().filter_map(|e| if let Event::Conflict { uid, .. } = e { Some(uid) } else { None }).collect();
         let mut report = SyncReport {
             pushed: r.pushed as u32,
             pulled: r.pulled as u32,
-            conflicts: notes.len() as u32,
+            conflicts: conflicted.len() as u32,
             pictures_up: 0,
             pictures_down: 0,
             pictures_failed: 0,
@@ -1632,16 +1897,6 @@ impl Engine {
         })?;
         // Outside the lock: a listener may call back in.
         let listener = self.listener.lock().ok().and_then(|l| l.clone());
-        if let Some(l) = &listener {
-            if !changed.is_empty() {
-                changed.sort();
-                changed.dedup();
-                l.on_notes_changed(changed);
-            }
-            for (uid, block) in conflicts {
-                l.on_conflict(uid, block);
-            }
-        }
         // The pictures, on a connection of their own.
         let files = guard(|| {
             let conn = Connection::open(&db_path)?;
@@ -1657,6 +1912,10 @@ impl Engine {
             sync_files(&conn, t, &o).map_err(sync_err)
         })?;
         report.pictures_up = files.pushed as u32;
+        // Full for the notes too: that's the one to say.
+        if files.over_plan.is_some() && with.full.borrow().is_none() {
+            with.full.replace(Some(account_sync::no_room("this device", false)));
+        }
         report.files_wait = files.files_wait;
         self.files_wait.store(files.files_wait, std::sync::atomic::Ordering::Relaxed);
         report.pictures_down = files.ready.len() as u32;
@@ -1679,16 +1938,32 @@ impl Engine {
         if files.disk_full {
             return Err(EngineError::Other { message: DISK_FULL.into() });
         }
-        // No space on the Mac for a picture: the same, in its words.
+        // No space on the other side for a picture: the same, in its words.
         if matches!(files.stopped, Some(TransportError::HubDiskFull(_))) {
-            return Err(EngineError::Other { message: MAC_DISK_FULL.into() });
+            return Err(EngineError::Other { message: with.disk_full.into() });
         }
-        // A note too big for the hub: everything else synced, and this
-        // says which note waits (by its title).
-        if let Some(uid) = too_big.first() {
+        // What waits, everything else having synced. A round with a lost
+        // title to say says that first: each of these comes again with the
+        // next one.
+        let quiet = report.titles_dropped.is_empty();
+        // No space on the other side for this device's changes.
+        if hub_full && quiet {
+            return Err(EngineError::Other { message: with.disk_full.into() });
+        }
+        // A note too big for the hub: which (by its title).
+        if let Some(uid) = too_big.first().filter(|_| quiet) {
             let title = self.with(|s| Ok(s.id(uid).ok().and_then(|id| s.lib.get(id)).map(|d| d.title.text.trim().to_string())))?;
             let title = title.filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled".into());
             return Err(EngineError::TooBig { title });
+        }
+        // One that can't sync at all: the same.
+        if let Some(uid) = not_taken.first().filter(|_| quiet) {
+            let title = self.with(|s| Ok(s.id(uid).ok().and_then(|id| s.lib.get(id)).map(|d| d.title.text.clone())))?;
+            return Err(EngineError::Other { message: learning_skills_sync::apply::cant_sync(&title.unwrap_or_default()) });
+        }
+        // Changes that wait for a clock.
+        if let Some(message) = clock.filter(|_| quiet) {
+            return Err(EngineError::Other { message });
         }
         Ok(report)
     }
@@ -1871,7 +2146,13 @@ mod tests;
 #[cfg(test)]
 mod blocks_tests;
 #[cfg(test)]
+mod made_title_tests;
+#[cfg(test)]
+mod range_tests;
+#[cfg(test)]
 mod split_block_tests;
+#[cfg(test)]
+mod failed_save_tests;
 #[cfg(test)]
 mod link_check_tests;
 #[cfg(test)]
@@ -1902,7 +2183,17 @@ mod account_tests;
 #[cfg(test)]
 mod packs_tests;
 #[cfg(test)]
+mod pack_server_tests;
+#[cfg(test)]
+mod pack_hidden_tests;
+#[cfg(test)]
+mod left_here_tests;
+#[cfg(test)]
+mod recordings_tests;
+#[cfg(test)]
 mod drawers_tests;
+#[cfg(test)]
+mod deleted_notes_tests;
 
 /// Why a picture couldn't sync, in the words every app shows (never the
 /// hub's own text).

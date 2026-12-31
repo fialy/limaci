@@ -220,12 +220,24 @@ fn a_slow_body_in_time_is_read() {
     let push = push_request(&p, &token);
     let mut c = TcpStream::connect(&addr).unwrap();
     c.set_nodelay(true).unwrap();
+    // Set now: macOS refuses it once both sides are closed, as they may be
+    // by the end.
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     for part in push.chunks(push.len().div_ceil(4)) {
         c.write_all(part).unwrap();
         std::thread::sleep(Duration::from_millis(400));
     }
+    // The answer first: a side closed before it loses it (`serve_plain`).
+    let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+    while !answer_complete(&got) {
+        let n = c.read(&mut buf).expect("an answer");
+        assert!(n > 0, "closed before the answer: {:?}", String::from_utf8_lossy(&got));
+        got.extend_from_slice(&buf[..n]);
+    }
+    // Then all that's left until it closes: nothing more.
     c.shutdown(std::net::Shutdown::Write).ok();
-    let text = answers(&mut c);
+    let _ = c.read_to_end(&mut got);
+    let text = String::from_utf8_lossy(&got).to_string();
     assert_eq!(statuses(&text), ["200"], "{text}");
     let (other, k) = phone(&h, &addr, "Other");
     sync_once(&other, &HttpTransport::new(&addr, &k)).unwrap();

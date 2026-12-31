@@ -123,6 +123,13 @@ impl Line {
         Some(Do::PlayFrom(s))
     }
 
+    /// `line` is the line now, though the video is somewhere else: a try
+    /// made at it was chosen. The video is being paused.
+    pub fn choose(&mut self, line: (f32, f32)) {
+        (self.start, self.end) = (Some(line.0), Some(line.1));
+        (self.again, self.jump, self.playing, self.settle) = (None, None, false, SETTLE);
+    }
+
     /// The person stopped it, or something else sounds now: no longer
     /// again. The line stays.
     pub fn stop_again(&mut self) {

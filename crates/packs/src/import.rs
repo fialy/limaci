@@ -2,7 +2,7 @@
 //! new random block ids, links pointing at the copies and nowhere else.
 //! Everything is checked before anything is written.
 
-use crate::rewrite::{Mapped, fresh_ids, map_texts, retain, rewrite_text};
+use crate::rewrite::{Mapped, fresh_ids, map_texts, no_new_pictures, retain, rewrite_text};
 use crate::{Origin, Pack, PackError, licence_name, long_date};
 use learning_skills_core::links::NoteLink;
 use learning_skills_core::{Block, BlockId, BlockKind, DocId, Library, RichText};
@@ -17,11 +17,6 @@ pub struct Imported {
     pub notes: Vec<DocId>,
     /// Each picture's name in the assets folder.
     pub pictures: Vec<String>,
-}
-
-fn is_web(src: &str) -> bool {
-    let s = src.to_ascii_lowercase();
-    s.starts_with("https://") || s.starts_with("http://")
 }
 
 /// Where a pack's picture goes in `assets`: its pack name, unless a
@@ -153,24 +148,19 @@ fn import_in(lib: &mut Library, pack: &Pack, under: Option<DocId>, assets: &Path
     }
 
     // Each note's blocks, read and cleaned before any note is made: only
-    // the kinds a pack carries, pictures only from the pack or the web.
+    // the kinds a pack carries, pictures only from the pack.
     let mut bodies: Vec<Vec<Block>> = Vec::with_capacity(pack.notes.len());
     for md in &pack.notes {
         let mut blocks = learning_skills_core::format::markdown::from_markdown(md);
         retain(&mut blocks, &mut |b| match &mut b.kind {
             BlockKind::Audio { .. } | BlockKind::Columns | BlockKind::File { .. } => false,
-            BlockKind::Image { src, .. } => {
-                if is_web(src) {
-                    return true;
+            BlockKind::Image { src, .. } => match names.get(src.as_str()) {
+                Some(n) => {
+                    *src = n.clone();
+                    true
                 }
-                match names.get(src.as_str()) {
-                    Some(n) => {
-                        *src = n.clone();
-                        true
-                    }
-                    None => false,
-                }
-            }
+                None => false,
+            },
             _ => true,
         });
         bodies.push(blocks);
@@ -210,6 +200,8 @@ fn import_in(lib: &mut Library, pack: &Pack, under: Option<DocId>, assets: &Path
     };
     for (i, (id, mut blocks)) in ids.iter().copied().zip(bodies).enumerate() {
         map_texts(&mut blocks, &|t: &RichText| rewrite_text(t, &mark, &plain));
+        let own = |src: &str| names.values().any(|n| n == src);
+        let mut blocks = no_new_pictures(blocks, &own, &mut |_| ());
         if i == 0 {
             blocks.push(attribution(pack, downloaded_at, origin));
         }

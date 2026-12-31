@@ -87,12 +87,8 @@ fn a_replys_svg_is_drawn_by_the_helper_with_its_pixels(cx: &mut TestAppContext) 
     done();
 }
 
-#[gpui::test]
-fn a_streaming_reply_shows_its_svg_as_code_until_it_ends(cx: &mut TestAppContext) {
-    let _g = guard("svg-stream");
-    let f = fake();
-    let (ws, cx) = open(cx);
-    let md = fence(SQUARE);
+/// A reply that's still coming, to be written by the test.
+fn streaming(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> async_channel::Sender<RunEvent> {
     let (tx, rx) = async_channel::unbounded();
     ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.fake_runs.push_back(rx)));
     ws.update_in(cx, |ws, window, cx| {
@@ -100,17 +96,98 @@ fn a_streaming_reply_shows_its_svg_as_code_until_it_ends(cx: &mut TestAppContext
         ws.send_agent_message(window, cx);
     });
     cx.run_until_parked();
-    // A whole block, and more coming after it.
-    tx.send_blocking(RunEvent::Claude(ClaudeEvent::Delta(format!("{md}\n\nAnd then")))).unwrap();
+    tx
+}
+
+fn more(tx: &async_channel::Sender<RunEvent>, t: &str, cx: &mut VisualTestContext) {
+    tx.send_blocking(RunEvent::Claude(ClaudeEvent::Delta(t.into()))).unwrap();
     settle(cx);
-    let streaming = last_reply(&ws, cx);
-    let code = streaming.iter().find(|b| is_svg_code(b)).expect("still streaming: code");
-    assert_eq!(code.text.text, SQUARE, "the whole SVG, as code");
-    assert_eq!(*f.drawn.lock().unwrap(), 0);
-    tx.send_blocking(RunEvent::Claude(ClaudeEvent::Result { text: md, is_error: false, session: None, resume_failed: false })).unwrap();
+}
+
+fn end(tx: &async_channel::Sender<RunEvent>, whole: &str, cx: &mut VisualTestContext) {
+    tx.send_blocking(RunEvent::Claude(ClaudeEvent::Result { text: whole.into(), is_error: false, session: None, resume_failed: false })).unwrap();
     settle(cx);
+}
+
+fn size_of(what: &str, b: &Block, cx: &mut VisualTestContext) -> Option<gpui::Size<gpui::Pixels>> {
+    cx.debug_bounds(Box::leak(format!("{what}-{}", b.id.0).into_boxed_str())).map(|b| b.size)
+}
+
+/// While it's written an SVG is a box that says "Drawing…", never code, of
+/// the shape its viewBox gives; it's drawn as soon as its fence closes,
+/// with the reply still coming, in a frame of the same size, and stays
+/// drawn at every rebuild after.
+#[gpui::test]
+fn a_streaming_reply_draws_each_svg_as_soon_as_its_whole(cx: &mut TestAppContext) {
+    let _g = guard("svg-stream");
+    let f = fake();
+    let (ws, cx) = open(cx);
+    let tx = streaming(&ws, cx);
+    let whole = format!("Here:\n\n{}\n\nAnd then", fence(SQUARE));
+    more(&tx, "Here:\n\n```sv", cx);
     let blocks = last_reply(&ws, cx);
-    assert!(blocks.iter().any(|b| drawing(b).is_some()), "drawn when it ends: {blocks:?}");
+    assert!(!blocks.iter().any(|b| matches!(b.kind, BlockKind::Code { .. })), "half a fence isn't code: {blocks:?}");
+    // The box, its shape not known yet, then known.
+    let tag = SQUARE.find("<rect").unwrap();
+    more(&tx, "g\n<svg ", cx);
+    let b = last_reply(&ws, cx).pop().unwrap();
+    assert!(size_of("drawing", &b, cx).is_some(), "the box");
+    more(&tx, &SQUARE[5..tag], cx);
+    let boxed = size_of("drawing", &b, cx).expect("the box");
+    assert!(size_of("code-scroll", &b, cx).is_none() && size_of("code-copy", &b, cx).is_none(), "no code is shown");
+    assert_eq!(*f.drawn.lock().unwrap(), 0, "nothing drawn of a half SVG");
+    more(&tx, &format!("{}\n```", &SQUARE[tag..]), cx);
+    let blocks = last_reply(&ws, cx);
+    let at = blocks.iter().position(|b| drawing(b).is_some()).unwrap_or_else(|| panic!("drawn as soon as its fence is there: {blocks:?}"));
+    assert_eq!(blocks[at].id, b.id, "in the same place");
+    assert_eq!(blocks.last().unwrap().text.text, crate::ai_mark::CARET, "the caret under it");
+    let framed = size_of("picture-frame", &blocks[at], cx).expect("the picture");
+    assert!((f32::from(framed.width - boxed.width)).abs() < 1. && f32::from(framed.height - boxed.height).abs() < 1., "{boxed:?} then {framed:?}");
+    let path = drawing(&blocks[at]).unwrap();
+    assert!(image::ready_bytes_for_tests(&path).is_some(), "decoded while the rest still comes");
+    // The rebuilds after it don't draw it again, nor put the box back.
+    let times = *f.drawn.lock().unwrap();
+    for t in ["\n\nAnd", " then"] {
+        tx.send_blocking(RunEvent::Claude(ClaudeEvent::Delta(t.into()))).unwrap();
+        cx.executor().advance_clock(std::time::Duration::from_millis(110));
+        cx.run_until_parked();
+        assert!(size_of("drawing", &blocks[at], cx).is_none(), "no box again");
+        assert_eq!(size_of("picture-frame", &blocks[at], cx), Some(framed));
+    }
+    assert_eq!(*f.drawn.lock().unwrap(), times);
+    end(&tx, &whole, cx);
+    assert_eq!(last_reply(&ws, cx).iter().filter(|b| drawing(b).is_some()).count(), 1);
+    done();
+}
+
+/// Stopped or cut off inside an SVG: its code, as before, never a box that
+/// says "Drawing…" for good.
+#[gpui::test]
+fn a_reply_cut_off_inside_an_svg_shows_the_code(cx: &mut TestAppContext) {
+    let _g = guard("svg-cut");
+    let f = fake();
+    let (ws, cx) = open(cx);
+    let half = format!("Here:\n\n```svg\n{}", &SQUARE[..90]);
+    // It ends by itself, then it's stopped by the person.
+    for stopped in [false, true] {
+        let tx = streaming(&ws, cx);
+        more(&tx, &half, cx);
+        let b = last_reply(&ws, cx).pop().unwrap();
+        assert!(size_of("drawing", &b, cx).is_some());
+        if stopped {
+            ws.update(cx, |ws, cx| ws.stop_ai(cx));
+            settle(cx);
+        } else {
+            end(&tx, &half, cx);
+        }
+        let (editor, code) = ws.read_with(cx, |ws, cx| {
+            let v = ws.reply_views.iter().max_by_key(|(i, _)| **i).unwrap().1;
+            (v.editor.read(cx).drawing, v.editor.read(cx).core.doc.blocks.iter().any(is_svg_code))
+        });
+        assert!(editor.is_none() && code, "stopped {stopped}: the code");
+        assert!(cx.debug_bounds("drawing-turns").is_none() && cx.debug_bounds("drawing-still").is_none());
+    }
+    assert_eq!(*f.drawn.lock().unwrap(), 0);
     done();
 }
 
@@ -324,4 +401,26 @@ fn quit_removes_only_ours_and_launch_sweeps() {
     let launch = &main[main.find("fn main()").unwrap()..];
     let at = launch.find("reply_pictures::sweep_at_launch()").expect("launch sweeps");
     assert!(at < launch.find("gpui_platform::application()").unwrap(), "before the app starts");
+}
+
+/// Into a note while the helper is still drawing one: refused, with no
+/// file left, never put in as code without a word. Bad ones are code.
+#[test]
+fn a_drawing_thats_still_being_drawn_isnt_put_in_as_code() {
+    let _g = guard("svg-waits");
+    let assets = crate::persistence::assets_dir().join("waits");
+    std::fs::create_dir_all(&assets).unwrap();
+    let svg = |w: u32| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} 7"><rect width="{w}" height="7"/></svg>"#);
+    let (ready, waiting) = (svg(7001), svg(7002));
+    let blocks = || learning_skills_core::format::markdown::from_markdown(&format!("{}\n\n{}", fence(&ready), fence(&waiting)));
+    let code = |b: &[Block]| b.iter().filter(|b| is_svg_code(b)).count();
+    let (r, w) = (super::hash_of(&ready), super::hash_of(&waiting));
+    super::GOOD.with_borrow_mut(|g| g.insert(r));
+    super::ASKED.with_borrow_mut(|a| a.insert(w.clone()));
+    let mut b = blocks();
+    assert!(super::store_drawings(&assets, &mut b).unwrap_err().contains("isn't ready yet"));
+    assert_eq!((code(&b), std::fs::read_dir(&assets).unwrap().count()), (2, 0), "nothing done");
+    super::BAD.with_borrow_mut(|a| a.insert(w));
+    super::store_drawings(&assets, &mut b).unwrap();
+    assert_eq!((code(&b), std::fs::read_dir(&assets).unwrap().count()), (1, 1), "the good one a picture, the bad one code");
 }

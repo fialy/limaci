@@ -6,10 +6,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSPrintInfo, NSPrintJobSavingURL, NSPrintOperation, NSPrintSaveJob, NSPrintingPaginationMode,
+    NSApplication, NSBackingStoreType, NSPrintInfo, NSPrintJobSavingURL, NSPrintOperation, NSPrintPanelOptions, NSPrintSaveJob, NSPrintingPaginationMode,
     NSWindow, NSWindowStyleMask,
 };
-use objc2_foundation::{NSError, NSLocale, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{NSData, NSError, NSLocale, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_pdf_kit::{PDFDocument, PDFPrintScalingMode};
 use objc2_web_kit::{
     WKContentRuleList, WKContentRuleListStore, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
     WKNavigationDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
@@ -324,5 +325,73 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// The window macOS's print window comes out of.
+#[derive(Clone)]
+pub struct Over(Retained<NSWindow>);
+
+/// The window in front now.
+pub fn front_window() -> Option<Over> {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new()?);
+    app.keyWindow().or_else(|| app.mainWindow()).map(Over)
+}
+
+/// macOS's print window for a PDF's pages, over a window of the app's: it
+/// doesn't block; `is_over` says when it was printed or cancelled.
+pub struct Printing {
+    nav: Retained<Nav>,
+    /// Kept while the window is up.
+    _op: Retained<NSPrintOperation>,
+    _doc: Retained<PDFDocument>,
+}
+
+impl Printing {
+    /// `to`: no window and no printer, the pages into this file (the tests).
+    pub fn start(mtm: MainThreadMarker, pdf: &[u8], paper: Paper, title: &str, over: &Over, to: Option<&Path>) -> Result<Printing, String> {
+        let doc = unsafe { PDFDocument::initWithData(<PDFDocument as objc2::AnyThread>::alloc(), &NSData::with_bytes(pdf)) }.ok_or("the pages couldn't be read")?;
+        let shared = NSPrintInfo::sharedPrintInfo();
+        let info: Retained<NSPrintInfo> = unsafe { msg_send![&*shared, copy] };
+        let (w, h) = paper.size();
+        info.setPaperSize(NSSize::new(w, h));
+        // The pages have their own margins.
+        info.setTopMargin(0.0);
+        info.setBottomMargin(0.0);
+        info.setLeftMargin(0.0);
+        info.setRightMargin(0.0);
+        if let Some(to) = to {
+            info.setJobDisposition(unsafe { NSPrintSaveJob });
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&to.to_string_lossy()));
+            let url: &AnyObject = &url;
+            unsafe { info.dictionary().insert(NSPrintJobSavingURL, url) };
+        }
+        // At their own size: their margins are wider than what a printer
+        // can't reach, and PDFKit's "down to fit" makes every page smaller
+        // and puts it in a corner. So the window doesn't offer another paper
+        // here (its Paper Handling can still fit them to one).
+        let op = unsafe { doc.printOperationForPrintInfo_scalingMode_autoRotate(Some(&info), PDFPrintScalingMode::PageScaleNone, true, mtm) }.ok_or("macOS couldn't print the pages")?;
+        op.setJobTitle(Some(&NSString::from_str(title)));
+        op.printPanel().setOptions(NSPrintPanelOptions::ShowsCopies | NSPrintPanelOptions::ShowsPageRange | NSPrintPanelOptions::ShowsPreview);
+        op.setShowsPrintPanel(to.is_none());
+        op.setShowsProgressPanel(to.is_none());
+        let nav = Nav::new(mtm);
+        let sel: Sel = sel!(printOperationDidRun:success:contextInfo:);
+        let told: &AnyObject = &nav;
+        unsafe { op.runOperationModalForWindow_delegate_didRunSelector_contextInfo(&over.0, Some(told), Some(sel), std::ptr::null_mut()) };
+        Ok(Printing { nav, _op: op, _doc: doc })
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.nav.ivars().printed.get().is_some()
+    }
+
+    /// A window that's never shown, for the tests.
+    #[doc(hidden)]
+    pub fn hidden_window(mtm: MainThreadMarker) -> Over {
+        let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(400.0, 400.0));
+        let win = unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), frame, NSWindowStyleMask::Borderless, NSBackingStoreType::Buffered, false) };
+        unsafe { win.setReleasedWhenClosed(false) };
+        Over(win)
     }
 }

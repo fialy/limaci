@@ -3,8 +3,8 @@
 //! and `--version` as the real one does. Never the real `claude`.
 
 use super::{
-    AUTH_WAIT, Helper, SIGNED_OUT_HELP, SIGN_IN_GONE, auth_status, claude_state, claude_version, logged_in, sign_in_failure, sign_in_words,
-    state_line,
+    AUTH_WAIT, Helper, ONLY_IN_SETTINGS_HELP, SIGNED_OUT_HELP, SIGN_IN_FAILED, SignIn, auth_status, claude_state, claude_version, last_signed_in, logged_in,
+    sign_in_failure, sign_in_words, state_line,
 };
 use crate::app::Provider;
 use std::path::PathBuf;
@@ -21,15 +21,17 @@ const EMAIL: &str = "someone@example.org";
 const ORG: &str = "Someone's Organisation";
 
 /// A fake `claude` in a folder of its own: `auth status` prints `auth`
-/// (after `wait` seconds), `--version` prints `version`.
+/// (after `wait` seconds) and ends with 1 unless it says signed in, as the
+/// real one does (2.1.358); `--version` prints `version`. With the app's
+/// `--setting-sources ""` it's the same answer, until `only_in_settings`.
 fn fake(name: &str, auth: &str, wait: u32, version: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("lsk-claude-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("auth.txt"), auth).unwrap();
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then sleep {wait}; cat '{}'; exit 0; fi\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\necho \"error: unknown command '$1'\" >&2; exit 1\n",
-        dir.join("auth.txt").display()
+        "#!/bin/sh\nd='{}'\nf=\"$d/auth.txt\"\nif [ \"$1\" = --setting-sources ] && [ -z \"$2\" ]; then shift 2; [ -e \"$d/ours.txt\" ] && f=\"$d/ours.txt\"; fi\nif [ \"$1\" = auth ] && [ \"$2\" = status ]; then sleep {wait}; cat \"$f\"; grep -q '\"loggedIn\": true' \"$f\"; exit $?; fi\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\necho \"error: unknown command '$1'\" >&2; exit 1\n",
+        dir.display()
     );
     let p = dir.join("claude");
     std::fs::write(&p, script).unwrap();
@@ -40,6 +42,11 @@ fn fake(name: &str, auth: &str, wait: u32, version: &str) -> PathBuf {
 
 fn status(logged: bool) -> String {
     format!(r#"{{"loggedIn": {logged}, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "{EMAIL}", "orgName": "{ORG}"}}"#)
+}
+
+/// The app's own runs aren't signed in: the sign-in is in a settings file.
+fn only_in_settings(claude: &std::path::Path) {
+    std::fs::write(claude.with_file_name("ours.txt"), status(false)).unwrap();
 }
 
 #[test]
@@ -68,13 +75,36 @@ fn signed_out_is_said_and_holds_sending_back() {
     assert_eq!(claude_state(Some(claude), true), Helper::Ready);
 }
 
-/// 2. Garbage, a time-out, an unknown command: nothing is held back.
+/// Signed in only in Claude Code's settings file: a turn wouldn't be, so
+/// it's not "ready", nor "not signed in" to someone who is.
+#[test]
+fn a_sign_in_only_in_the_settings_file_is_said_as_that() {
+    let _turn = turn();
+    let claude = fake("settings", &status(true), 0, "2.1.358 (Claude Code)");
+    only_in_settings(&claude);
+    assert_eq!(auth_status(&claude, AUTH_WAIT), Some(false), "asked as a turn is run");
+    let h = claude_state(Some(claude), true);
+    assert_eq!(h, Helper::ClaudeOnlyInSettings);
+    // A turn sent all the same (Return) says the same, not "isn't signed in".
+    let shown = crate::claude_health::shown_error(&crate::claude_health::PanelState::NotSignedIn, true, "", last_signed_in());
+    assert_eq!(shown, ONLY_IN_SETTINGS_HELP);
+    let line = state_line(Provider::Claude, &h);
+    assert_eq!(line.text(), "Claude Code \u{b7} sign-in not usable here");
+    assert_eq!(line.help.as_deref(), Some(ONLY_IN_SETTINGS_HELP));
+    assert!(line.missing && h.send_blocked().is_some());
+}
+
+/// 2. Garbage, a time-out, an unknown command: nothing is held back, and
+/// "ready" isn't said.
 #[test]
 fn an_answer_we_can_t_read_holds_nothing_back() {
     let _turn = turn();
     let garbage = fake("garbage", "Logged in. Have a nice day!", 0, "x");
     assert_eq!(auth_status(&garbage, AUTH_WAIT), None);
-    assert_eq!(claude_state(Some(garbage), true), Helper::Ready);
+    let h = claude_state(Some(garbage), true);
+    assert_eq!(h, Helper::ClaudeUnsure);
+    assert_eq!(state_line(Provider::Claude, &h).text(), "Claude Code \u{b7} sign-in not checked");
+    assert_eq!(h.send_blocked(), None);
     let slow = fake("slow", &status(false), 5, "x");
     let t = std::time::Instant::now();
     assert_eq!(auth_status(&slow, std::time::Duration::from_millis(300)), None);
@@ -83,7 +113,7 @@ fn an_answer_we_can_t_read_holds_nothing_back() {
     let old = fake("old", "", 0, "x");
     std::fs::write(&old, "#!/bin/sh\necho \"error: unknown command 'auth'\" >&2\nexit 1\n").unwrap();
     assert_eq!(auth_status(&old, AUTH_WAIT), None);
-    assert_eq!(claude_state(Some(old), true), Helper::Ready);
+    assert_eq!(claude_state(Some(old), true), Helper::ClaudeUnsure);
     // Not installed stays not installed.
     assert_eq!(claude_state(None, true), Helper::ClaudeMissing);
 }
@@ -124,11 +154,12 @@ fn a_sign_in_failure_has_plain_words() {
     for raw in ["API Error: 529 Overloaded", "Claude Code isn't installed", "The note \u{201C}login\u{201D} wasn't found"] {
         assert!(!sign_in_failure(raw), "{raw}");
     }
-    assert_eq!(sign_in_words(Some(false)), format!("Claude Code isn\u{2019}t signed in. {SIGNED_OUT_HELP}"));
-    assert_eq!(sign_in_words(None), format!("Claude Code isn\u{2019}t signed in. {SIGNED_OUT_HELP}"));
-    // Signed in by its own account, yet the turn fails on sign-in.
-    assert_eq!(sign_in_words(Some(true)), SIGN_IN_GONE);
-    assert!(SIGN_IN_GONE.starts_with("This version of Claude Code no longer uses your sign-in here."));
+    assert_eq!(sign_in_words(Some(SignIn::No)), format!("Claude Code isn\u{2019}t signed in. {SIGNED_OUT_HELP}"));
+    // Not known, or signed in and refused all the same: no reason is made up.
+    for unsure in [None, Some(SignIn::Yes)] {
+        assert_eq!(sign_in_words(unsure), SIGN_IN_FAILED);
+    }
+    assert!(!SIGN_IN_FAILED.contains("version") && SIGN_IN_FAILED.contains("sign in again"));
 }
 
 fn open(cx: &mut gpui::TestAppContext) -> (gpui::Entity<crate::app::Workspace>, &mut gpui::VisualTestContext) {
@@ -176,6 +207,8 @@ fn the_panel_says_not_signed_in_until_check_again_finds_it_signed_in(cx: &mut gp
     });
     assert_eq!(checked(&ws, cx), Helper::ClaudeSignedOut);
     assert!(cx.debug_bounds("agent-check-again").is_some());
+    let line = cx.debug_bounds("agent-written-by-ai").expect("answers are written by AI");
+    assert!(line.top() >= cx.debug_bounds("agent-composer").unwrap().bottom(), "under the box, not over it");
     std::fs::write(claude.with_file_name("auth.txt"), status(true)).unwrap();
     let b = cx.debug_bounds("agent-check-again").unwrap();
     cx.simulate_click(b.center(), gpui::Modifiers::none());
@@ -195,7 +228,9 @@ fn the_panel_says_not_signed_in_until_check_again_finds_it_signed_in(cx: &mut gp
 fn a_turn_that_fails_on_sign_in_says_it_plainly(cx: &mut gpui::TestAppContext) {
     use crate::agent_panel::{ClaudeEvent, Line};
     use crate::chat::RunEvent;
+    let _turn = turn();
     let _dir = crate::persistence::TestDir::new("claude-turn-sign-in");
+    claude_state(Some(fake("turn", &status(false), 0, "x")), true);
     let (ws, cx) = open(cx);
     let (tx, rx) = async_channel::unbounded();
     ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.fake_runs.push_back(rx)));
@@ -209,7 +244,7 @@ fn a_turn_that_fails_on_sign_in_says_it_plainly(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
     let (log, details) = ws.read_with(cx, |ws, cx| (ws.chat.read(cx).agent_log.clone(), ws.chat.read(cx).error_details.clone()));
     let (i, shown) = log.iter().enumerate().find_map(|(i, l)| if let Line::Error(t) = l { Some((i, t.clone())) } else { None }).expect("an error line");
-    assert!(shown == sign_in_words(None) || shown == SIGN_IN_GONE, "{shown}");
+    assert_eq!(shown, sign_in_words(Some(SignIn::No)));
     assert!(!shown.contains("/login"));
     assert!(details.get(&i).is_some_and(|d| d.contains(raw)), "{details:?}");
 }
@@ -224,9 +259,9 @@ fn the_release_check_uses_our_command_line() {
         return;
     }
     let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/RELEASE-CHECK.md")).unwrap();
-    let cmd = crate::chat::claude_command("claude".as_ref(), "Say hi", "mcp.json".as_ref(), ".".as_ref(), crate::web_pages::Web::Off);
+    let cmd = crate::chat::claude_command("claude".as_ref(), "mcp.json".as_ref(), ".".as_ref(), crate::web_pages::Web::Off);
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
-    let line = doc.lines().find(|l| l.trim_start().starts_with("claude -p")).expect("the command line");
+    let line = doc.lines().find_map(|l| l.trim().strip_prefix("echo \"Say hi\" | ")).filter(|l| l.starts_with("claude -p")).expect("the command line");
     // As a shell takes it: JSON in single quotes, spaces or nothing in double.
     let quoted = |a: &str| if a.contains('"') { format!("'{a}'") } else if a.is_empty() || a.contains(' ') { format!("\"{a}\"") } else { a.to_string() };
     assert_eq!(line.trim(), format!("claude {}", args.iter().map(|a| quoted(a)).collect::<Vec<_>>().join(" ")));
@@ -261,6 +296,7 @@ fn a_turns_fields_choose_its_error_words(cx: &mut gpui::TestAppContext) {
 /// Again (Claude Code never among them); choosing one chooses it.
 #[gpui::test]
 fn signed_out_offers_the_assistants_that_are_set_up(cx: &mut gpui::TestAppContext) {
+    let _no_key = crate::openrouter::tests::fresh(None);
     let _turn = turn();
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("claude-signed-out-others");
@@ -279,14 +315,13 @@ fn signed_out_offers_the_assistants_that_are_set_up(cx: &mut gpui::TestAppContex
     assert!(cx.debug_bounds("signed-out-local").is_none(), "nothing found for the AI on this Mac");
     assert!(cx.debug_bounds("signed-out-claude").is_none(), "never Claude Code itself");
     assert!(cx.debug_bounds("signed-out-settings").is_none());
-    // No starter prompts: they couldn't be sent, and they'd read as more
-    // assistants in the list.
-    assert!(cx.debug_bounds("agent-chip-0").is_none(), "starter prompts while signed out");
+    // No question that couldn't be answered.
+    assert!(cx.debug_bounds("agent-question").is_none(), "asked while signed out");
     let b = cx.debug_bounds("signed-out-ollama").unwrap();
     cx.simulate_click(b.center(), gpui::Modifiers::none());
     cx.run_until_parked();
     assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).provider), Provider::Ollama);
-    assert!(cx.debug_bounds("agent-chip-0").is_some(), "the starter prompts are back with Ollama");
+    assert!(cx.debug_bounds("signed-out-others").is_none(), "gone with Ollama");
     super::set_fake_claude(None);
 }
 
@@ -294,6 +329,7 @@ fn signed_out_offers_the_assistants_that_are_set_up(cx: &mut gpui::TestAppContex
 /// and one line to Settings › AI.
 #[gpui::test]
 fn signed_out_with_nothing_else_points_to_settings(cx: &mut gpui::TestAppContext) {
+    let _no_key = crate::openrouter::tests::fresh(None);
     let _turn = turn();
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("claude-signed-out-alone");

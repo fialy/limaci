@@ -12,7 +12,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use learning_skills_pdf::{Job, Paper, Step};
+    use learning_skills_pdf::{Job, Paper, Printing, Step};
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
     use objc2_foundation::{NSDate, NSRunLoop};
@@ -148,6 +148,11 @@ mod mac {
     pub fn main() {
         let mtm = MainThreadMarker::new().expect("the main thread");
         NSApplication::sharedApplication(mtm).setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+        // As on a Mac in dark: the pages are black on white all the same.
+        unsafe {
+            let dark: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = objc2::msg_send![objc2::class!(NSAppearance), appearanceNamed: &*objc2_foundation::NSString::from_str("NSAppearanceNameDarkAqua")];
+            let _: () = objc2::msg_send![&*NSApplication::sharedApplication(mtm), setAppearance: dark.as_deref()];
+        }
         let mut failed = 0;
         let mut check = |name: &str, f: &dyn Fn() -> Result<(), String>| match f() {
             Ok(()) => println!("test {name} ... ok"),
@@ -277,6 +282,28 @@ mod mac {
             match pages_drawing(&pdf, 1500, 2600) {
                 1 => {}
                 k => return Err(format!("the photo is drawn on {k} pages")),
+            }
+            // Print's own way: the pages from memory, their file gone, into
+            // a file and never to a printer.
+            std::fs::remove_file(&out).map_err(|e| e.to_string())?;
+            let to = scratch("printed.pdf");
+            let over = Printing::hidden_window(mtm);
+            let printing = Printing::start(mtm, &pdf, Paper::A4, "Every kind", &over, Some(&to))?;
+            for _ in 0..500 {
+                if printing.is_over() {
+                    break;
+                }
+                NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.02));
+            }
+            if !printing.is_over() {
+                return Err("the printing never ended".into());
+            }
+            let printed = std::fs::read(&to).map_err(|e| e.to_string())?;
+            if pages(&printed) != n {
+                return Err(format!("{} pages printed of {n}", pages(&printed)));
+            }
+            if let Ok(keep) = std::env::var("LSKILLS_PDF_KEEP") {
+                std::fs::copy(&to, Path::new(&keep).join("printed.pdf")).map_err(|e| e.to_string())?;
             }
             println!("    ({n} pages)");
             Ok(())

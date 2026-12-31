@@ -1,4 +1,4 @@
-//! "Open in Robora" (robora://pack/<id>): a pack page hands the pack to
+//! "Open in Limaci" (robora://pack/<id>): a pack page hands the pack to
 //! the app, which shows it in Find packs, ready for Download…. In a whole
 //! `Workspace` on a temporary library, against a fake server.
 
@@ -6,7 +6,7 @@ use crate::account_client::MemoryTokens;
 use crate::app::Workspace;
 use crate::packs_ui::Backend;
 use gpui::{Entity, TestAppContext, VisualTestContext};
-use learning_skills_net::packs::{Detail, Downloaded, Found, MyPack, NoteRef, PackError, PacksApi, Published, Search};
+use learning_skills_net::packs::{Detail, Downloaded, Found, Mine, NoteRef, PackError, PacksApi, Published, Search};
 use std::sync::{Arc, Mutex};
 
 const SERVER: &str = "https://api.example.test";
@@ -40,6 +40,7 @@ fn detail(id: &str) -> Detail {
         updated_at: 1_797_724_800,
         listed: true,
         downloads_by_version: None,
+        author_id: None,
     }
 }
 
@@ -61,8 +62,8 @@ impl PacksApi for Fake {
     fn unpublish(&self, _: &str, _: &str) -> Result<(), PackError> {
         Err(PackError::NotFound)
     }
-    fn mine(&self, _: &str) -> Result<Vec<MyPack>, PackError> {
-        Ok(vec![])
+    fn mine(&self, _: &str) -> Result<Mine, PackError> {
+        Ok(Default::default())
     }
     fn report(&self, _: &str, _: &str, _: &str, _: &str) -> Result<(), PackError> {
         Err(PackError::NotFound)
@@ -77,6 +78,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<Workspace>, Arc<Fake>, &mut VisualTe
         crate::app::init(cx);
         crate::editor::init(cx);
         let api = Arc::new(learning_skills_net::account::HttpAccount::new("https://packs.invalid"));
+        cx.set_global(crate::packs_ui::FindPacksOn);
         cx.set_global(Backend { server: Some(SERVER.into()), api, tokens: Arc::new(MemoryTokens::default()), packs: f });
     });
     let (ws, cx) = cx.add_window_view(|window, cx| Workspace::new_in(window, cx));
@@ -139,4 +141,30 @@ fn a_link_while_find_packs_is_open_shows_that_pack(cx: &mut TestAppContext) {
     assert!(link(&ws, cx, &format!("robora://pack/{other}")));
     assert_eq!(details(&fake), [format!("detail {other}")]);
     assert!(cx.debug_bounds("packs-card").is_some());
+}
+
+/// 1.0 goes out without Find packs (the owner, 2026-12-31): no menu item, the
+/// action and a pack link open nothing and ask the server nothing, the link
+/// says why, and Settings has no "Hidden authors".
+#[gpui::test]
+fn while_find_packs_is_off_nothing_leads_to_a_pack(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("packs-open-off");
+    let (ws, fake, cx) = open(cx);
+    cx.update(|_, cx| _ = cx.remove_global::<crate::packs_ui::FindPacksOn>());
+    ws.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let item = |packs| crate::menus(crate::Shown { packs, ..Default::default() }).into_iter().any(|m| m.items.iter().any(|i| matches!(i, gpui::MenuItem::Action { name, .. } if name.contains("Pack"))));
+    assert!(item(true) && !item(ws.read_with(cx, |ws, _| ws.menus_shown.unwrap().packs)));
+    cx.dispatch_action(crate::app::FindPacks);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("packs-card").is_none(), "the action");
+    assert!(link(&ws, cx, &format!("robora://pack/pk_{:032x}", 7)));
+    assert!(cx.debug_bounds("packs-card").is_none(), "the link");
+    assert_eq!(ws.read_with(cx, |ws, _| ws.packs.toast_text()).as_deref(), Some(crate::packs_ui::FIND_PACKS_OFF));
+    assert!(!link(&ws, cx, "robora://elsewhere"));
+    assert!(fake.asked.lock().unwrap().is_empty(), "{:?}", fake.asked.lock().unwrap());
+    ws.update_in(cx, |ws, window, cx| crate::settings_overlay::open_settings(ws, Some(crate::settings_overlay::Section::Privacy), window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("privacy-hidden-authors").is_none());
 }

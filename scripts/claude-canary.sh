@@ -46,7 +46,7 @@ trap 'rm -rf "$dir"' EXIT INT TERM
 export LSKILLS_SANDBOX="$dir"
 
 prompt="This is an automated check of the app's tools. Call the list_notes tool once, then reply with the single word DONE."
-if ! "$bin" --print-claude-args "$prompt" >"$dir/args" 2>"$dir/args.err"; then
+if ! "$bin" --print-claude-args >"$dir/args" 2>"$dir/args.err"; then
     echo "FAIL: the app couldn't give its command: $(tail -1 "$dir/args.err")"
     exit 1
 fi
@@ -68,7 +68,7 @@ echo "Claude Code: $("$claude" --version 2>/dev/null | head -1)"
 
 # The turn, at most 3 minutes, from the folder a typed turn runs in.
 status=0
-(cd "$dir" && perl -e 'alarm shift; exec @ARGV' 180 env "$@" </dev/null >"$dir/stream.jsonl" 2>"$dir/stderr.txt") || status=$?
+(cd "$dir" && printf '%s' "$prompt" | perl -e 'alarm shift; exec @ARGV' 180 env "$@" >"$dir/stream.jsonl" 2>"$dir/stderr.txt") || status=$?
 
 verdict=$(python3 -I - "$dir/stream.jsonl" "$shape" <<'PY'
 import json, sys

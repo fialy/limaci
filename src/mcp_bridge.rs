@@ -96,6 +96,9 @@ pub(crate) fn for_turn(cmd: &mut std::process::Command, turn: u64) {
 pub const EARLIER_RUN: &str = "This call is from an earlier run of the app; nothing was changed.";
 /// The answer when the app that started this tool server has gone.
 pub const APP_GONE: &str = "The app has quit; nothing was changed.";
+/// The answer when it's open all the same, but its socket isn't there (it
+/// couldn't be made at launch).
+pub const APP_CUT_OFF: &str = "Limaci is open, but the AI can't reach the notes: its connection didn't start. Nothing was changed. Tell the person to quit Limaci and open it again.";
 
 /// A turn id as the variable or a call line has it: a number, or none.
 pub(crate) fn turn_of(v: Option<&str>) -> Option<u64> {
@@ -209,12 +212,23 @@ impl Bridge {
 }
 
 /// A socket at `sock` that only this user can reach from the start:
-/// bound in a new 0700 folder, made 0600, then moved into place.
+/// bound in a new 0700 folder, made 0600, then moved into place. The name
+/// it's bound under is never longer than `mcp.sock`'s: macOS counts that
+/// one too (`socket_path`), so a longer one fails where `sock` itself fits
+/// (a test copy's folder, 2026-12-30: the AI was told the app had quit).
 fn bind_private(sock: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::DirBuilderExt;
     let parent = sock.parent().unwrap_or(Path::new("."));
-    let tmp = parent.join(format!(".lskills-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
-    std::fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+    let mut tries = 0;
+    let tmp = loop {
+        let tmp = parent.join(format!(".{}", &uuid::Uuid::new_v4().simple().to_string()[..5]));
+        match std::fs::DirBuilder::new().mode(0o700).create(&tmp) {
+            Ok(()) => break tmp,
+            // A name this short can be taken: another one.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 20 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    };
     let inner = tmp.join("s");
     let bound = UnixListener::bind(&inner).and_then(|l| {
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o600))?;
@@ -309,13 +323,29 @@ fn serve(stream: UnixStream, token: &str, tx: &async_channel::Sender<Call>) {
 
 /// The call applied by whoever reads `tx` (the app's main thread), and
 /// its reply.
-fn ask(tx: &async_channel::Sender<Call>, tool: String, args: Value) -> Result<Vec<Value>, String> {
+pub(crate) fn ask(tx: &async_channel::Sender<Call>, tool: String, args: Value) -> Result<Vec<Value>, String> {
     // Here, on the caller's thread: the app's main thread never waits for
     // the SVG helper.
     crate::mcp::svg_taken(&tool, &args)?;
+    // Nor for a picture from the web. Stopped while it came: not applied.
+    let (sent, turn) = (stops(), crate::ai_journal::caller_turn());
+    unless_stopped(sent, turn, Ok(Vec::new()))?;
+    let not_loaded = crate::web_finds::fetch_first(&tool, &args).err();
+    unless_stopped(sent, turn, Ok(Vec::new()))?;
+    let search = (tool == crate::web_finds::FIND).then(|| args.clone());
     let (reply, rx) = mpsc::channel();
     tx.send_blocking(Call::new(tool, args, reply)).map_err(|_| "the app is closing; nothing was changed".to_string())?;
-    let parts = rx.recv_timeout(REPLY_WAIT).map_err(|_| "the app didn't answer in time".to_string())??;
+    let parts = match (rx.recv_timeout(REPLY_WAIT).map_err(|_| "the app didn't answer in time".to_string())?, not_loaded) {
+        // The app refused it too (its step says it didn't work): why.
+        (Err(e), Some(why)) if e == crate::web_finds::UNKNOWN => return Err(why),
+        (parts, _) => parts?,
+    };
+    // A search for pictures it let through is made here.
+    let looked = crate::web_finds::look(parts);
+    if let (Err(_), Some(turn), Some(args)) = (&looked, turn, &search) {
+        crate::web_finds::missed(turn, args);
+    }
+    let parts = looked.and_then(|p| unless_stopped(sent, turn, Ok(p)))?;
     // Its SVGs drawn here too, after the app has answered (2c).
     Ok(crate::mcp::draw_svgs(parts))
 }
@@ -347,7 +377,8 @@ pub(crate) fn forward_as(dir: &Path, tool: &str, args: &Value, turn: Option<u64>
     let Ok(token) = std::fs::read_to_string(dir.join(TOKEN)) else { return Forward::NoApp };
     let Ok(mut s) = UnixStream::connect(socket_path(dir)) else { return Forward::NoApp };
     let _ = s.set_write_timeout(Some(IDLE));
-    let _ = s.set_read_timeout(Some(REPLY_WAIT + Duration::from_secs(5)));
+    // The app's own requests to the web come on top of its wait.
+    let _ = s.set_read_timeout(Some(REPLY_WAIT + crate::web_finds::time_for(tool) + Duration::from_secs(5)));
     if writeln!(s, "{}", json!({ "token": token.trim() })).is_err() {
         return Forward::NoApp;
     }
@@ -375,7 +406,19 @@ fn app_dir() -> PathBuf {
 /// here when there's none.
 pub fn route(tool: &str, args: &Value) -> Result<Vec<Value>, String> {
     let of_a_turn = std::env::var_os(TURN_ENV).is_some();
-    route_from(forward(&app_dir(), tool, args), of_a_turn, || crate::mcp::direct(tool, args))
+    match route_from(forward(&app_dir(), tool, args), of_a_turn, || crate::mcp::direct(tool, args)) {
+        Err(e) if e == APP_GONE => Err(no_app_words(&crate::persistence::db_path()).into()),
+        said => said,
+    }
+}
+
+/// Why no app answered a turn's call: it has quit, or it's open (it holds
+/// the library `db`) and can't be reached.
+fn no_app_words(db: &Path) -> &'static str {
+    match crate::persistence::hold_app_lock(db) {
+        Err(crate::persistence::NoLock::Held) => APP_CUT_OFF,
+        _ => APP_GONE,
+    }
 }
 
 /// What `route` answers. With no app: a tool server that an app's turn
@@ -424,26 +467,18 @@ pub(crate) fn deliver(call: Call, res: Result<crate::mcp::Outcome, String>) -> O
 /// The database's lock taken exclusively, if no one holds it (the
 /// direct path, while it reads and writes).
 pub fn exclusive_lock(db: &Path) -> Option<std::fs::File> {
-    if let Some(dir) = db.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(crate::persistence::lock_path(db)).ok()?;
-    f.try_lock().ok()?;
-    Some(f)
+    crate::persistence::hold_app_lock(db).ok()
 }
 
-/// The app's shared lock (`persistence::hold_app_lock`), waiting up to
-/// `wait` for a direct call to finish.
-pub fn hold_app_lock_waiting(db: &Path, wait: Duration) -> Option<std::fs::File> {
+/// The app's lock (`persistence::hold_app_lock`), waiting up to `wait`
+/// for a direct call to finish, or a copy that is quitting.
+pub fn hold_app_lock_waiting(db: &Path, wait: Duration) -> Result<std::fs::File, crate::persistence::NoLock> {
     let until = std::time::Instant::now() + wait;
     loop {
-        if let Some(f) = crate::persistence::hold_app_lock(db) {
-            return Some(f);
+        match crate::persistence::hold_app_lock(db) {
+            Err(crate::persistence::NoLock::Held) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            got => return got,
         }
-        if std::time::Instant::now() >= until {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -453,17 +488,28 @@ pub fn hold_app_lock_waiting(db: &Path, wait: Duration) -> Option<std::fs::File>
 pub(crate) fn serve_calls(rx: async_channel::Receiver<Call>, cx: &mut gpui::App) {
     cx.spawn(async move |cx| {
         while let Ok(call) = rx.recv().await {
-            let parked = cx.update(|cx| route_call(call, cx));
-            if let Some(id) = parked {
-                cx.spawn(async move |cx| {
-                    cx.background_executor().timer(crate::ai_ask::ANSWER_WAIT).await;
-                    crate::ai_ask::time_out(id);
-                })
-                .detach();
-            }
+            cx.update(|cx| crate::ai_waits::take(call, cx));
         }
     })
     .detach();
+}
+
+/// `call` applied now, after it `waited` that long; a question it asks
+/// waits for its answer, not for ever (its caller doesn't: `REPLY_WAIT`).
+pub(crate) fn route_now(call: Call, waited: Duration, cx: &mut gpui::App) {
+    if let Some(id) = route_call(call, cx) {
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(crate::ai_ask::ANSWER_WAIT.saturating_sub(waited)).await;
+            crate::ai_ask::time_out(id);
+        })
+        .detach();
+    }
+}
+
+/// Sent before the last stop, or part of a stopped turn whenever it was
+/// sent.
+pub(crate) fn stopped(call: &Call) -> bool {
+    call.stops < stops() || call.turn.is_some_and(turn_stopped)
 }
 
 /// The window a call acts in: the active one; with the app in the
@@ -482,9 +528,8 @@ pub(crate) fn call_window(cx: &gpui::App) -> Option<gpui::WindowHandle<Workspace
 pub(crate) fn route_call(call: Call, cx: &mut gpui::App) -> Option<u64> {
     // On the main thread: how long the window waits for this call.
     let _t = crate::timing::span(format!("app.main_thread_call {}", call.tool));
-    // Sent before the last stop, or part of a stopped turn whenever it was
-    // sent: not applied, and nothing is read, asked or opened for it.
-    if call.stops < stops() || call.turn.is_some_and(turn_stopped) {
+    // Not applied, and nothing is read, asked or opened for it.
+    if stopped(&call) {
         let _ = call.reply.send(Err(STOPPED.into()));
         return None;
     }
@@ -509,9 +554,21 @@ pub(crate) fn route_call(call: Call, cx: &mut gpui::App) -> Option<u64> {
         let _ = call.reply.send(res);
         return None;
     }
-    // A file he handed over: looked up here, read off the main thread.
-    if call.tool == crate::attachments::TOOL {
-        read_file(call, cx);
+    if call.tool == crate::web_finds::FIND {
+        return find_pictures(call, cx);
+    }
+    // A file he handed over, or the past chats: looked up here, read off
+    // the main thread.
+    if call.tool == crate::attachments::TOOL || call.tool == crate::past_chats::TOOL {
+        if let Err(e) = crate::ai_tools::check(&call.tool) {
+            if let Some(line) = crate::mcp::refusal_line(&e) {
+                crate::ai_journal::keep(crate::ai_journal::Entry::note(line), true);
+                cx.refresh_windows();
+            }
+            let _ = call.reply.send(Err(e));
+            return None;
+        }
+        if call.tool == crate::past_chats::TOOL { read_chats(call, cx) } else { read_file(call, cx) }
         return None;
     }
     let Some(handle) = call_window(cx) else {
@@ -520,7 +577,8 @@ pub(crate) fn route_call(call: Call, cx: &mut gpui::App) -> Option<u64> {
     };
     let asked = asked_now();
     // The line above the composer, while the panel's reply runs.
-    let _ = handle.update(cx, |ws, _, cx| {
+    // And the note it names, for a click on its step (`live_steps::Opens`).
+    let named = handle.update(cx, |ws, _, cx| {
         if ws.chat.read(cx).agent_streaming {
             let access = crate::ai_lock::access().ok();
             let a = crate::chat::Activity::for_call(&call.tool, &call.args, ws.lib(cx), access.as_ref());
@@ -531,8 +589,11 @@ pub(crate) fn route_call(call: Call, cx: &mut gpui::App) -> Option<u64> {
                 }
                 cx.notify();
             });
+            return access.and_then(|a| crate::mcp::named_note(ws.lib(cx), &a, &call.tool, &call.args));
         }
+        None
     });
+    let named = named.ok().flatten();
     let journaled = crate::ai_journal::journal().entries.last().map(|e| e.id);
     let res = handle
         .update(cx, |ws, window, cx| ws.apply_call(&call.tool, &call.args, asked, window, cx))
@@ -542,6 +603,34 @@ pub(crate) fn route_call(call: Call, cx: &mut gpui::App) -> Option<u64> {
         let _ = handle.update(cx, |ws, _, cx| {
             if ws.chat.read(cx).agent_streaming {
                 ws.chat.update(cx, |c, _| c.step_journal(id));
+            }
+        });
+    }
+    // The notes it was about, or found.
+    let answer = match &res {
+        Ok(crate::mcp::Outcome::Done(parts)) => Some(Some(parts.as_slice())),
+        Ok(crate::mcp::Outcome::Ask(_)) => Some(None),
+        Err(_) => None,
+    };
+    let opens = answer
+        .and_then(|answer| {
+            handle
+                .update(cx, |ws, _, cx| {
+                    let lib = ws.lib(cx);
+                    // (Another caller's call has no step here.)
+                    ws.chat.read(cx).agent_streaming.then(|| crate::live_steps::Opens::of_call(&call.tool, named, answer, |ids| crate::persistence::note_uids(lib, ids)))
+                })
+                .ok()
+                .flatten()
+        })
+        .unwrap_or_default();
+    if opens != crate::live_steps::Opens::Nothing {
+        let _ = handle.update(cx, |ws, _, cx| {
+            if ws.chat.read(cx).agent_streaming {
+                ws.chat.update(cx, |c, cx| {
+                    c.step_opens(opens);
+                    cx.notify();
+                });
             }
         });
     }
@@ -555,10 +644,70 @@ pub(crate) fn route_call(call: Call, cx: &mut gpui::App) -> Option<u64> {
         });
     }
     let parked = deliver(call, res);
-    if parked.is_some() {
-        let _ = handle.update(cx, |ws, _, cx| ws.question_came(cx));
+    if let Some(id) = parked {
+        let _ = handle.update(cx, |ws, _, cx| {
+            ws.chat.update(cx, |c, cx| {
+                c.step_asked(id, cx);
+            });
+            ws.question_came(cx)
+        });
     }
     parked
+}
+
+/// `find_pictures`: whether it may be made. The search itself is the
+/// caller's (`web_finds::look`), so a slow answer never holds the window.
+/// Parked for the person's yes: its question's id.
+fn find_pictures(call: Call, cx: &mut gpui::App) -> Option<u64> {
+    use crate::web_finds::{WEB_OFF, question, to_look_up, web, words};
+    let window = call_window(cx);
+    if let Some(w) = window {
+        let _ = w.update(cx, |ws, _, cx| {
+            ws.chat.update(cx, |c, cx| {
+                if c.agent_streaming && c.label_step(crate::live_steps::for_call(&call.tool, &call.args, &crate::chat::Activity::Working)) {
+                    c.activity = crate::chat::Activity::Working;
+                    cx.notify();
+                }
+            });
+        });
+    }
+    let may = crate::ai_tools::check(&call.tool).and_then(|()| match web() {
+        crate::web_pages::Web::Off => Err(WEB_OFF.into()),
+        w => words(&call.args).map(|q| (q, w == crate::web_pages::Web::Ask)),
+    });
+    let e = match may {
+        Ok((q, false)) => {
+            let _ = call.reply.send(Ok(to_look_up(&q)));
+            return None;
+        }
+        Ok((q, true)) if let Some(w) = window => {
+            // What's on the card is what's sent.
+            let id = crate::ai_ask::park(&call.tool, json!({ "query": q }), question(&q), call.reply)?;
+            let _ = w.update(cx, |ws, _, cx| {
+                ws.chat.update(cx, |c, cx| {
+                    c.step_asked(id, cx);
+                });
+                ws.question_came(cx)
+            });
+            return Some(id);
+        }
+        Ok(_) => "no window of the app is open to ask the user in".to_string(),
+        Err(e) => e,
+    };
+    if let Some(line) = crate::mcp::refusal_line(&e) {
+        crate::ai_journal::keep(crate::ai_journal::Entry::note(line), true);
+        cx.refresh_windows();
+    }
+    if let Some(w) = window {
+        let why = crate::live_steps::Why::of_error(&e);
+        let _ = w.update(cx, |ws, _, cx| {
+            if ws.chat.read(cx).agent_streaming {
+                ws.chat.update(cx, |c, _| c.step_didnt_work(why));
+            }
+        });
+    }
+    let _ = call.reply.send(Err(e));
+    None
 }
 
 /// `read_attachment`: checked against the open chat's files here, on the
@@ -595,6 +744,29 @@ fn read_file(call: Call, cx: &mut gpui::App) {
     });
 }
 
+/// `search_chats`: read from the library's file in the background, so a
+/// long history never holds the window.
+fn read_chats(call: Call, cx: &mut gpui::App) {
+    if let Some(shared) = crate::shared::get(cx) {
+        let chat = shared.read(cx).chat.clone();
+        chat.update(cx, |c, cx| {
+            if c.agent_streaming {
+                let a = crate::chat::Activity::Searching;
+                if c.label_step(crate::live_steps::for_call(&call.tool, &call.args, &a)) {
+                    c.activity = a;
+                }
+                cx.notify();
+            }
+        });
+    }
+    let db = crate::persistence::db_path();
+    let task = cx.background_executor().spawn(async move {
+        let done = crate::past_chats::answer(&db, &call.args).map(|t| vec![json!({ "type": "text", "text": t })]);
+        let _ = call.reply.send(unless_stopped(call.stops, call.turn, done));
+    });
+    task.detach();
+}
+
 /// What a call that took a while off the main thread answers: `done`,
 /// unless the AI was stopped meanwhile (the call sent when `sent` stops
 /// had been, for turn `turn`). A file read then isn't handed over.
@@ -604,6 +776,55 @@ pub(crate) fn unless_stopped(sent: u64, turn: Option<u64>, done: Result<Vec<Valu
     }
     done
 }
+
+thread_local! {
+    /// The note that was open when `run_command`'s last question was asked
+    /// (one is open at a time).
+    static ASKED_HERE: std::cell::Cell<Option<learning_skills_core::DocId>> = const { std::cell::Cell::new(None) };
+    /// The last questions' turns, newest last, each with the note that was
+    /// open as it was asked, or that the AI has opened since
+    /// (`question_about`).
+    static ASKED_OF: std::cell::RefCell<Vec<(u64, Option<learning_skills_core::DocId>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The questions remembered: several can be answered at once (Live in two
+/// windows, one from the phone). A turn's number is never used again, so
+/// one that has ended does no harm here, however it ended.
+const QUESTIONS: usize = 64;
+
+/// A question of turn `turn` goes to an AI, with `note` open: its edits
+/// where the cursor is change no other one (`ELSEWHERE`), and none at all
+/// if none was open.
+pub(crate) fn question_about(turn: u64, note: Option<learning_skills_core::DocId>) {
+    ASKED_OF.with_borrow_mut(|all| {
+        all.retain(|(t, _)| *t != turn);
+        all.push((turn, note));
+        if all.len() > QUESTIONS {
+            all.remove(0);
+        }
+    });
+}
+
+/// The note that was open for the question whose call is being applied; the
+/// outer `None`: it's no question of ours (Claude Code in a terminal).
+fn asked_about() -> Option<Option<learning_skills_core::DocId>> {
+    let turn = crate::ai_journal::applying_turn()?;
+    ASKED_OF.with_borrow(|all| all.iter().find(|(t, _)| *t == turn).map(|(_, n)| *n))
+}
+
+/// An edit where the cursor is, while he has another note open than when
+/// the question was asked.
+pub const ELSEWHERE: &str = "The note open now isn't the one that was open when this was asked; nothing was changed. Change a note by its id instead, with append_to_note, insert_after_block or replace_block. If it isn't clear which note is meant, ask.";
+
+/// Every note's id now, by its uid.
+fn ids_now() -> std::collections::HashMap<String, learning_skills_core::DocId> {
+    let mut ids = std::collections::HashMap::new();
+    crate::persistence::with_conn(|c| ids = crate::persistence::notes_by_uid_in(c).unwrap_or_default());
+    ids
+}
+
+/// In a window too narrow for the note and the AI panel.
+pub(crate) const QUESTION: &str = "The AI has a question for you. Open the AI panel to answer it.";
 
 impl Workspace {
     /// At launch: the socket and the in-app channel; their calls applied
@@ -641,6 +862,9 @@ impl Workspace {
     }
 
     fn apply_call_here(&mut self, tool: &str, args: &Value, asked: crate::mcp::Asked, window: &mut Window, cx: &mut Context<Self>) -> Result<crate::mcp::Outcome, String> {
+        // Switched off, perhaps since this chat began or the question was
+        // asked (`ai_tools`).
+        crate::ai_tools::check_call(tool, args)?;
         if !crate::mcp::WINDOW_TOOLS.contains(&tool) {
             return self.apply_tool_call(tool, args, asked, cx);
         }
@@ -659,25 +883,48 @@ impl Workspace {
         let mut plan = crate::mcp::plan(self.lib(cx), &access, tool, args)?;
         if crate::app::commands::EDITS_HERE.contains(&args["id"].as_str().unwrap_or_default()) {
             let cur = self.current.ok_or("no note is open; nothing was changed")?;
+            if asked_about().is_some_and(|n| n != Some(cur)) {
+                return Err(ELSEWHERE.into());
+            }
+            // A yes is for the note that was open when it was asked: the AI
+            // or he can have opened another since.
+            if asked == crate::mcp::Asked::Yes && ASKED_HERE.take() != Some(cur) {
+                return Err("Another note is open now than when this was asked; nothing was changed.".into());
+            }
             plan.notes.push(cur);
             if access.visible(cur) {
                 let t = learning_skills_core::links::shown_title(&self.lib(cx).get(cur).map(|d| d.title.text.clone()).unwrap_or_default());
                 plan.question = format!("Let the assistant change \u{201C}{t}\u{201D} where your cursor is?");
             }
         }
-        if let Some(q) = crate::mcp::allowed(self.lib(cx), &access, &plan, asked)? {
+        let ask = crate::mcp::allowed(self.lib(cx), &access, &plan, asked)?;
+        let empties = if asked == crate::mcp::Asked::Yes { None } else { self.empties_open_note(args, &access, cx) };
+        if let Some(q) = empties.or(ask) {
+            ASKED_HERE.set(self.current);
             return Ok(crate::mcp::Outcome::Ask(q));
         }
         let changes = plan.effect == learning_skills_core::ai_access::Effect::Edit;
         let snap = changes.then(|| crate::ai_journal::Snapshot::take(self.lib(cx), &plan.notes));
+        let was: Vec<_> = plan.notes.iter().filter(|_| changes).map(|&n| (n, crate::mcp::known::state(self.lib(cx), &access, n))).collect();
+        was.iter().for_each(|(n, _)| crate::emptying::began(self.lib(cx), *n));
         let id = args["id"].as_str().unwrap_or_default();
         // Whatever it runs, your focus stays where it was (opening a note
         // or a tab would put it in the editor).
         let focused = window.focused(cx);
-        let said = self.run_command(id, args.get("args").unwrap_or(&Value::Null), crate::app::commands::By::Ai, window, cx);
-        match &focused {
-            Some(f) => window.focus(f, cx),
-            None => window.blur(cx),
+        let text = self.editor.clone();
+        let was_open = self.current;
+        // He's typing still (`ai_waits`): his place stays as it is.
+        let behind = crate::ai_waits::behind(id);
+        let with = args.get("args").unwrap_or(&Value::Null);
+        let said = if behind { self.run_behind(id, with, window, cx) } else { self.run_command(id, with, crate::app::commands::By::Ai, window, cx) };
+        // It opened another note itself: that's the one it edits now.
+        if self.current != was_open
+            && let (Some(turn), Some(_)) = (crate::ai_journal::applying_turn(), asked_about())
+        {
+            question_about(turn, self.current);
+        }
+        if !behind {
+            self.keys_back_after_ai(focused, &text, window, cx);
         }
         // A rename, in every view of its note (`show_ai_edits`). An edit
         // where you are is the editor's own: its save took it to them.
@@ -685,6 +932,10 @@ impl Workspace {
             self.show_ai_edits(shown, cx);
         }
         let said = said?;
+        for (n, was) in was {
+            crate::mcp::known::changed_by_ai(n, &was, &crate::mcp::known::state(self.lib(cx), &access, n));
+            crate::emptying::changed(self.lib(cx), n, asked == crate::mcp::Asked::Yes);
+        }
         if let Some(e) = snap.and_then(|s| s.entry(self.lib(cx))) {
             // Saved now, so the Undo kept in `ai-undo.db` is for a change
             // that landed.
@@ -694,6 +945,20 @@ impl Workspace {
         }
         cx.notify();
         Ok(crate::mcp::Outcome::Done(vec![json!({ "type": "text", "text": said })]))
+    }
+
+    /// The question for a `run_command` that would leave the open note
+    /// empty, or nearly (`emptying`): the selection replaced, tried on a
+    /// copy. The other commands only add, or change no note's text.
+    fn empties_open_note(&self, args: &Value, access: &learning_skills_core::ai_access::AiAccess, cx: &gpui::App) -> Option<String> {
+        if args["id"].as_str() != Some("edit.replace_selection") {
+            return None;
+        }
+        let blocks = crate::mcp::ai_blocks(self.lib(cx), access, self.current, args["args"]["markdown"].as_str()?).ok()?;
+        let mut core = self.editor.read(cx).core.clone();
+        core.replace_selection(blocks).ok()?;
+        let note = self.current?;
+        crate::emptying::question(self.lib(cx), note, crate::emptying::kept_of(self.lib(cx), note, &core.doc.blocks))
     }
 
     /// The open note as the AI left it, as one undo step in the editor;
@@ -708,15 +973,17 @@ impl Workspace {
     }
 
     /// This window as `get_context` sees it, handed to `f`.
-    fn with_ai_view<T>(&self, cx: &gpui::App, f: impl FnOnce(&learning_skills_core::Library, &crate::ai_context::View) -> T) -> T {
-        let tabs: Vec<_> = self.tabs.tabs().iter().map(|t| t.id).collect();
-        let sidebar = self.sidebar_open.then(|| self.sidebar_tab.to_meta());
+    pub(crate) fn with_ai_view<T>(&self, cx: &gpui::App, f: impl FnOnce(&learning_skills_core::Library, &crate::ai_context::View) -> T) -> T {
+        // An empty new tab has no note to tell of.
+        let tabs: Vec<_> = self.tabs.tabs().iter().filter(|t| !t.is_new()).map(|t| t.id).collect();
+        let active_tab = self.tabs.active_tab().and_then(|a| tabs.iter().position(|&t| t == a.id)).unwrap_or(usize::MAX);
+        let sidebar = self.sidebar_shown().then(|| self.sidebar_tab.to_meta());
         let ed = self.editor.read(cx);
         let view = crate::ai_context::View {
             current: self.current,
             core: &ed.core,
             tabs,
-            active_tab: self.tabs.active(),
+            active_tab,
             sidebar,
             subtree: self.subtree_open,
             agent: self.agent_open,
@@ -756,9 +1023,10 @@ impl Workspace {
         self.undo_ai_entry(id, cx)
     }
 
-    /// "Undo this turn": every step of chat turn `turn` not undone yet,
+    /// The turn's own Undo, for the tests: every step of chat turn `turn` not undone yet,
     /// newest first, each as `undo_ai_entry` (merged with what changed
     /// since). How many were undone; none is not an error.
+    #[cfg(test)]
     pub(crate) fn undo_ai_turn(&mut self, turn: u64, cx: &mut Context<Self>) -> usize {
         self.save_current(cx);
         let ids = crate::ai_journal::journal().turn_to_undo(turn, self.lib(cx));
@@ -783,47 +1051,165 @@ impl Workspace {
 
     /// Undo action `id` (the activity list's Undo): a normal local edit,
     /// merged with what changed since, so what came after it is kept.
-    /// What it did, or `None` when there's nothing to undo.
+    /// What it did, or `None` when there's nothing to undo. What it changed
+    /// is kept for Redo.
     pub(crate) fn undo_ai_entry(&mut self, id: u64, cx: &mut Context<Self>) -> Option<crate::ai_journal::Undone> {
         let shown = self.save_before_ai(cx);
         let e = crate::ai_journal::journal().take_to_undo(id, self.lib(cx))?;
-        let (undone, saved) = self.shared.update(cx, |s, cx| {
+        let mut uids = std::collections::HashMap::new();
+        // Those the notes are under now, and will be, too.
+        let lib = self.lib(cx);
+        let above = e.notes.iter().flat_map(|t| [lib.parent(t.id), t.place_before.and_then(|p| p.0)]).flatten();
+        let named: Vec<_> = e.notes.iter().map(|t| t.id).chain(above).collect();
+        crate::persistence::with_conn(|c| uids.extend(named.into_iter().filter_map(|id| Some((id, crate::ai_undo_file::uid_in(c, id)?)))));
+        let ((undone, redo), saved) = self.shared.update(cx, |s, cx| {
             cx.notify();
-            let undone = crate::ai_journal::undo_in(&mut s.library, &e);
-            let mut saved = Ok(());
-            crate::persistence::with_conn(|conn| saved = crate::persistence::save_changes_in(conn, &mut s.library, crate::persistence::now()));
-            (undone, saved)
+            let done = crate::ai_journal::undo_keeping(&mut s.library, &e, &uids);
+            (done, crate::persistence::save_changes_result(&mut s.library))
         });
-        if let Err(e) = saved {
-            eprintln!("learning-skills-app: the undo couldn't be saved: {e}");
-        }
         let line = crate::ai_journal::undo_line(self.lib(cx), &undone);
-        crate::ai_journal::journal().set_outcome(id, line);
-        crate::ai_journal::keep_state(id);
+        crate::ai_journal::journal().set_undone(id, line, redo);
+        self.keep_ai_state(id, saved.is_ok(), cx);
+        self.show_after_undo(&undone, shown, cx);
+        Some(undone)
+    }
+
+    /// Redo action `id`, undone here before: the same merge the other way
+    /// (`ai_journal::redo_in`), so what was written since is kept; a note
+    /// the AI made comes back as the same note, out of Deleted Notes. Then
+    /// it can be undone again. `None`: nothing was redone.
+    pub(crate) fn redo_ai_entry(&mut self, id: u64, cx: &mut Context<Self>) -> Option<crate::ai_journal::Undone> {
+        let shown = self.save_before_ai(cx);
+        let find = |id: u64| crate::ai_journal::journal().entries.iter().find(|e| e.id == id).cloned();
+        let mut e = find(id).filter(|e| e.can_redo())?;
+        if e.redo.iter().any(|r| r.note.after.is_none()) && !self.bring_back(&e, cx) {
+            return None;
+        }
+        // By uid: an id is given again once its note is gone. One deleted
+        // and restored since has another too, and the next Undo needs it.
+        let ids = ids_now();
+        for r in &e.redo {
+            if let Some(&now) = ids.get(&r.uid) {
+                crate::ai_journal::renumber(id, &r.uid, r.note.id, now);
+            }
+        }
+        // With the ids they have now.
+        e = find(id)?;
+        let (redone, saved) = self.shared.update(cx, |s, cx| {
+            cx.notify();
+            let redone = crate::ai_journal::redo_in(&mut s.library, &e, &ids);
+            (redone, crate::persistence::save_changes_result(&mut s.library))
+        });
+        let line = crate::ai_journal::redo_line(self.lib(cx), &redone);
+        crate::ai_journal::journal().set_redone(id, line, &ids);
+        self.keep_ai_state(id, saved.is_ok(), cx);
+        self.show_after_undo(&redone, shown, cx);
+        Some(redone)
+    }
+
+    /// The notes the Undo of `e` removed, out of Deleted Notes again (one
+    /// that's back already stays as it is), the first made first. `false`:
+    /// not all of them, and why is said; `e` stays undone.
+    fn bring_back(&mut self, e: &crate::ai_journal::Entry, cx: &mut Context<Self>) -> bool {
+        // The library is read back after, so all of it is saved first
+        // (`restore_deleted`).
+        let saved = self.shared.update(cx, |s, _| crate::persistence::save_changes_result(&mut s.library));
+        if saved.is_err() {
+            self.say_save_health(cx);
+            self.editor.update(cx, |ed, cx| ed.show_notice_over_failure("It can\u{2019}t be redone until your notes are saved.".into(), cx));
+            return false;
+        }
+        let gone: Vec<_> = e.redo.iter().filter(|r| r.note.after.is_none()).collect();
+        let mut failed = None;
+        let mut back = false;
+        for r in &gone {
+            if ids_now().contains_key(&r.uid) {
+                continue;
+            }
+            // Only it: one under it that the person deleted stays deleted,
+            // and one the AI made has a Redo of its own.
+            match crate::trash_ui::restore_alone(&r.uid) {
+                Ok(_) => back = true,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        if back {
+            let Some(lib) = crate::persistence::load() else {
+                self.editor.update(cx, |ed, cx| ed.show_notice("The note was brought back, but the notes couldn\u{2019}t be read again. Quit and reopen the app to see it.".into(), cx));
+                return false;
+            };
+            self.take_library(lib, cx);
+        }
+        let now = ids_now();
+        for r in &gone {
+            if let Some(&id) = now.get(&r.uid) {
+                crate::ai_journal::renumber(e.id, &r.uid, r.note.id, id);
+            }
+        }
+        if back {
+            self.refresh_trash_everywhere(cx);
+            self.sync_with_phones(cx);
+        }
+        match failed {
+            Some(why) => {
+                self.editor.update(cx, |ed, cx| ed.show_notice(format!("It couldn\u{2019}t be redone: {why}"), cx));
+                false
+            }
+            None => gone.iter().all(|r| now.contains_key(&r.uid)),
+        }
+    }
+
+    /// Entry `id`'s undone and Redo into `ai-undo.db`, once the notes are
+    /// saved; what couldn't be saved is said.
+    fn keep_ai_state(&mut self, id: u64, saved: bool, cx: &mut Context<Self>) {
+        if !saved {
+            // The file keeps what the saved notes have, until a retry
+            // works; the save's own notice says it.
+            crate::ai_journal::keep_state_later(id);
+            self.say_save_health(cx);
+        } else if !crate::ai_journal::keep_state(id) {
+            self.editor.update(cx, |ed, cx| ed.show_notice("Your notes are saved, but the AI\u{2019}s Undo list couldn\u{2019}t be. Undo and Redo work until you quit.".into(), cx));
+        }
+    }
+
+    /// The notes an Undo or a Redo changed, as they are now, in every view
+    /// (`shown`: from `save_before_ai`).
+    fn show_after_undo(&mut self, did: &crate::ai_journal::Undone, shown: std::collections::HashMap<learning_skills_core::DocId, learning_skills_core::Document>, cx: &mut Context<Self>) {
         cx.refresh_windows();
         match self.current {
-            Some(id) if undone.removed.contains(&id) => {
+            Some(id) if did.removed.contains(&id) => {
                 self.current = self.lib(cx).roots().first().copied();
                 let doc = self.current.and_then(|id| self.lib(cx).get(id).cloned()).unwrap_or_default();
                 self.show_doc(self.current, doc, cx);
             }
-            Some(id) if undone.restored.contains(&id) => {
+            Some(id) if did.restored.contains(&id) => {
                 if let Some(doc) = self.lib(cx).get(id).cloned() {
                     self.show_ai_edit(doc, cx);
                 }
             }
             _ => {}
         }
-        // Every other view of a note it put back, as after the AI's edit.
+        // Every other view of a note it changed, as after the AI's edit.
         self.show_ai_edits(shown, cx);
         cx.notify();
-        Some(undone)
     }
 
     /// A question was parked: the AI panel opens to show its card. Only
-    /// that: no focus, no other note, no tab (the app may be behind).
+    /// that: no focus, no other note, no tab (the app may be behind). Where
+    /// it would take the note's place, someone may be writing there: the
+    /// note says so instead.
     pub(crate) fn question_came(&mut self, cx: &mut Context<Self>) {
+        let covers = self.ai_would_cover_the_note();
         self.agent_open = true;
+        if covers {
+            self.panel_to_front(crate::narrow::Front::Note, cx);
+            self.editor.update(cx, |ed, cx| ed.queue_notice(QUESTION.into(), cx));
+        } else {
+            self.panel_to_front(crate::narrow::Front::Ai, cx);
+        }
         cx.notify();
     }
 
@@ -860,8 +1246,12 @@ impl Workspace {
             .as_ref()
             .filter(|p| p.effect == learning_skills_core::ai_access::Effect::Delete && !crate::trash_ui::on())
             .map(|p| p.notes.iter().map(|&d| (d, crate::trash_ui::uid_of(d))).collect());
+        let mut named: Vec<_> = self.renaming.into_iter().collect();
+        let me = cx.entity_id();
+        crate::shared::for_other_windows(cx, me, |ws, _, _| named.extend(ws.renaming));
         let (out, saved) = self.shared.update(cx, |s, cx| { cx.notify();
-            let out = crate::mcp::apply_checked(&mut s.library, &crate::mcp::Ctx { assets: &assets, web_ok: crate::mcp::web_ok() }, &access, tool, args, asked);
+            let runs = s.recording.as_ref().map(|r| (r.note(), r.block()));
+            let out = crate::mcp::while_recording(runs, || crate::mcp::while_named(named, || crate::mcp::apply_checked(&mut s.library, &crate::mcp::Ctx { assets: &assets, web_ok: crate::mcp::web_ok() }, &access, tool, args, asked)));
             // Through the app's save, so a failure is said to him too.
             let saved = crate::persistence::save_changes_result(&mut s.library);
             (out, saved)

@@ -1,16 +1,16 @@
-//! OpenRouter, in the owner's own build only (the `openrouter` feature;
-//! `scripts/release.sh` refuses it). The turn is Ollama's (`ollama.rs`):
-//! one POST per round, the tool calls run here through the app
-//! (`mcp::dispatch_pub`, which refuses locked notes), at most 8 rounds,
-//! no streaming.
+//! OpenRouter, with the person's own key. The turn is Ollama's
+//! (`ollama.rs`): one POST per round, streamed, the tool calls run here
+//! through the app (`mcp::dispatch_pub`, which refuses locked notes).
 //!
-//! The key is typed by the owner into Settings › AI and kept in this
-//! process's memory only (`KEY`): never in a file, the settings, the
-//! Keychain, a log, an error text or a child's environment. It's asked
-//! for again after each start.
+//! The key is typed into Settings › AI and kept in the macOS Keychain, on
+//! this Mac only (`keychain::openrouter`), and in this process's memory
+//! (`STATE`): never in a file, the settings, a log, an error text or a
+//! child's arguments or environment. The Keychain is asked only once
+//! OpenRouter is chosen (`load_key`), so nobody else gets macOS's
+//! question; if it refuses, the key lasts for this run.
 //!
 //! Every request goes to `https://openrouter.ai` only, follows no
-//! redirect, uses no proxy from the environment, and has 120 s.
+//! redirect and uses no proxy from the environment.
 
 use learning_skills_requests::Fetch as _;
 use serde_json::{Value, json};
@@ -24,8 +24,24 @@ const BASE: &str = "https://openrouter.ai/api/v1";
 /// The model first in the list (and chosen until another is).
 pub const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1214";
 
-/// The short list offered in Settings › AI; any other id can be typed.
-pub const MODELS: &[&str] = &[DEFAULT_MODEL];
+/// The short list offered in the model menu and in Settings › AI, by
+/// name: OpenRouter's id, and the name shown. Any other id can be typed in
+/// Settings. Each was in OpenRouter's public lists on 2026-12-29 with the
+/// tools and at least one host that keeps nothing (`/endpoints/zdr`).
+pub const MODELS: &[(&str, &str)] = &[
+    ("anthropic/claude-haiku-5.5", "Claude Haiku 5.5"),
+    ("anthropic/claude-sonnet-5.6", "Claude Sonnet 5.6"),
+    ("deepseek/deepseek-v4-pro-0813", "DeepSeek V4 Pro"),
+    (DEFAULT_MODEL, "DeepSeek V4.1 Flash"),
+    ("google/gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ("openai/gpt-6-luna", "GPT-6 Luna"),
+    ("mistralai/mistral-large-4-0", "Mistral Large 4"),
+];
+
+/// A model's name to show: the short list's, or the id without its maker.
+pub fn shown_name(id: &str) -> &str {
+    MODELS.iter().find(|m| m.0 == id).map_or_else(|| id.rsplit('/').next().unwrap_or(id), |m| m.1)
+}
 
 /// The most tokens one step may write (`max_tokens`), its thinking
 /// included; the price limit and the model's own limit may make it less
@@ -33,7 +49,7 @@ pub const MODELS: &[&str] = &[DEFAULT_MODEL];
 pub const MAX_TOKENS: u32 = 65_536;
 
 /// The tools that write to a note.
-const WRITES: &[&str] = &["create_note", "write_note", "append_to_note", "insert_after_block", "replace_block", "add_svg", "add_page"];
+const WRITES: &[&str] = &["create_note", "write_note", "append_to_note", "insert_after_block", "replace_block", "add_svg", crate::web_finds::ADD, "add_page"];
 
 /// Steps that read, in one turn (against a model that reads in a loop):
 /// the last of them may not call tools, it answers with what was read.
@@ -52,11 +68,11 @@ pub fn stop_tip(cx: &gpui::App) -> String {
 }
 
 /// The price limit's small text in Settings › AI.
-pub const LIMIT_ABOUT: &str = "Checked after each step of an answer: the answer stops before the next step once it's reached. One step can go over by its own cost.";
+pub const LIMIT_ABOUT: &str = "An answer stops at about this price. The last step can go over by what it reads.";
 
 // ---- the key ----
 
-/// The owner's key. Its `Debug` never shows it.
+/// The person's key. Its `Debug` never shows it.
 #[derive(Clone)]
 pub struct Key(String);
 
@@ -66,11 +82,45 @@ impl std::fmt::Debug for Key {
     }
 }
 
-static KEY: Mutex<Option<Key>> = Mutex::new(None);
+/// Where the key stands with the Keychain.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kept {
+    /// Not asked yet this run.
+    Unread,
+    Reading,
+    /// No key in the Keychain, and none typed.
+    Nothing,
+    /// Typed; not in the Keychain yet.
+    Saving,
+    Saved,
+    /// The Keychain refused it (why): it lasts for this run.
+    ThisRunOnly(String),
+    /// One may be there, but macOS didn't let the app read it (why).
+    ReadRefused(String),
+    /// Removed here; still to go from the Keychain.
+    Removing,
+    /// The Keychain kept it (why).
+    RemoveRefused(String),
+}
 
-/// Keep `typed` as the key, in memory only. Spaces around it are dropped;
-/// a key is plain printable ASCII.
-pub fn set_key(typed: &str) -> Result<(), &'static str> {
+struct State {
+    key: Option<Key>,
+    kept: Kept,
+}
+
+/// Held only for a moment, never while the Keychain is asked, as the main
+/// thread reads it to draw.
+static STATE: Mutex<State> = Mutex::new(State { key: None, kept: Kept::Unread });
+/// One question to the Keychain at a time.
+static ASKING: Mutex<()> = Mutex::new(());
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `typed` as a key: spaces around it are dropped; a key is plain
+/// printable ASCII.
+fn as_key(typed: &str) -> Result<Key, &'static str> {
     let k = typed.trim();
     if k.is_empty() {
         return Err("Paste your OpenRouter key first.");
@@ -78,17 +128,102 @@ pub fn set_key(typed: &str) -> Result<(), &'static str> {
     if k.len() > 400 || !k.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("That doesn't look like an OpenRouter key.");
     }
-    *KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(Key(k.to_string()));
+    Ok(Key(k.to_string()))
+}
+
+/// `typed` is the key from now on, in memory; `settle_key` puts it in the
+/// Keychain.
+pub fn set_key(typed: &str) -> Result<(), &'static str> {
+    let key = as_key(typed)?;
+    *state() = State { key: Some(key), kept: Kept::Saving };
     Ok(())
 }
 
-/// Forget the key at once (Remove).
+/// Forget the key at once (Remove); `settle_key` takes it out of the
+/// Keychain.
 pub fn forget_key() {
-    *KEY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *state() = State { key: None, kept: Kept::Removing };
 }
 
+/// The key in memory. Never asks the Keychain, so it's safe to draw by.
 pub fn key() -> Option<Key> {
-    KEY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    state().key.clone()
+}
+
+pub fn kept() -> Kept {
+    state().kept.clone()
+}
+
+/// The saved key into memory, once a run, when OpenRouter is chosen. May
+/// wait for the person's answer to macOS: never on the main thread. A key
+/// typed or removed meanwhile wins. Whether it changed anything.
+pub fn load_key() -> bool {
+    // With a key typed (or removed) there's nothing to read: a turn doesn't
+    // wait here for an answer macOS is still owed about saving it.
+    if !matches!(kept(), Kept::Unread | Kept::Reading) {
+        return false;
+    }
+    let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(keychain) = crate::keychain::openrouter() else { return false };
+    {
+        let mut s = state();
+        if s.kept != Kept::Unread {
+            return false;
+        }
+        s.kept = Kept::Reading;
+    }
+    let got = keychain.read();
+    let mut s = state();
+    if s.kept != Kept::Reading {
+        return false;
+    }
+    *s = match got {
+        Ok(None) => State { key: None, kept: Kept::Nothing },
+        Ok(Some(k)) => match as_key(&k) {
+            Ok(k) => State { key: Some(k), kept: Kept::Saved },
+            Err(_) => State { key: None, kept: Kept::ReadRefused("what\u{2019}s saved there isn\u{2019}t a key".into()) },
+        },
+        Err(why) => State { key: None, kept: Kept::ReadRefused(why) },
+    };
+    true
+}
+
+/// Ask the Keychain again after a refusal (Try Again, Check Again).
+pub fn unread_key() {
+    let mut s = state();
+    if matches!(s.kept, Kept::ReadRefused(_)) {
+        s.kept = Kept::Unread;
+    }
+}
+
+/// The Keychain made to hold what was typed, or nothing after Remove. May
+/// wait, as `load_key`. Whatever was typed or removed last is what stays.
+/// Whether it changed anything.
+pub fn settle_key() -> bool {
+    let _one = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(keychain) = crate::keychain::openrouter() else { return false };
+    let (key, kept) = {
+        let s = state();
+        (s.key.clone(), s.kept.clone())
+    };
+    let now = match (&kept, &key) {
+        (Kept::Saving, Some(k)) => keychain.save(&k.0).map_or_else(Kept::ThisRunOnly, |()| Kept::Saved),
+        (Kept::Removing, _) => keychain.remove().map_or_else(Kept::RemoveRefused, |()| Kept::Nothing),
+        _ => return false,
+    };
+    let mut s = state();
+    // Another key or a Remove since: its own settling is on the way.
+    let ours = s.kept == kept && s.key.as_ref().map(|k| &k.0) == key.as_ref().map(|k| &k.0);
+    if ours {
+        s.kept = now;
+    }
+    ours
+}
+
+/// Tests: as a run starts, nothing asked yet.
+#[cfg(test)]
+pub(crate) fn as_at_start() {
+    *state() = State { key: None, kept: Kept::Unread };
 }
 
 /// Where a key is checked: OpenRouter's endpoint for the key in use,
@@ -293,6 +428,7 @@ fn read_stream(r: ureq::Response, started: std::time::Instant, stopped: &dyn Fn(
     let mut pending: Vec<u8> = Vec::new();
     let mut read = 0;
     let mut s = Stream::default();
+    let mut thinks = false;
     let one = |line: &[u8], s: &mut Stream| -> Result<(), String> {
         let line = std::str::from_utf8(line).map_err(|_| "OpenRouter's answer couldn\u{2019}t be read (not text). Ask again.".to_string())?;
         if let Some(t) = s.line(line.trim_end_matches('\r'))? {
@@ -324,6 +460,10 @@ fn read_stream(r: ureq::Response, started: std::time::Instant, stopped: &dyn Fn(
         while let Some(at) = pending.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = pending.drain(..=at).collect();
             one(&line[..line.len() - 1], &mut s)?;
+            if !thinks && (!s.reasoning.is_empty() || !s.details.is_empty()) {
+                thinks = true;
+                let _ = tx.send_blocking(Event::Thinking);
+            }
             if stopped() {
                 return Err(String::new());
             }
@@ -360,6 +500,8 @@ struct Stream {
     calls: Vec<Partial>,
     finish: Option<String>,
     usage: Value,
+    /// The host that answered, for the log.
+    host: Value,
     error: Option<Value>,
     done: bool,
 }
@@ -386,6 +528,9 @@ impl Stream {
         let v: Value = serde_json::from_str(data).map_err(|_| "OpenRouter\u{2019}s answer couldn\u{2019}t be read (a line wasn\u{2019}t JSON). Ask again.".to_string())?;
         if v["usage"].is_object() {
             self.usage = v["usage"].clone();
+        }
+        if v["provider"].is_string() {
+            self.host = v["provider"].clone();
         }
         let choice = &v["choices"][0];
         if let Some(e) = v["error"].as_object().or_else(|| choice["error"].as_object()) {
@@ -496,7 +641,7 @@ impl Stream {
         if !self.details.is_empty() {
             message["reasoning_details"] = json!(self.details);
         }
-        Ok(json!({ "choices": [{ "message": message, "finish_reason": self.finish }], "usage": self.usage }))
+        Ok(json!({ "choices": [{ "message": message, "finish_reason": self.finish }], "usage": self.usage, "provider": self.host }))
     }
 }
 
@@ -513,6 +658,10 @@ fn minutes(d: Duration) -> String {
 
 // ---- the public models list (no key) ----
 
+/// How far over the public list's price the price reckoned with may be. A
+/// host may ask twice that price: 20 times the public one at the very most.
+const FAR: f64 = 10.;
+
 /// A model as the public list has it: prices in dollars per token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Model {
@@ -520,14 +669,27 @@ pub struct Model {
     pub name: String,
     pub prompt: f64,
     pub completion: f64,
+    /// What the hosts that keep nothing usually ask (`typical`), if known.
+    pub host_price: Option<(f64, f64)>,
     pub tools: bool,
     /// The most it writes in one step (`top_provider.max_completion_tokens`).
     pub max_out: Option<u32>,
     /// Whether it thinks, and takes a thinking level.
     pub thinks: bool,
+    /// Its thinking can't be switched off (`reasoning.mandatory`).
+    pub always_thinks: bool,
 }
 
 impl Model {
+    /// The price to reckon with, for reading and for writing: the hosts'
+    /// usual one, but never over `FAR` times the public list's, so a few
+    /// very dear hosts can't set it. The public list's own can be one cheap
+    /// host's that isn't among ours: then no host of ours was within twice
+    /// it, and nothing could be asked (DeepSeek V4.1 Flash, 2026-12-29).
+    pub fn price(&self) -> (f64, f64) {
+        self.host_price.map_or((self.prompt, self.completion), |(p, c)| (p.min(FAR * self.prompt), c.min(FAR * self.completion)))
+    }
+
     /// Its name without the maker: "DeepSeek V4.1 Flash 1214".
     pub fn short_name(&self) -> String {
         self.name.split_once(": ").map_or(self.name.as_str(), |(_, n)| n).to_string()
@@ -549,7 +711,44 @@ pub fn models() -> Result<Vec<Model>, String> {
         return Err(format!("OpenRouter's model list answered {}.", r.status()));
     }
     let v: Value = r.into_json().map_err(|_| "OpenRouter's model list couldn't be read.".to_string())?;
-    Ok(parse_models(&v))
+    let mut list = parse_models(&v);
+    // Without it, the public list's prices are used.
+    if let Ok(hosts) = hosts() {
+        for m in &mut list {
+            m.host_price = typical(&hosts, &m.id);
+        }
+    }
+    Ok(list)
+}
+
+/// The hosts that keep nothing, from OpenRouter's public list
+/// (https://openrouter.ai/docs/api-reference/endpoints/list-endpoints-zdr).
+/// Asked without the key.
+fn hosts() -> Result<Value, String> {
+    let r = agent().get(&format!("{}/endpoints/zdr", base())).timeout(Duration::from_secs(15)).fetch().map_err(|e| network_words(&e))?;
+    if !(200..300).contains(&r.status()) {
+        return Err(format!("OpenRouter's host list answered {}.", r.status()));
+    }
+    r.into_json().map_err(|_| "OpenRouter's host list couldn't be read.".to_string())
+}
+
+/// The middle price (of two, the lower) of the hosts in `v` that run `id`
+/// with the tools, at their normal speed (not a dearer fast lane or a
+/// cheaper slow one).
+fn typical(v: &Value, id: &str) -> Option<(f64, f64)> {
+    let has = |h: &Value, what: &str| h["supported_parameters"].as_array().is_some_and(|p| p.iter().any(|x| x == what));
+    let price = |h: &Value, k: &str| h["pricing"][k].as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| h["pricing"][k].as_f64()).filter(|p| p.is_finite() && *p >= 0.);
+    let (mut reads, mut writes): (Vec<f64>, Vec<f64>) = v["data"]
+        .as_array()?
+        .iter()
+        .filter(|h| h["model_id"] == id && h["service_tier"].is_null() && has(h, "tools") && has(h, "max_tokens"))
+        .filter_map(|h| Some((price(h, "prompt")?, price(h, "completion")?)))
+        .unzip();
+    let middle = |l: &mut Vec<f64>| {
+        l.sort_by(f64::total_cmp);
+        l.get(l.len().saturating_sub(1) / 2).copied()
+    };
+    Some((middle(&mut reads)?, middle(&mut writes)?))
 }
 
 fn parse_models(v: &Value) -> Vec<Model> {
@@ -564,7 +763,9 @@ fn parse_models(v: &Value) -> Vec<Model> {
                 name: m["name"].as_str().unwrap_or_else(|| m["id"].as_str().unwrap_or("")).to_string(),
                 prompt: price(m, "prompt")?,
                 completion: price(m, "completion")?,
+                host_price: None,
                 tools: m["supported_parameters"].as_array().is_some_and(|p| p.iter().any(|x| x == "tools")),
+                always_thinks: m["reasoning"]["mandatory"] == true,
                 thinks: m["supported_parameters"].as_array().is_some_and(|p| p.iter().any(|x| x == "reasoning" || x == "reasoning_effort")),
                 max_out: m["top_provider"]["max_completion_tokens"].as_u64().map(|n| n.min(u32::MAX as u64) as u32).filter(|n| *n > 0),
             })
@@ -575,19 +776,27 @@ fn parse_models(v: &Value) -> Vec<Model> {
 /// The public list, read once a run (`model_info`).
 static LIST: Mutex<Vec<Model>> = Mutex::new(Vec::new());
 
-/// `id` in the public list, read from OpenRouter if it isn't yet (never
-/// on the main thread: it may wait for the network).
+/// `id` in the public list (`None`: it isn't in it), read from OpenRouter
+/// if it isn't yet (never on the main thread: it may wait for the network).
+/// An error: the list couldn't be read.
 // The chat fakes its turns in tests: not called there.
 #[cfg_attr(test, allow(dead_code))]
-pub fn model_info(id: &str) -> Option<Model> {
+pub fn model_info(id: &str) -> Result<Option<Model>, String> {
     let find = |l: &[Model]| l.iter().find(|m| m.id == id).cloned();
     if let Some(m) = find(&LIST.lock().unwrap_or_else(|e| e.into_inner())) {
-        return Some(m);
+        return Ok(Some(m));
     }
-    let got = models().ok()?;
+    let got = models()?;
+    if got.is_empty() {
+        return Err("OpenRouter\u{2019}s list of models came back empty".into());
+    }
     let m = find(&got);
-    *LIST.lock().unwrap_or_else(|e| e.into_inner()) = got;
-    m
+    // Kept only with the hosts' prices: without them it's read again for the
+    // next question, not wrong until the app is started again.
+    if got.iter().any(|m| m.host_price.is_some()) {
+        *LIST.lock().unwrap_or_else(|e| e.into_inner()) = got;
+    }
+    Ok(m)
 }
 
 /// `id` in the list as already read, never asking OpenRouter: for the
@@ -595,6 +804,15 @@ pub fn model_info(id: &str) -> Option<Model> {
 pub fn known_model(id: &str) -> Option<Model> {
     LIST.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|m| m.id == id).cloned()
 }
+
+/// Whether a question with a long note open may well stop early at
+/// `limit` (dollars): two steps that each read `LONG_READ` tokens (the
+/// note, the rules and the tools) and write 1,000 would cost more.
+pub fn stops_early((reads, writes): (f64, f64), limit: f64) -> bool {
+    2. * (LONG_READ * reads + 1000. * writes) > limit
+}
+
+const LONG_READ: f64 = 20_000.;
 
 /// The thinking levels offered: what's saved, its words, its id.
 pub const THINKING: &[(&str, &str, &str)] = &[("", "Model's own", "openrouter-thinking-own"), ("high", "High", "openrouter-thinking-high"), ("low", "Low", "openrouter-thinking-low"), ("none", "Off", "openrouter-thinking-off")];
@@ -606,18 +824,24 @@ pub const CHEAPEST_ABOUT: &str = "Some of the cheapest hosts run a reduced versi
 // The chat fakes its turns in tests: not called there.
 #[cfg_attr(test, allow(dead_code))]
 pub fn ask_for(id: &str, limit: f64) -> Ask {
-    let info = model_info(id);
+    let found = model_info(id);
+    // The list has no `:nitro` and the like, which OpenRouter still takes.
+    let gone = matches!(found, Ok(None)) && !id.contains(':');
+    let info = found.ok().flatten();
     Ask {
         model: id.to_string(),
         name: info.as_ref().map_or_else(|| id.rsplit('/').next().unwrap_or(id).to_string(), Model::short_name),
         tools: info.as_ref().map(|m| m.tools),
-        list_price: info.as_ref().map(|m| (m.prompt, m.completion)),
+        list_price: info.as_ref().map(Model::price),
         max_out: info.as_ref().and_then(|m| m.max_out),
         thinks: info.as_ref().map(|m| m.thinks),
+        always_thinks: info.as_ref().is_some_and(|m| m.always_thinks),
+        gone,
         effort: None,
         cheapest: false,
         limit,
         made: Vec::new(),
+        purse: None,
     }
 }
 
@@ -626,14 +850,14 @@ pub fn ask_for(id: &str, limit: f64) -> Ask {
 /// What one turn cost, from what OpenRouter reported.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Spent {
-    /// The model's name, as the cost line shows it.
+    /// The model's name, for the cost line's tooltip.
     pub model: String,
     /// Dollars. `None` if a round came back without a cost.
     pub cost: Option<f64>,
     pub tokens_in: u64,
     pub tokens_out: u64,
-    /// Of `tokens_out`, the thinking, when the answers said.
-    pub tokens_thinking: Option<u64>,
+    /// A step was sent and its price never came.
+    pub unknown: bool,
 }
 
 impl Spent {
@@ -649,30 +873,15 @@ impl Spent {
         };
         self.tokens_in += usage["prompt_tokens"].as_u64().unwrap_or(0);
         self.tokens_out += usage["completion_tokens"].as_u64().unwrap_or(0);
-        if let Some(t) = usage["completion_tokens_details"]["reasoning_tokens"].as_u64() {
-            self.tokens_thinking = Some(self.tokens_thinking.unwrap_or(0) + t);
-        }
     }
 
-    /// The cost line's figure: "$0.0012", or the tokens when no cost came.
+    /// What it cost so far, for an error: "$0.0012", or the tokens when no
+    /// cost came.
     pub fn shown(&self) -> String {
         match self.cost {
             Some(c) => dollars(c),
             None => format!("{} tokens in, {} out (no cost reported)", self.tokens_in, self.tokens_out),
         }
-    }
-}
-
-impl Spent {
-    /// The cost line's words: "$0.0031 · 16,384 out, 15,900 of it
-    /// thinking"; without a cost, the tokens in and out.
-    pub fn line(&self) -> String {
-        if self.cost.is_none() {
-            return self.shown();
-        }
-        let out = u32::try_from(self.tokens_out).map_or_else(|_| self.tokens_out.to_string(), thousands);
-        let thinking = self.tokens_thinking.filter(|t| *t > 0).map(|t| format!(", {} of it thinking", u32::try_from(t).map_or_else(|_| t.to_string(), thousands))).unwrap_or_default();
-        format!("{} \u{b7} {out} out{thinking}", self.shown())
     }
 }
 
@@ -689,6 +898,8 @@ pub enum Event {
     /// The last tool call failed (its ✕); its error went back to the
     /// model in words.
     ToolFailed,
+    /// It has begun to think: nothing to show yet.
+    Thinking,
     Error(String),
     /// What the turn did to notes, in words for the next turn (`Changed`
     /// before `Done`, only when it changed some).
@@ -703,17 +914,21 @@ pub enum Event {
 #[derive(Debug, Clone)]
 pub struct Ask {
     pub model: String,
-    /// Its name for the cost line ("DeepSeek V4.1 Flash 1214").
+    /// Its name for the cost line's tooltip ("DeepSeek V4.1 Flash 1214").
     pub name: String,
     /// Whether the public list says it can use tools (`None`: unknown).
     pub tools: Option<bool>,
-    /// The model's list prices (dollars per token), if known: the most an
-    /// endpoint may charge is twice these.
+    /// The model's usual prices (`Model::price`, dollars per token), if
+    /// known: the most an endpoint may charge is twice these.
     pub list_price: Option<(f64, f64)>,
     /// The most the model writes in one step, if the list says.
     pub max_out: Option<u32>,
     /// Whether the list says it thinks (`None`: unknown).
     pub thinks: Option<bool>,
+    /// The list says its thinking can't be switched off.
+    pub always_thinks: bool,
+    /// The list was read just now, and the model isn't in it.
+    pub gone: bool,
     /// The thinking level chosen ("high", "low", "none"); `None`: the
     /// model's own, nothing sent.
     pub effort: Option<String>,
@@ -723,6 +938,21 @@ pub struct Ask {
     pub limit: f64,
     /// The notes this chat made (id, title): one is never made twice.
     pub made: Vec<(u64, String)>,
+    /// A question asked in Live: the session it's paid from.
+    pub purse: Option<std::sync::Arc<crate::live_paid::Purse>>,
+}
+
+/// The most tokens `body` can be, reckoned before it's sent: three bytes
+/// each, where ordinary text has about four.
+fn most_tokens(body: &Value) -> f64 {
+    (body.to_string().len() as f64 / 3.).ceil()
+}
+
+/// The rules' last words: how much one step can write.
+pub(crate) fn room_rule(tokens: &str) -> String {
+    format!(
+        "\n\nEach of your steps can write about {tokens} tokens, your thinking included. Write a long note in parts: create it with its first part, then add one section per step with append_to_note, and each figure with add_svg in its own step."
+    )
 }
 
 /// The tools in OpenAI's form; `view_image` isn't one (text only).
@@ -741,10 +971,10 @@ fn tools() -> Vec<Value> {
 /// One request's body. Always with the privacy switches: only endpoints
 /// that keep nothing (`zdr`) and collect nothing (`data_collection`),
 /// that can use the tools (`require_parameters`), and none dearer than
-/// twice the list price (`max_price`, dollars per million tokens); see
+/// twice the usual price (`max_price`, dollars per million tokens); see
 /// https://openrouter.ai/docs/features/provider-routing.
 /// What a step may write: at most `MAX_TOKENS`, and at most what's left
-/// of the limit after `spent` at twice the list price (`max_price`'s
+/// of the limit after `spent` at twice the usual price (`max_price`'s
 /// cap), so even a dear model's first step keeps near the limit; at
 /// least 256, so it can still say something.
 fn step_tokens(ask: &Ask, spent: f64) -> (u32, Cap) {
@@ -758,7 +988,106 @@ fn step_tokens(ask: &Ask, spent: f64) -> (u32, Cap) {
     if let Some(m) = ask.max_out.filter(|m| *m < n.0) {
         n = (m, Cap::Model);
     }
+    // One that may think long gets half, so there's room left to ask again
+    // without thinking (`less_thinking`): DeepSeek V4.1 Flash used 62,500
+    // tokens and had no answer (2026-12-30).
+    let half = (n.0 / 2).max(THINKS_IN);
+    if ask.thinks == Some(true) && !matches!(level(ask), Some("low" | "none")) && half < n.0 {
+        n = (half, Cap::Thinks);
+    }
     n
+}
+
+/// A step that may think long has at least this much room, if the limit
+/// and the model give it.
+const THINKS_IN: u32 = 16_000;
+
+/// Less room than this isn't worth asking again in.
+const AGAIN_IN: u32 = 4_000;
+
+/// The thinking level that counts: Off does nothing for a model that
+/// always thinks (`body` sends none), so it thinks at its own.
+fn level(ask: &Ask) -> Option<&str> {
+    ask.effort.as_deref().filter(|e| *e != "none" || !ask.always_thinks)
+}
+
+/// The level that makes `ask` think less than it does now, to ask again
+/// with; `None`: it can't think less, or isn't known to think.
+fn less_thinking(ask: &Ask) -> Option<&'static str> {
+    if ask.thinks != Some(true) {
+        return None;
+    }
+    match level(ask) {
+        Some("none") => None,
+        Some("low") => (!ask.always_thinks).then_some("none"),
+        _ => Some(if ask.always_thinks { "low" } else { "none" }),
+    }
+}
+
+/// Out of room with no answer, and not asked again, or in vain. The limit
+/// is named only where a higher one gives clearly more room.
+/// `short`: too little of it was left to ask again.
+fn no_answer_words(ask: &Ask, spent: &Spent, short: bool) -> String {
+    let cost = spent.cost.map(|_| format!(", and {COST}{}", spent.shown())).unwrap_or_default();
+    let short = if short { SHORT } else { "" };
+    // The room a new question would start with.
+    let (n, cap) = step_tokens(&Ask { thinks: Some(false), ..ask.clone() }, 0.);
+    let limit = if cap == Cap::Limit && n < MAX_TOKENS / 2 { ", raise your price limit in Settings \u{2192} AI," } else { "," };
+    format!("{} ran out of room before it got to an answer{cost}{short}. Ask for a smaller part first{limit} or choose another model.", ask.name)
+}
+
+/// The app's own words to a model whose answer was cut off.
+const GO_ON: &str = "[Your answer was cut off there. Go on from exactly where it stopped; don't repeat anything, and don't mention this.]";
+
+const COST: &str = "that cost ";
+const SHORT: &str = "; too little of your price limit was left to try again";
+
+/// A step that failed, in numbers for the app's own log: never a word of
+/// the chat, a note or the answer.
+fn failed_step(ask: &Ask, answer: &Value, room: u32, started: std::time::Instant) -> String {
+    // From the network: only plain short names.
+    let plain = |v: &Value| v.as_str().map_or_else(|| "?".into(), |s| s.chars().filter(|c| c.is_ascii_alphanumeric() || " -_./".contains(*c)).take(40).collect::<String>());
+    let n = |v: &Value| v.as_u64().map_or_else(|| "?".into(), |n| n.to_string());
+    let u = &answer["usage"];
+    format!(
+        "model={} host={} finish={} thinking={} room={room} in={} out={} thought={} cost={} seconds={}",
+        plain(&json!(ask.model)),
+        plain(&answer["provider"]),
+        plain(&answer["choices"][0]["finish_reason"]),
+        plain(&json!(ask.effort.as_deref().unwrap_or("own"))),
+        n(&u["prompt_tokens"]),
+        n(&u["completion_tokens"]),
+        n(&u["completion_tokens_details"]["reasoning_tokens"]),
+        u["cost"].as_f64().map_or_else(|| "?".into(), |c| format!("{c:.6}")),
+        started.elapsed().as_secs()
+    )
+}
+
+/// The app's own log of failed steps, beside the library: on this Mac
+/// only, never synced, its last `LOG_LINES`.
+const LOG: &str = "openrouter.log";
+const LOG_LINES: usize = 200;
+
+fn log_failed(line: &str) {
+    #[cfg(test)]
+    if !crate::persistence::has_test_dir() {
+        return;
+    }
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = crate::persistence::app_dir().join(LOG);
+    let had = std::fs::read_to_string(&path).unwrap_or_default();
+    let had: Vec<&str> = had.lines().collect();
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut all = had[had.len().saturating_sub(LOG_LINES - 1)..].join("\n");
+    if !all.is_empty() {
+        all.push('\n');
+    }
+    all.push_str(&format!("{at} {line}\n"));
+    // Not worth a word to the person if it can't be written.
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path) {
+        let _ = f.write_all(all.as_bytes());
+    }
 }
 
 /// What set a step's tokens.
@@ -767,6 +1096,10 @@ enum Cap {
     Most,
     Limit,
     Model,
+    /// Half of it, as it may think long.
+    Thinks,
+    /// What's left of the Live session's limit.
+    Live,
 }
 
 /// 41666 as "41,666".
@@ -789,6 +1122,8 @@ fn room_words(ask: &Ask, (n, cap): (u32, Cap)) -> String {
         Cap::Most => format!("its {n} tokens, the most for one step"),
         Cap::Limit => format!("its {n} tokens for one step, set by your {} limit; you can raise it in Settings \u{2192} AI", dollars(ask.limit)),
         Cap::Model => format!("its {n} tokens, the most this model writes in one step"),
+        Cap::Thinks => format!("its {n} tokens for one step, its thinking included"),
+        Cap::Live => "it had to be short to stay within the Live session\u{2019}s price limit".into(),
     }
 }
 
@@ -812,11 +1147,14 @@ pub(crate) fn body(ask: &Ask, messages: &[Value], tools: &[Value], last: bool, s
         // and Stop closes it within a line.
         "stream": true,
     });
-    if last {
+    // Every tool switched off (`ai_tools`): an empty list is refused.
+    if tools.is_empty() {
+        b.as_object_mut().expect("an object").remove("tools");
+    } else if last {
         b["tool_choice"] = json!("none");
     }
     // Only to a model the list says thinks, and only a level it knows.
-    if let Some(e) = ask.effort.as_deref().filter(|e| ["high", "low", "none"].contains(e)).filter(|_| ask.thinks == Some(true)) {
+    if let Some(e) = ask.effort.as_deref().filter(|e| ["high", "low", "none"].contains(e)).filter(|_| ask.thinks == Some(true)).filter(|e| *e != "none" || !ask.always_thinks) {
         b["reasoning"] = json!({ "effort": e });
     }
     b
@@ -842,8 +1180,14 @@ pub fn run_turn(messages: Vec<Value>, ask: &Ask, tx: &async_channel::Sender<Even
 
 /// `run_turn`, its tools run by `dispatch` (tests: a stand-in).
 pub(crate) fn run_turn_with(mut messages: Vec<Value>, ask: &Ask, tx: &async_channel::Sender<Event>, dispatch: &dyn Fn(&str, &Value) -> Result<String, String>) {
+    // Already read when OpenRouter was chosen, unless this came first.
+    load_key();
     let Some(key) = key() else {
-        let _ = tx.send_blocking(Event::Error("Add your OpenRouter key in Settings \u{2192} AI first.".into()));
+        let said = match kept() {
+            Kept::ReadRefused(_) => "The Mac\u{2019}s Keychain didn\u{2019}t let Limaci read your saved OpenRouter key. Try again in Settings \u{2192} AI, or paste a key there.",
+            _ => "Add your OpenRouter key in Settings \u{2192} AI first.",
+        };
+        let _ = tx.send_blocking(Event::Error(said.into()));
         let _ = tx.send_blocking(Event::Done(Spent::default()));
         return;
     };
@@ -858,7 +1202,8 @@ pub(crate) fn run_turn_with(mut messages: Vec<Value>, ask: &Ask, tx: &async_chan
             let _ = tx.send_blocking(Event::Changed(said));
         }
         if let Some(e) = err {
-            let so_far = if spent.tokens_in + spent.tokens_out > 0 || spent.cost.is_some() { format!(" So far: {}.", spent.shown()) } else { String::new() };
+            let said = e.contains(&format!("{COST}{}", spent.shown()));
+            let so_far = if !said && (spent.tokens_in + spent.tokens_out > 0 || spent.cost.is_some()) { format!(" So far: {}.", spent.shown()) } else { String::new() };
             let _ = tx.send_blocking(Event::Error(scrub(&format!("{e}{so_far}"), &key)));
         }
         let _ = tx.send_blocking(Event::Done(spent.clone()));
@@ -868,6 +1213,9 @@ pub(crate) fn run_turn_with(mut messages: Vec<Value>, ask: &Ask, tx: &async_chan
     }
     // The price cap is always in the body: without the price, nothing goes.
     if ask.list_price.is_none() {
+        if ask.gone {
+            return end(tx, &spent, Some(gone_words(&ask.name)));
+        }
         return end(tx, &spent, Some("OpenRouter's price for this model couldn't be read, so nothing was sent.".into()));
     }
     if ask.tools == Some(false) {
@@ -878,10 +1226,7 @@ pub(crate) fn run_turn_with(mut messages: Vec<Value>, ask: &Ask, tx: &async_chan
     let agent = step_agent();
     // How much room a step has, so a long note comes in parts.
     if let Some(Value::String(system)) = messages.first_mut().filter(|m| m["role"] == "system").map(|m| &mut m["content"]) {
-        system.push_str(&format!(
-            "\n\nEach of your steps can write about {} tokens, your thinking included. Write a long note in parts: create it with its first part, then add one section per step with append_to_note, and each figure with add_svg in its own step.",
-            thousands(step_tokens(ask, 0.).0)
-        ));
+        system.push_str(&room_rule(&thousands(step_tokens(ask, 0.).0)));
     }
     // Whether a step wrote to a note: a stop then leaves it unfinished.
     let mut wrote = false;
@@ -896,10 +1241,20 @@ pub(crate) fn run_turn_with(mut messages: Vec<Value>, ask: &Ask, tx: &async_chan
     let mut reads = 0;
     // The chat's notes and this turn's: one title, one note.
     let mut made = ask.made.clone();
+    // What it's asked with: without thinking once it ran out of room.
+    let mut ask = ask.clone();
+    let mut again = false;
+    // Whether part of its answer was shown, and it was asked to go on.
+    let mut going_on = false;
+    // For the step asked again: what reading it all again may cost.
+    let mut reading = 0.;
     let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
     for round in 0..TOTAL {
         let last = reads == READS - 1 || round == TOTAL - 1;
-        let room = step_tokens(ask, spent.cost.unwrap_or(0.));
+        let ask = &mut ask;
+        let went_on = std::mem::take(&mut going_on);
+        let reckoned = spent.cost.unwrap_or(0.) + std::mem::take(&mut reading);
+        let mut room = step_tokens(ask, reckoned);
         if tx.is_closed() {
             return;
         }
@@ -914,49 +1269,124 @@ pub(crate) fn run_turn_with(mut messages: Vec<Value>, ask: &Ask, tx: &async_chan
                 None => return end(tx, &spent, Some("OpenRouter didn't say what this step cost, so the answer stopped here to keep to your limit.".into())),
             }
         }
+        let mut asked = body(ask, &messages, &tools, last, reckoned);
+        // In Live: only what fits in the session's limit, at the dearest a
+        // host may ask (`max_price`). Dropped on the way out, it counts in
+        // full.
+        let mut hold = None;
+        if let Some(purse) = &ask.purse {
+            let (reads, writes) = ask.list_price.unwrap_or_default();
+            let Some((fits, held)) = purse.hold(most_tokens(&asked) * 2. * reads, 2. * writes, room.0) else {
+                return end(tx, &spent, Some(crate::live_paid::NOT_ANSWERED.into()));
+            };
+            if fits < room.0 {
+                room = (fits, Cap::Live);
+                asked["max_tokens"] = json!(fits);
+            }
+            hold = Some(held);
+        }
+        let mut paid = |dollars: f64| {
+            if let Some(h) = hold.take() {
+                h.paid(dollars);
+            }
+        };
         let started = std::time::Instant::now();
         let r = agent
             .post(&url)
             .set("Authorization", &format!("Bearer {}", key.0))
-            .set("X-Title", "Robora")
-            .fetch_json(body(ask, &messages, &tools, last, spent.cost.unwrap_or(0.)));
+            .set("X-Title", "Limaci")
+            .fetch_json(asked);
         let (answer, shown): (Value, bool) = match r {
-            Ok(r) if (300..400).contains(&r.status()) => return end(tx, &spent, Some(format!("OpenRouter sent the request elsewhere ({}); it wasn't followed.", r.status()))),
+            Ok(r) if (300..400).contains(&r.status()) => {
+                paid(0.);
+                return end(tx, &spent, Some(format!("OpenRouter sent the request elsewhere ({}); it wasn't followed.", r.status())));
+            }
             Ok(r) => match read_step(r, started, &|| tx.is_closed(), tx) {
                 Ok(v) => v,
                 // Stopped: nothing more, said or sent.
                 Err(_) if tx.is_closed() => return,
-                Err(e) => return end(tx, &spent, Some(e)),
+                Err(e) => {
+                    spent.unknown = true;
+                    return end(tx, &spent, Some(e));
+                }
             },
             Err(ureq::Error::Status(code, r)) => {
+                // Refused, so nothing was written. (Their own errors may
+                // come after a host began.)
+                if code < 500 {
+                    paid(0.);
+                }
+                spent.unknown |= code >= 500;
                 let said = r.into_json::<Value>().ok().and_then(|v| v["error"]["message"].as_str().map(str::to_string)).unwrap_or_default();
                 return end(tx, &spent, Some(error_words(code, &said, ask)));
             }
-            Err(e) => return end(tx, &spent, Some(network_words(&e))),
+            Err(e) => {
+                if matches!(e.kind(), ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed) {
+                    paid(0.);
+                } else {
+                    spent.unknown = true;
+                }
+                return end(tx, &spent, Some(network_words(&e)));
+            }
         };
+        // Before a stop is looked at: this step is paid for.
+        if let Some(cost) = answer["usage"]["cost"].as_f64() {
+            paid(cost);
+        }
         if tx.is_closed() {
             return;
         }
         spent.add(&answer["usage"], round == 0);
+        let message = answer["choices"][0]["message"].clone();
+        let calls = message["tool_calls"].as_array().cloned().unwrap_or_default();
+        let cut = answer["choices"][0]["finish_reason"] == "length";
+        let wordless = words_of(&message["content"]).trim().is_empty();
+        if cut || (calls.is_empty() && wordless) {
+            log_failed(&failed_step(ask, &answer, room.0, started));
+        }
         // An error after the answer began comes back as 200.
         if let Some(e) = answer["error"].as_object().or_else(|| answer["choices"][0]["error"].as_object()) {
             let code = e.get("code").and_then(Value::as_u64).unwrap_or(500) as u16;
             let said = e.get("message").and_then(Value::as_str).unwrap_or("");
             return end(tx, &spent, Some(error_words(code, said, ask)));
         }
-        let message = answer["choices"][0]["message"].clone();
-        let calls = message["tool_calls"].as_array().cloned().unwrap_or_default();
-        let cut = answer["choices"][0]["finish_reason"] == "length";
+        // Out of room while it thought, or in the middle of a call (which is
+        // never run): asked once more without thinking, within the same
+        // limit, and so for the rest of the turn.
+        let mut short = false;
+        if cut
+            && !again
+            && round + 1 < TOTAL
+            && (!calls.is_empty() || wordless)
+            && let (Some(less), Some(cost)) = (less_thinking(ask), spent.cost)
+        {
+            let now = Ask { effort: Some(less.into()), ..ask.clone() };
+            // At the dearest a host may ask, as the room is reckoned.
+            let read = answer["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as f64 * 2. * ask.list_price.map_or(0., |p| p.0);
+            if cost + read < ask.limit && step_tokens(&now, cost + read).0 >= AGAIN_IN {
+                // Its words before the call are shown already.
+                if shown && !wordless {
+                    let _ = tx.send_blocking(Event::Text("\n\n".into()));
+                }
+                *ask = now;
+                again = true;
+                reading = read;
+                continue;
+            }
+            short = step_tokens(&now, cost + read).1 == Cap::Limit;
+        }
         if cut && !calls.is_empty() {
             // Its last call is cut off: none is run, nor tried again.
-            return end(tx, &spent, Some(format!("{} ran out of room while writing to a note ({}); nothing was changed. Ask for it in parts.", ask.name, room_words(ask, room))));
+            return end(tx, &spent, Some(format!("{} ran out of room while writing to a note ({}); nothing was changed{}. Ask for it in parts.", ask.name, room_words(ask, room), if short { SHORT } else { "" })));
         }
         if calls.is_empty() {
             let words = words_of(&message["content"]);
-            if words.trim().is_empty() {
+            if wordless {
                 // Never a silent end.
-                let e = if cut {
-                    format!("{} ran out of room before it answered ({}). Ask again, perhaps about less at once.", ask.name, room_words(ask, room))
+                let e = if went_on {
+                    format!("{} didn\u{2019}t go on with its answer, so the end is missing.", ask.name)
+                } else if cut {
+                    no_answer_words(ask, &spent, short)
                 } else if last {
                     at_the_cap(wrote, round + 1)
                 } else {
@@ -966,7 +1396,26 @@ pub(crate) fn run_turn_with(mut messages: Vec<Value>, ask: &Ask, tx: &async_chan
             }
             // Streamed: already shown, piece by piece.
             if !shown {
-                let _ = tx.send_blocking(Event::Text(words));
+                let _ = tx.send_blocking(Event::Text(words.clone()));
+            }
+            // Cut at the half it had: it goes on in the other half, once,
+            // with no more thinking than it needs.
+            if room.1 == Cap::Thinks
+                && cut
+                && !again
+                && round + 1 < TOTAL
+                && let (Some(less), Some(cost)) = (less_thinking(ask), spent.cost)
+            {
+                let now = Ask { effort: Some(less.into()), ..ask.clone() };
+                let u = |k: &str| answer["usage"][k].as_u64().unwrap_or(0) as f64;
+                let read = (u("prompt_tokens") + u("completion_tokens")) * 2. * ask.list_price.map_or(0., |p| p.0);
+                if cost + read < ask.limit && step_tokens(&now, cost + read).0 >= AGAIN_IN {
+                    messages.push(json!({ "role": "assistant", "content": words }));
+                    messages.push(json!({ "role": "user", "content": GO_ON }));
+                    *ask = now;
+                    (again, going_on, reading) = (true, true, read);
+                    continue;
+                }
             }
             let e = cut.then(|| format!("It was cut off here: {} ran out of room ({}).", ask.name, room_words(ask, room)));
             return end(tx, &spent, e);
@@ -1008,7 +1457,7 @@ pub(crate) fn run_turn_with(mut messages: Vec<Value>, ask: &Ask, tx: &async_chan
                 Some(_) if twice.is_some() => {
                     // No step line for it (no ToolCall), so none to mark.
                     let (id, t) = twice.unwrap();
-                    format!("FAILED, nothing was done: you already made note {id} \u{201C}{}\u{201D} in this chat. Add to it with append_to_note (id_or_slug \"{id}\") instead of making another.", short_title(t))
+                    format!("FAILED, nothing was done: you already made note {id} \u{201C}{}\u{201D} in this chat. Add to it with append_to_note (id_or_slug \"id:{id}\") instead of making another.", short_title(t))
                 }
                 Some(args) => {
                     wrote |= WRITES.contains(&name.as_str());
@@ -1075,6 +1524,7 @@ impl Changed {
             "append_to_note" | "insert_after_block" => id().map(|s| format!("added to note {s}")),
             "write_note" | "replace_block" => id().map(|s| format!("changed note {s}")),
             "add_svg" => id().map(|s| format!("added a drawing to note {s}")),
+            crate::web_finds::ADD => args["note"].as_str().map(str::to_string).or_else(|| args["note"].as_u64().map(|n| n.to_string())).map(|s| format!("added a picture from the web to note {s}")),
             "add_page" => args["note"].as_str().map(str::to_string).or_else(|| args["note"].as_u64().map(|n| n.to_string())).map(|s| format!("added a page to note {s}")),
             _ => None,
         };
@@ -1095,6 +1545,21 @@ impl Changed {
     }
 }
 
+/// No host is left within the privacy switches and the price cap.
+pub const NO_HOST: &str = "No host for this model meets the privacy and price settings right now. Choose another in the AI panel\u{2019}s model menu.";
+
+/// OpenRouter doesn't have the model (any more).
+fn gone_words(name: &str) -> String {
+    format!("OpenRouter doesn\u{2019}t have {name} any more, or its name isn\u{2019}t right. Choose another in the AI panel\u{2019}s model menu.")
+}
+
+/// `x/a:free`, `x/a:nitro`: OpenRouter has no such version of the model
+/// (any more), or no host for it. `None`: the name has no ending.
+fn ending_words(model: &str) -> Option<String> {
+    let (_, ending) = model.rsplit_once(':')?;
+    Some(format!("OpenRouter has nothing for {model} right now. The \u{201C}:{ending}\u{201D} at the end asks for a special version of the model: take it off in Settings \u{2192} AI, or choose another model."))
+}
+
 /// An error answer in plain words. The status and OpenRouter's own
 /// message (https://openrouter.ai/docs/api-reference/errors).
 fn error_words(code: u16, said: &str, ask: &Ask) -> String {
@@ -1106,10 +1571,10 @@ fn error_words(code: u16, said: &str, ask: &Ask) -> String {
         _ if lower.contains("tool") && (lower.contains("support") || lower.contains("endpoint")) => {
             format!("{} can't use tools, which the app needs. Choose another model in Settings \u{2192} AI.", ask.model)
         }
-        503 if lower.contains("routing requirements") || lower.contains("no available") => {
-            "No host for this model meets the privacy and price settings.".into()
-        }
-        _ if lower.contains("price") || lower.contains("max_price") => "No host for this model meets the privacy and price settings.".into(),
+        _ if lower.contains("not a valid model") => ending_words(&ask.model).unwrap_or_else(|| gone_words(&ask.name)),
+        404 if lower.contains("no endpoints found for") => ending_words(&ask.model).unwrap_or_else(|| NO_HOST.into()),
+        503 if lower.contains("routing requirements") || lower.contains("no available") => NO_HOST.into(),
+        _ if lower.contains("no endpoints") || lower.contains("price") => NO_HOST.into(),
         _ if said.is_empty() => format!("OpenRouter answered with an error ({code})."),
         _ => format!("OpenRouter ({code}): {said}"),
     }

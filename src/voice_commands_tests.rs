@@ -103,13 +103,13 @@ fn alt_space_held_opens_the_mic_and_never_types_into_the_note(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn to_the_ai_it_is_a_spoken_message(cx: &mut TestAppContext) {
+fn to_the_ai_it_is_a_message(cx: &mut TestAppContext) {
     let _guard = guard("ai");
     let (ws, cx) = open(cx);
     let (tx, rx) = async_channel::unbounded();
     ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.fake_runs.push_back(rx)));
     talk(cx, &ws, "what is a b-tree");
-    assert!(prompts(&ws, cx).last().is_some_and(|p| p.contains(crate::spoken::SPOKEN_HINT)), "sent as spoken");
+    assert!(prompts(&ws, cx).last().is_some_and(|p| p.contains("what is a b-tree") && !p.contains("out loud")), "sent as it was said");
     assert!(ws.read_with(cx, |ws, cx| matches!(ws.chat.read(cx).agent_log.iter().rev().nth(1), Some(Line::User(u)) if u == "what is a b-tree")));
     assert!(ws.read_with(cx, |ws, _| ws.agent_open), "the AI panel shows");
     assert_eq!(first_block(&ws, cx), "Hello", "not in the note");
@@ -183,22 +183,118 @@ fn a_mic_that_is_on_is_always_shown(cx: &mut TestAppContext) {
     assert_eq!(label(&ws, cx).as_deref(), Some("Listening for your answer\u{2026}"));
 }
 
-/// Settings, AI › Voice decides where ⌥Space goes, and it's remembered.
+/// Settings, More AI settings decides where ⌥Space goes, and it's remembered.
 #[gpui::test]
 fn the_setting_says_where_push_to_talk_goes(cx: &mut TestAppContext) {
     let _guard = guard("switch");
     let (ws, cx) = open(cx);
-    ws.update_in(cx, |ws, window, cx| crate::settings_overlay::open_settings(ws, Some(crate::settings_overlay::Section::AiVoice), window, cx));
-    cx.run_until_parked();
-    // Down to the row.
-    let card = cx.debug_bounds("settings-card").expect("Settings is open");
-    cx.simulate_event(gpui::ScrollWheelEvent { position: card.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-2000.))), ..Default::default() });
+    ws.update_in(cx, |ws, window, cx| crate::settings_overlay::open_settings(ws, Some(crate::settings_overlay::Section::AiMore), window, cx));
     cx.run_until_parked();
     assert_eq!(target(), Target::Ai, "to the AI at first");
     for (pick, want) in [("ptt-target-note", Target::Note), ("ptt-target-ai", Target::Ai)] {
-        let b = cx.debug_bounds(pick).unwrap_or_else(|| panic!("{pick} is drawn"));
-        cx.simulate_click(b.center(), gpui::Modifiers::none());
-        cx.run_until_parked();
+        crate::settings_overlay::tests::pick(cx, "ptt-target", pick);
         assert_eq!(target(), want);
     }
+}
+
+/// Whisper's last words come seconds after letting go: the next
+/// push-to-talk can begin before them, and each keeps its own words.
+#[gpui::test]
+fn the_next_one_can_begin_before_the_last_words_are_in(cx: &mut TestAppContext) {
+    let _guard = guard("late");
+    let (ws, cx) = open(cx);
+    crate::persistence::write_meta(TARGET_KEY, "note");
+    let said = |text: &str| learning_skills_speech::Transcript { text: text.into(), is_final: true };
+    ws.update_in(cx, |ws, window, cx| {
+        ws.push_to_talk(window, cx);
+        let first = ws.ptt.id;
+        // Let go, its recognizer still busy with the end.
+        ws.ptt.released = true;
+        ws.ptt.place = ws.ptt_place(cx);
+        ws.push_to_talk(window, cx);
+        let second = ws.ptt.id;
+        assert!(second != first && ws.ptt.on && !ws.ptt.released, "it listens again");
+        ws.ptt.text = "and".into();
+        assert!(!ws.ptt_transcript(first, said("one"), window, cx));
+        assert!(ws.ptt.on && ws.ptt.text == "and", "the second goes on");
+        // The first one's timer.
+        ws.ptt_ended(first, window, cx);
+        assert!(ws.ptt.on);
+        ws.ptt.released = true;
+        ws.ptt.place = ws.ptt_place(cx);
+        ws.ptt_ended(first, window, cx);
+        assert!(ws.ptt.on, "nor when the second is let go");
+        ws.ptt_transcript(second, said("and two"), window, cx);
+        assert!(!ws.ptt.on);
+    });
+    cx.run_until_parked();
+    assert_eq!(first_block(&ws, cx), "Hello one and two");
+}
+
+/// With Dictation off nothing is heard: said in the chat, and over the
+/// note while the panel is closed.
+#[gpui::test]
+fn dictation_off_is_said(cx: &mut TestAppContext) {
+    let _guard = guard("dictation-off");
+    let (ws, cx) = open(cx);
+    let off = learning_skills_speech::Transcript { text: "(recognition error: Uit [kLSRErrorDomain 201])".into(), is_final: true };
+    let why = crate::chat_lines::HELD_DICTATION_OFF;
+    ws.update_in(cx, |ws, window, cx| {
+        ws.agent_open = false;
+        ws.push_to_talk(window, cx);
+        ws.ptt.released = true;
+        ws.ptt.place = ws.ptt_place(cx);
+        let id = ws.ptt.id;
+        assert!(!ws.ptt_transcript(id, off, window, cx));
+        assert!(!ws.ptt.on);
+    });
+    cx.run_until_parked();
+    assert_eq!(first_block(&ws, cx), "Hello");
+    ws.read_with(cx, |ws, cx| {
+        assert_eq!(ws.chat.read(cx).agent_log.last(), Some(&Line::System(why.into())));
+        assert_eq!(ws.editor.read(cx).notice.as_deref(), Some(why));
+    });
+}
+
+/// The last words of one let go in another note, or while something was
+/// typed for the AI: neither is touched.
+#[gpui::test]
+fn late_words_change_nothing_else(cx: &mut TestAppContext) {
+    let _guard = guard("elsewhere");
+    let (ws, cx) = open(cx);
+    crate::persistence::write_meta(TARGET_KEY, "note");
+    let said = |text: &str| learning_skills_speech::Transcript { text: text.into(), is_final: true };
+    let start = |ws: &mut Workspace, window: &mut gpui::Window, cx: &mut gpui::Context<Workspace>| {
+        ws.push_to_talk(window, cx);
+        ws.ptt.released = true;
+        ws.ptt.place = ws.ptt_place(cx);
+        ws.ptt.id
+    };
+    // Selected meanwhile: the words go after it.
+    ws.update_in(cx, |ws, window, cx| {
+        let id = start(ws, window, cx);
+        ws.editor.update(cx, |ed, _| ed.core.sel.as_mut().unwrap().anchor.offset = 0);
+        ws.ptt_transcript(id, said("world"), window, cx);
+    });
+    assert_eq!(first_block(&ws, cx), "Hello world");
+    // Another note opened meanwhile.
+    ws.update_in(cx, |ws, window, cx| {
+        let id = start(ws, window, cx);
+        ws.ptt.place.0 = None;
+        ws.ptt_transcript(id, said("elsewhere"), window, cx);
+    });
+    assert_eq!(first_block(&ws, cx), "Hello world");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("elsewhere"));
+    // To the AI, with something typed there.
+    crate::persistence::write_meta(TARGET_KEY, "ai");
+    let (_tx, rx) = async_channel::unbounded();
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.fake_runs.push_back(rx)));
+    ws.update_in(cx, |ws, window, cx| {
+        let id = start(ws, window, cx);
+        ws.set_agent_text("a draft", cx);
+        ws.ptt_transcript(id, said("what is this"), window, cx);
+        assert_eq!(ws.agent_text(cx), "a draft");
+    });
+    cx.run_until_parked();
+    assert!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).agent_log.iter().any(|l| matches!(l, Line::User(u) if u == "what is this"))));
 }

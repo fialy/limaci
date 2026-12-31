@@ -42,32 +42,37 @@ impl Workspace {
 pub(crate) fn tab_menu(ws: &Workspace, id: DocId, cx: &mut Context<Workspace>) -> Option<Popover> {
     let i = ws.tabs.index_of(id)?;
     let n = ws.tabs.len();
+    let menu = Popover::new(("tab-menu-pop", id.0 as usize))
+        .child(
+            MenuItem::new("tab-menu-close", "Close Tab").key(crate::shortcuts::key_of(&crate::app::CloseTab, cx)).disabled(!ws.tabs.closable()).on_click(cx.listener(move |ws, _, window, cx| {
+                close_row_menu(ws, window, cx);
+                if let Some(i) = ws.tabs.index_of(id) {
+                    ws.close_tab(i, window, cx);
+                }
+            })),
+        )
+        .child(MenuItem::new("tab-menu-close-others", "Close Other Tabs").disabled(n <= 1).on_click(cx.listener(move |ws, _, window, cx| {
+            close_row_menu(ws, window, cx);
+            ws.close_other_tabs(id, window, cx);
+        })))
+        .child(MenuItem::new("tab-menu-close-right", "Close Tabs to the Right").disabled(i + 1 >= n).on_click(cx.listener(move |ws, _, window, cx| {
+            close_row_menu(ws, window, cx);
+            ws.close_tabs_to_the_right(id, window, cx);
+        })))
+        .child(MenuSeparator::new())
+        .child(MenuItem::new("tab-menu-reopen", "Reopen Closed Tab").key(crate::shortcuts::key_of(&crate::app::ReopenClosedTab, cx)).disabled(!ws.tabs.has_closed()).on_click(cx.listener(
+            |ws, _, window, cx| {
+                close_row_menu(ws, window, cx);
+                ws.reopen_closed_tab(window, cx);
+            },
+        )));
+    // An empty new tab has no note for the rest.
+    if id == crate::tabs::NEW_TAB {
+        return Some(menu);
+    }
     let lock = crate::ai_lock_ui::row_lock(ws, id, cx);
     Some(
-        Popover::new(("tab-menu-pop", id.0 as usize))
-            .child(
-                MenuItem::new("tab-menu-close", "Close Tab").key(crate::shortcuts::key_of(&crate::app::CloseTab, cx)).disabled(!ws.tabs.closable()).on_click(cx.listener(move |ws, _, window, cx| {
-                    close_row_menu(ws, window, cx);
-                    if let Some(i) = ws.tabs.index_of(id) {
-                        ws.close_tab(i, window, cx);
-                    }
-                })),
-            )
-            .child(MenuItem::new("tab-menu-close-others", "Close Other Tabs").disabled(n <= 1).on_click(cx.listener(move |ws, _, window, cx| {
-                close_row_menu(ws, window, cx);
-                ws.close_other_tabs(id, window, cx);
-            })))
-            .child(MenuItem::new("tab-menu-close-right", "Close Tabs to the Right").disabled(i + 1 >= n).on_click(cx.listener(move |ws, _, window, cx| {
-                close_row_menu(ws, window, cx);
-                ws.close_tabs_to_the_right(id, window, cx);
-            })))
-            .child(MenuSeparator::new())
-            .child(MenuItem::new("tab-menu-reopen", "Reopen Closed Tab").key(crate::shortcuts::key_of(&crate::app::ReopenClosedTab, cx)).disabled(!ws.tabs.has_closed()).on_click(cx.listener(
-                |ws, _, window, cx| {
-                    close_row_menu(ws, window, cx);
-                    ws.reopen_closed_tab(window, cx);
-                },
-            )))
+        menu
             .child(MenuSeparator::new())
             .child(MenuItem::new("tab-menu-open-right", "Open to the Right").icon("columns-2").on_click(cx.listener(move |ws, _, window, cx| {
                 close_row_menu(ws, window, cx);

@@ -439,6 +439,14 @@ impl TextSpec {
     }
 }
 
+/// How many rows `text` takes in `spec` at `wrap` (never wrapped: `None`),
+/// and its widest row: as `RichTextElement` lays it out.
+pub(crate) fn rows_in(text: &RichText, spec: &TextSpec, wrap: Option<Pixels>, window: &Window) -> (usize, Pixels) {
+    let lines = window.text_system().shape_text(text.text.clone().into(), px(spec.size), &build_runs(text, spec), wrap, None).unwrap_or_default();
+    let rows: usize = lines.iter().map(|l| row_starts(l).len()).sum();
+    (rows.max(1), lines.iter().map(|l| l.width()).fold(px(0.), Pixels::max))
+}
+
 pub struct RichTextElement {
     pub id: BlockId,
     pub text: RichText,
@@ -463,6 +471,8 @@ pub struct RichTextElement {
     /// The selection's fill: `color::selection()`, unless the text sits on
     /// a fill already (a table's header row).
     pub selection_color: Option<Hsla>,
+    /// The caret in another colour than the accent (fields in Settings).
+    pub caret_color: Option<Hsla>,
     /// Misspelled words: a red wavy line under each. Painted over the
     /// laid-out text, so marks coming and going never lay it out again.
     pub misspelled: Vec<Range<usize>>,
@@ -554,6 +564,8 @@ pub(super) fn build_runs(text: &RichText, spec: &TextSpec) -> Vec<TextRun> {
             let colour = match note {
                 Some(u) if super::wikilink::exists(u) => crate::design::color::link(),
                 Some(_) => crate::design::color::link_broken(),
+                // The web's too, where the text is the page's own colour.
+                None if web || m.link.is_some() => crate::design::color::link(),
                 None => colour,
             };
             // A link's underline in its own colour, so it reads as a link
@@ -823,14 +835,14 @@ impl Element for RichTextElement {
                         .filter(|q| (q.y - p.y).abs() < px(1.) && q.x > p.x)
                         .map_or(px(self.spec.size * 0.55), |q| q.x - p.x);
                     window.paint_quad(
-                        fill(Bounds::new(point(p.x, top), size(w, font_h)), color::caret().opacity(0.35))
+                        fill(Bounds::new(point(p.x, top), size(w, font_h)), self.caret_color.unwrap_or_else(color::caret).opacity(0.35))
                             .corner_radii(px(1.)),
                     );
                 } else {
                     window.paint_quad(
                         fill(
                             Bounds::new(point(p.x, top), size(px(2.), font_h)),
-                            color::caret(),
+                            self.caret_color.unwrap_or_else(color::caret),
                         )
                         .corner_radii(px(1.)),
                     );
@@ -928,6 +940,9 @@ mod tests {
         let lines: Vec<Option<gpui::Hsla>> = runs.iter().map(|r| r.underline.as_ref().and_then(|u| u.color)).collect();
         let line = Some(crate::design::color::link_underline());
         assert_eq!(lines, [None, line, None, line]);
+        // And in the links' colour, both.
+        let (plain, link) = (gpui::rgb(0x777777).into(), crate::design::color::link());
+        assert_eq!(runs.iter().map(|r| r.color).collect::<Vec<gpui::Hsla>>(), [plain, link, plain, link]);
     }
 
     // "ab\n\ncdef": line 0 "ab" (0..2, its \n at 2), line 1 empty (3, its

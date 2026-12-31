@@ -608,6 +608,13 @@ pub fn unlink(blocks: &mut [Block], refuse: &dyn Fn(&str) -> bool) -> Vec<String
     gone
 }
 
+/// `url` is in `blocks`: behind a link's words, or written out.
+pub fn has_address(blocks: &[Block], url: &str) -> bool {
+    let mut found = false;
+    each_text(blocks, &mut |t| found = found || t.text.contains(url) || t.spans().any(|(_, m)| m.link.as_deref().is_some_and(|l| l.trim() == url)));
+    found
+}
+
 fn each_text(blocks: &[Block], f: &mut dyn FnMut(&RichText)) {
     for b in blocks {
         f(&b.text);

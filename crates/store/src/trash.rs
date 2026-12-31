@@ -103,6 +103,37 @@ impl Hidden {
     }
 }
 
+/// An older build's "Empty" hid every delete up to a clock. This device's
+/// clock is being put back (`clock::restamp`), so its next deletes could
+/// come before that: from now on only the notes it hid then are hidden, by
+/// uid, as "Empty" keeps them now.
+pub(crate) fn pin_hidden(conn: &Connection) -> rusqlite::Result<()> {
+    let hidden = Hidden::read(conn);
+    let Hidden::Before(cutoff) = &hidden else { return Ok(()) };
+    if cutoff.is_empty() {
+        return Ok(());
+    }
+    let map: HashMap<String, String> =
+        NoteSync::all(conn)?.into_iter().filter(|ns| ns.deleted && hidden.hides(ns)).map(|ns| (ns.uid, ns.deleted_hlc)).collect();
+    write_shown(conn, &map)
+}
+
+/// Note `uid`'s delete has a new clock: if it was hidden at the old one,
+/// it's hidden at the new one, and a later delete of it isn't.
+pub(crate) fn hidden_at(conn: &Connection, uid: &str, old: &str, new: &str) -> rusqlite::Result<()> {
+    let Hidden::Shown(mut map) = Hidden::read(conn) else { return Ok(()) };
+    match map.get_mut(uid) {
+        Some(seen) if seen == old => *seen = new.to_string(),
+        _ => return Ok(()),
+    }
+    write_shown(conn, &map)
+}
+
+fn write_shown(conn: &Connection, map: &HashMap<String, String>) -> rusqlite::Result<()> {
+    let json = serde_json::to_string(map).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    crate::write_meta_in(conn, META_EMPTIED_UIDS, &json)
+}
+
 /// A tombstone of a note that was here: one a device never had (a delete
 /// pulled before its creation) has no slug, and nothing to restore.
 fn in_trash(ns: &NoteSync, hidden: &Hidden, now_ms: u64) -> bool {
@@ -128,6 +159,57 @@ pub fn trashed(conn: &Connection, now_ms: u64) -> rusqlite::Result<Vec<Trashed>>
         .collect();
     out.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.uid.cmp(&b.1.uid)));
     Ok(out.into_iter().map(|(_, t)| t).collect())
+}
+
+/// One row of Deleted Notes: a note deleted with none of the notes above
+/// it, and how many of those under it went with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub uid: String,
+    pub title: String,
+    pub under: usize,
+    pub deleted_ms: u64,
+    /// The deletes this row stands for (itself and those counted under
+    /// it), by uid and delete clock: what "Empty" was shown.
+    pub shown: Vec<(String, String)>,
+}
+
+/// The rows every app shows, from `trashed`'s list (latest first): a note
+/// whose parent is in the list too is counted under that one's row, not
+/// shown alone.
+pub fn rows_of(all: &[Trashed]) -> Vec<Row> {
+    let by_uid: HashMap<&str, &Trashed> = all.iter().map(|t| (t.uid.as_str(), t)).collect();
+    // A note's top: the highest note above it that's in the list too.
+    let top = |t: &Trashed| -> String {
+        let mut at = t;
+        let mut seen = HashSet::new();
+        while let Some(up) = at.parent_uid.as_deref().and_then(|p| by_uid.get(p)) {
+            if !seen.insert(up.uid.as_str()) {
+                break;
+            }
+            at = up;
+        }
+        at.uid.clone()
+    };
+    let mut under: HashMap<String, usize> = HashMap::new();
+    let mut shown: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for t in all {
+        let r = top(t);
+        shown.entry(r.clone()).or_default().push((t.uid.clone(), t.deleted_hlc.clone()));
+        if r != t.uid {
+            *under.entry(r).or_default() += 1;
+        }
+    }
+    all.iter()
+        .filter(|t| top(t) == t.uid)
+        .map(|t| Row {
+            uid: t.uid.clone(),
+            title: t.title.clone(),
+            under: under.get(&t.uid).copied().unwrap_or(0),
+            deleted_ms: t.deleted_ms,
+            shown: shown.remove(&t.uid).unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// "Empty": hides the rows that were `shown` (uid, delete clock), as
@@ -158,8 +240,7 @@ pub fn empty(conn: &Connection, shown: &[(String, String)]) -> rusqlite::Result<
     }
     // Past the 30 days nothing is listed anyway.
     map.retain(|_, hlc| wall_ms(hlc) + KEEP_MS > now_ms);
-    let json = serde_json::to_string(&map).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-    crate::write_meta_in(&tx, META_EMPTIED_UIDS, &json)?;
+    write_shown(&tx, &map)?;
     // For older builds, which read only this: the newest delete shown.
     if let Some(newest) = shown.iter().map(|(_, h)| h).max() {
         let before = crate::read_meta_in(&tx, META_EMPTIED_BEFORE).unwrap_or_default();
@@ -173,7 +254,11 @@ pub fn empty(conn: &Connection, shown: &[(String, String)]) -> rusqlite::Result<
 
 /// The body to bring back: the newest body change of ours still waiting
 /// for the hub (an edit made just before the delete), else the last
-/// agreed one.
+/// agreed one. While a start over reads the hub's log again, that one is
+/// in `restate_mine`: `base_body` is empty, or an older version, until the
+/// log has a newer one. (No clock with it: agreed on before `note_base`
+/// was kept. What the log has read again since is older: a newer body
+/// takes that row away, `restate::newer_body`.)
 fn last_body(conn: &Connection, ns: &NoteSync) -> rusqlite::Result<String> {
     let payloads: Vec<String> = conn
         .prepare("SELECT payload FROM pending_changes WHERE uid = ? AND kind IN ('body', 'created') AND pushed = 0 ORDER BY rowid DESC")?
@@ -184,7 +269,29 @@ fn last_body(conn: &Connection, ns: &NoteSync) -> rusqlite::Result<String> {
             return Ok(body);
         }
     }
-    Ok(ns.base_body.clone())
+    let before: Option<String> = conn
+        .query_row(
+            "SELECT m.body FROM restate_mine m LEFT JOIN note_base b ON b.uid = m.uid WHERE m.uid = ? AND (m.hlc = '' OR m.hlc >= coalesce(b.hlc, ''))",
+            [&ns.uid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(before.unwrap_or_else(|| ns.base_body.clone()))
+}
+
+/// The clock of `uid`'s delete, while it's deleted.
+pub fn deleted_at(conn: &Connection, uid: &str) -> rusqlite::Result<Option<String>> {
+    Ok(NoteSync::load(conn, uid)?.filter(|ns| ns.deleted).map(|ns| ns.deleted_hlc))
+}
+
+/// Whether `restore` would bring `uid` back now: it's in the trash, and no
+/// other note took its slug.
+pub fn restorable(conn: &Connection, uid: &str, now_ms: u64) -> rusqlite::Result<bool> {
+    let Some(ns) = NoteSync::load(conn, uid)? else { return Ok(false) };
+    if !in_trash(&ns, &Hidden::read(conn), now_ms) {
+        return Ok(false);
+    }
+    Ok(conn.query_row("SELECT 1 FROM cards WHERE slug = ?", params![ns.slug], |_| Ok(())).optional()?.is_none())
 }
 
 fn next_local_id(conn: &Connection) -> rusqlite::Result<i64> {
@@ -203,13 +310,22 @@ fn next_local_id(conn: &Connection) -> rusqlite::Result<i64> {
 /// brought back, in that order. Run inside a transaction; the caller
 /// reads the library again.
 pub fn restore(conn: &Connection, uid: &str, now_ms: u64) -> Result<Vec<String>, RestoreError> {
+    bring_back(conn, uid, now_ms, true)
+}
+
+/// `restore`, but only `uid`: the notes under it stay in the trash.
+pub fn restore_alone(conn: &Connection, uid: &str, now_ms: u64) -> Result<Vec<String>, RestoreError> {
+    bring_back(conn, uid, now_ms, false)
+}
+
+fn bring_back(conn: &Connection, uid: &str, now_ms: u64, under: bool) -> Result<Vec<String>, RestoreError> {
     let hidden = Hidden::read(conn);
     let all = NoteSync::all(conn)?;
     let first = all.iter().find(|ns| ns.uid == uid).filter(|ns| in_trash(ns, &hidden, now_ms)).ok_or(RestoreError::NotTrashed)?;
     let mut children: HashMap<&str, Vec<&NoteSync>> = HashMap::new();
     // Only notes still in the trash come back with it: not a child
     // deleted on its own long ago, or one emptied from the trash.
-    for ns in all.iter().filter(|ns| in_trash(ns, &hidden, now_ms)) {
+    for ns in all.iter().filter(|ns| under && in_trash(ns, &hidden, now_ms)) {
         if let Some(p) = ns.parent_uid.as_deref() {
             children.entry(p).or_default().push(ns);
         }
@@ -277,7 +393,16 @@ pub fn restore(conn: &Connection, uid: &str, now_ms: u64) -> Result<Vec<String>,
         ns.deleted = false;
         ns.local_id = Some(id);
         ns.parent_uid = parent_uid;
-        ns.place_hlc = c.hlc;
+        if ns.place_hlc > c.hlc {
+            crate::clock::keep_place(conn, &ns.uid)?;
+        }
+        ns.place_hlc = c.hlc.clone();
+        // Every device that takes this creation has its title at its clock:
+        // one stamped after the old clock here would be passed over there.
+        if crate::hlc::as_stored(&ns.title_hlc) > c.hlc.as_str() {
+            crate::clock::keep_title(conn, &ns.uid, &ns.title, &ns.title_hlc)?;
+        }
+        ns.title_hlc = c.hlc;
         ns.body_hash = hash(&log::body_rows(conn, id)?);
         ns.save(conn)?;
         parents.insert(parent);

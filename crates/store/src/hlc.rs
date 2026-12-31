@@ -54,6 +54,42 @@ pub fn is_fixed(s: &str) -> bool {
     Hlc::parse(s).is_some_and(|h| !h.device.is_empty() && h.to_string() == s)
 }
 
+/// How far ahead of the hub's time a change may be stamped: past it the
+/// hub refuses it, and no device's clock follows it (hub-clock-check.md).
+pub const MAX_AHEAD_MS: u64 = 10 * 60 * 1000;
+/// The text form has six digits for the counter: one more would no longer
+/// sort as the clock does.
+pub const COUNTERS: u32 = 1_000_000;
+
+/// Why the hub refuses a change's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Not in the fixed form, or its counter doesn't fit it.
+    Bad,
+    /// More than `MAX_AHEAD_MS` ahead of the hub's time.
+    Ahead,
+}
+
+/// What's wrong with clock `s` for a hub whose time is `hub_ms`, if
+/// anything. An old clock is always fine.
+pub fn fault(s: &str, hub_ms: u64) -> Option<Fault> {
+    match Hlc::parse(s) {
+        Some(h) if is_fixed(s) && h.counter < COUNTERS => (h.wall_ms > hub_ms.saturating_add(MAX_AHEAD_MS)).then_some(Fault::Ahead),
+        _ => Some(Fault::Bad),
+    }
+}
+
+/// Changes whose clock decides nothing between two devices: a chat's lines
+/// and AI locks. One that runs ahead wins nothing, so it isn't refused;
+/// refused, it would only wait, a lock unknown to the other devices.
+const DECIDES_NOTHING: [&str; 2] = ["chat_line", "ai_access"];
+
+/// What's wrong with the clock of a change of kind `kind` (`Op::kind`)
+/// for a hub whose time is `hub_ms`: what the hub refuses.
+pub fn fault_of(kind: &str, s: &str, hub_ms: u64) -> Option<Fault> {
+    fault(s, hub_ms).filter(|f| *f == Fault::Bad || !DECIDES_NOTHING.contains(&kind))
+}
+
 /// A stored clock as a comparison should read it: one not in the fixed
 /// form (an older build's, or copied from a change before the check) is
 /// the oldest, like `""`, so the next readable change wins over it and

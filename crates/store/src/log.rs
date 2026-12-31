@@ -251,7 +251,7 @@ pub fn enable_sync(conn: &Connection, library_id: Option<&str>) -> rusqlite::Res
         }
         let ids: Vec<i64> = conn.prepare("SELECT id FROM cards")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
         for id in parents_first(conn, &ids)? {
-            record_note(conn, id)?;
+            record_note(conn, id, None)?;
         }
         // And the study sessions this device owns.
         crate::study::record_history_in(conn)
@@ -266,11 +266,19 @@ pub fn tick(conn: &Connection) -> rusqlite::Result<String> {
     Ok(t)
 }
 
-/// The clock after seeing a change made at `remote`.
+/// The clock after seeing a change made at `remote`. One too far ahead
+/// (`clock::too_far`) isn't followed: this device's own changes would be
+/// refused for it. The change itself keeps its clock.
 pub fn observe(conn: &Connection, remote: &str) -> rusqlite::Result<()> {
     let Some(remote) = Hlc::parse(remote) else { return Ok(()) };
     let last = read_meta_in(conn, META_HLC).and_then(|s| Hlc::parse(&s));
-    let t = Hlc::recv(last.as_ref(), &remote, now_ms(), &device_id(conn)).to_string();
+    let me = device_id(conn);
+    let t = if remote.counter >= crate::hlc::COUNTERS - 1 || crate::clock::too_far(conn, remote.wall_ms) {
+        Hlc::tick(last.as_ref(), now_ms(), &me)
+    } else {
+        Hlc::recv(last.as_ref(), &remote, now_ms(), &me)
+    }
+    .to_string();
     write_meta_in(conn, META_HLC, &t)
 }
 
@@ -280,10 +288,15 @@ pub fn observe(conn: &Connection, remote: &str) -> rusqlite::Result<()> {
 /// A chat change (8a) out of bounds (`Op::check`) is refused here, so it
 /// never reaches the hub, which would refuse its whole batch.
 pub fn emit(conn: &Connection, op: Op) -> rusqlite::Result<Change> {
+    let hlc = tick(conn)?;
+    emit_at(conn, op, hlc)
+}
+
+/// The same at clock `hlc`, one made for this change (`chat::line_clock`).
+pub(crate) fn emit_at(conn: &Connection, op: Op, hlc: String) -> rusqlite::Result<Change> {
     if op.is_chat() || op.is_ai_access() {
         op.check().map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
     }
-    let hlc = tick(conn)?;
     let c = Change::new(new_uid(), device_id(conn), device_name(conn), hlc, library_id(conn), op);
     conn.execute(
         "INSERT INTO pending_changes(change_id, hlc, payload, created_at, uid, kind) VALUES (?, ?, ?, ?, ?, ?)",
@@ -438,14 +451,20 @@ pub fn parents_first(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<i64
 
 /// After a save wrote notes `touched` and deleted `removed` (local ids):
 /// the changes that tell another device, if sync is on. Runs inside the
-/// save's transaction.
-pub fn record(conn: &Connection, touched: &[learning_skills_core::DocId], removed: &[learning_skills_core::DocId]) -> rusqlite::Result<()> {
+/// save's transaction. `automatic`: a note's title made from its words
+/// (`Library::automatic_title`).
+pub fn record<'a>(
+    conn: &Connection,
+    touched: &[learning_skills_core::DocId],
+    removed: &[learning_skills_core::DocId],
+    automatic: &dyn Fn(learning_skills_core::DocId) -> Option<&'a str>,
+) -> rusqlite::Result<()> {
     if !enabled(conn) {
         return Ok(());
     }
     let ids: Vec<i64> = touched.iter().map(|d| d.0 as i64).collect();
     for id in parents_first(conn, &ids)? {
-        record_note(conn, id)?;
+        record_note(conn, id, automatic(learning_skills_core::DocId(id as u64)))?;
     }
     for d in removed {
         if let Some(mut ns) = NoteSync::by_local_id(conn, d.0 as i64)? {
@@ -473,7 +492,7 @@ fn uid_of(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
 }
 
 /// Compare note `id` as stored with its `note_sync` row; emit what differs.
-fn record_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+fn record_note(conn: &Connection, id: i64, automatic: Option<&str>) -> rusqlite::Result<()> {
     let Some(uid) = uid_of(conn, id)? else { return Ok(()) };
     let (parent, order_key, title, slug): (Option<i64>, String, String, String) = conn.query_row(
         "SELECT parent, order_key, title, slug FROM cards WHERE id = ?",
@@ -522,14 +541,22 @@ fn record_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
         return Ok(());
     }
     ns.local_id = Some(id);
-    if title != ns.title {
+    // Made from the note's words, or that taken away again with them.
+    let made = automatic.is_some_and(|a| title == a || (title.is_empty() && ns.title == a));
+    if title != ns.title && made {
+        record_made_title(conn, &mut ns, &title)?;
+    } else if title != ns.title {
         let c = emit(conn, Op::NoteRenamed { uid: uid.clone(), title: title.clone() })?;
+        crate::clock::replaced_title(conn, &uid, &ns.title, &ns.title_hlc, &c.hlc)?;
         ns.title = title;
         ns.title_hlc = c.hlc;
     }
     if parent_uid != ns.parent_uid || order_key != ns.order_key {
         let c = emit(conn, Op::NoteMoved { uid: uid.clone(), parent_uid: parent_uid.clone(), order_key: order_key.clone() })?;
         add_move(conn, &c.id, &uid, &c.hlc, parent_uid.as_deref(), &order_key)?;
+        if ns.place_hlc > c.hlc {
+            crate::clock::keep_place(conn, &uid)?;
+        }
         ns.parent_uid = parent_uid;
         ns.order_key = order_key;
         ns.place_hlc = c.hlc;
@@ -543,6 +570,80 @@ fn record_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
         ns.body_hash = body_hash;
     }
     ns.save(conn)
+}
+
+/// A title nobody gave, made from the note's words: just after the clock
+/// of the title it had, not now. So one given anywhere since that title
+/// is later, and wins on every device by the rule titles always go by,
+/// whenever the words were typed. (An old clock is always taken: the hub
+/// goes by its own order, and a device keeps each title's latest clock.)
+///
+/// While the last rename is still unsent it carries the new words, at
+/// its clock: typing a line is one change, not one for each key.
+fn record_made_title(conn: &Connection, ns: &mut NoteSync, title: &str) -> rusqlite::Result<()> {
+    let unsent: Option<(String, String)> = conn
+        .query_row(
+            "SELECT change_id, payload FROM pending_changes
+             WHERE uid = ? AND kind = 'renamed' AND hlc = ? AND sent = 0 AND pushed = 0
+               AND change_id NOT IN (SELECT change_id FROM restated)
+             ORDER BY rowid DESC LIMIT 1",
+            params![ns.uid, ns.title_hlc],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, payload)) = unsent
+        && let Some(mut c) = Change::from_json(&payload)
+        && let Op::NoteRenamed { title: t, .. } = &mut c.op
+    {
+        *t = title.to_string();
+        conn.execute("UPDATE pending_changes SET payload = ? WHERE change_id = ?", params![c.to_json(), id])?;
+        ns.title = title.to_string();
+        return Ok(());
+    }
+    let op = Op::NoteRenamed { uid: ns.uid.clone(), title: title.to_string() };
+    let c = match after_title(conn, ns)? {
+        Some(hlc) => emit_at(conn, op, hlc)?,
+        None => emit(conn, op)?,
+    };
+    crate::clock::replaced_title(conn, &ns.uid, &ns.title, &ns.title_hlc, &c.hlc)?;
+    ns.title = title.to_string();
+    ns.title_hlc = c.hlc;
+    Ok(())
+}
+
+/// The first clock after `ns`'s title, this device's, that no later
+/// `tick` gives again. One that can't be read counts as the oldest.
+/// `None`: that's a time the hub refuses (a clock that ran ahead), or the
+/// note was brought back since that title: a restore by an older build
+/// left the title's clock here behind the one the others have.
+///
+/// A few counts on, by chance: put back from a backup, this device makes
+/// another title after the same one, and two titles at one clock would
+/// each stay where they are.
+fn after_title(conn: &Connection, ns: &NoteSync) -> rusqlite::Result<Option<String>> {
+    if ns.deleted_hlc.as_str() > crate::hlc::as_stored(&ns.title_hlc) {
+        return Ok(None);
+    }
+    let me = device_id(conn);
+    let had = Hlc::parse(crate::hlc::as_stored(&ns.title_hlc)).unwrap_or(Hlc { wall_ms: 0, counter: 0, device: String::new() });
+    let next = |h: &Hlc| {
+        let counter = h.counter.saturating_add(1 + (learning_skills_core::block::random_block_id() % 1000) as u32);
+        // Room left for the ticks after it.
+        let over = counter >= crate::hlc::COUNTERS / 2;
+        Hlc { wall_ms: h.wall_ms.saturating_add(u64::from(over)), counter: if over { 0 } else { counter }, device: me.clone() }
+    };
+    let mut at = next(&had);
+    // Its place may have been set right after its title.
+    if at.to_string() == ns.place_hlc {
+        at = next(&at);
+    }
+    if crate::clock::too_far(conn, at.wall_ms) {
+        return Ok(None);
+    }
+    if read_meta_in(conn, META_HLC).and_then(|s| Hlc::parse(&s)).is_none_or(|last| last < at) {
+        write_meta_in(conn, META_HLC, &at.to_string())?;
+    }
+    Ok(Some(at.to_string()))
 }
 
 /// A body edit while the note's last body change (or its creation) is
@@ -615,14 +716,14 @@ mod tests {
         let c = crate::open_in_memory().unwrap();
         enable_sync(&c, None).unwrap();
         let mut seen = vec![tick(&c).unwrap()];
-        let far = crate::hlc::Hlc { wall_ms: now_ms() + 86_400_000, counter: 7, device: "phone-1".into() }.to_string();
+        let far = crate::hlc::Hlc { wall_ms: now_ms() + 300_000, counter: 7, device: "phone-1".into() }.to_string();
         observe(&c, &far).unwrap();
         seen.push(read_meta_in(&c, META_HLC).unwrap());
         for _ in 0..3 {
             seen.push(tick(&c).unwrap());
         }
         seen.push(emit(&c, Op::NoteRenamed { uid: "u".into(), title: "SYNC TEST".into() }).unwrap().hlc);
-        let big = crate::hlc::Hlc { wall_ms: now_ms() + 86_400_000, counter: 123_456, device: "phone-1".into() }.to_string();
+        let big = crate::hlc::Hlc { wall_ms: now_ms() + 300_000, counter: 123_456, device: "phone-1".into() }.to_string();
         observe(&c, &big).unwrap();
         seen.push(tick(&c).unwrap());
         for h in &seen {

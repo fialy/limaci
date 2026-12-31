@@ -1,10 +1,12 @@
 //! Where a click on a link goes (link-schemes.md), for every way of
 //! following one: a click, the menu's Open, and Vim's Enter and gx. A
-//! YouTube video plays in the app's own window (`video_window`). Only
+//! YouTube link goes to the browser as any web link does; its menu has
+//! Open in Shadowing Window (`shadowing_row`, `video_window`). Only
 //! web, mail, phone and note links open, and the app's own pack links
 //! inside it; an attachment only as a File
 //! block opens it (`store::files::open`); anything else opens nothing and
-//! says so, with the target as text and Copy.
+//! says so, with the target as text and Copy. A link the AI wrote is
+//! shown whole and asked about first (`link_ask`).
 
 use super::{Editor, EditorEvent, LinkOpen, render::LinkHit};
 use crate::design::menu::MenuItem;
@@ -13,7 +15,11 @@ use learning_skills_core::links::{self, Target};
 use learning_skills_store::files::{self, Open};
 
 /// What a refused link's notice says.
-pub(super) const REFUSED: &str = "This link wasn\u{2019}t opened: Robora opens only web, mail and note links.";
+pub(super) const REFUSED: &str = "This link wasn\u{2019}t opened: Limaci opens only web, mail and note links.";
+
+/// The row that plays a YouTube link in the app (owner, 2026-12-31: not
+/// everyone learns languages, so a click opens the browser).
+const SHADOWING: &str = "Open in Shadowing Window";
 
 /// What's said when a save kept new unsafe links as their words
 /// (link-schemes.md part 5): one sentence for all `n` of them, the first
@@ -53,7 +59,7 @@ impl Editor {
             None if notes > 1 => format!(" in {notes} notes"),
             None => String::new(),
         };
-        self.queue(super::Notice { msg: kept_as_text(n, &place), how_long: std::time::Duration::from_secs(8), open: None, details: None, copy: target, undo: None, folded: Vec::new(), loss: false }, cx);
+        self.queue(super::Notice { msg: kept_as_text(n, &place), how_long: std::time::Duration::from_secs(8), open: None, details: None, copy: target, undo: None, folded: Vec::new(), loss: false, page: None }, cx);
     }
 
     /// Follow `hit`: here, in a new tab or to the right for a note.
@@ -67,18 +73,7 @@ impl Editor {
             Target::Note(target) => cx.emit(EditorEvent::OpenSlug { target, how }),
             // A claude.ai page with a copy here (`page_window`).
             Target::System if crate::page_window::open_saved(&url, cx) => {}
-            Target::System => match video(&url) {
-                // The link is where the caret is: a press on it, its menu
-                // and Vim's keys all put it there.
-                // In a table: the table, which the note keeps (a cell's id
-                // is the editor's own).
-                Some(video) => {
-                    let at = self.core.sel.map(|s| s.caret.block);
-                    let block = at.map(|b| self.core.cell_at(b).map_or(b, |a| self.core.doc.blocks[a.table].id));
-                    cx.emit(EditorEvent::PlayVideo { video, block })
-                }
-                None => cx.open_url(url.trim()),
-            },
+            Target::System => self.open_outside(&url, cx),
             // A page the assistant made.
             Target::File(name) if crate::page_window::open_saved(&name, cx) => {}
             Target::File(name) if learning_skills_lesson::is_made(&name) => self.show_notice(crate::page_window::ELSEWHERE.to_string(), cx),
@@ -109,21 +104,24 @@ impl Editor {
     }
 }
 
-/// A YouTube video the app plays in its own window (`video_window`,
-/// macOS); any other web link goes to the browser.
-fn video(url: &str) -> Option<learning_skills_video::Video> {
-    learning_skills_video::youtube(url).filter(|_| cfg!(target_os = "macos"))
-}
-
-/// "Open in Browser" for a link that opens in the app (`video`): its menu
-/// row, `None` for every other link.
-pub(super) fn browser_row(id: &'static str, hit: &LinkHit, cx: &mut Context<Editor>) -> Option<MenuItem> {
-    let LinkHit::Url(url) = hit else { return None };
-    let url = video(url)?.watch_url();
-    Some(MenuItem::new(id, "Open in Browser").on_click(cx.listener(move |ed, _, _, cx| {
-        ed.close_menu(cx);
-        cx.open_url(&url);
-    })))
+impl Editor {
+    /// "Open in Shadowing Window", for a link to one YouTube video (macOS):
+    /// its menu row, `None` for every other link, and in a preview, where
+    /// nobody would play it. The recordings made there go under the link's
+    /// block; in a table, under the table, which the note keeps (a cell's
+    /// id is the editor's own).
+    pub(super) fn shadowing_row(&self, id: &'static str, link: &super::spell::LinkUnder, cx: &mut Context<Self>) -> Option<MenuItem> {
+        let LinkHit::Url(url) = &link.hit else { return None };
+        if !cfg!(target_os = "macos") || (self.read_only && !self.inline()) {
+            return None;
+        }
+        let video = learning_skills_video::youtube(url)?;
+        let block = self.core.cell_at(link.block).map_or(link.block, |a| self.core.doc.blocks[a.table].id);
+        Some(MenuItem::new(id, SHADOWING).on_click(cx.listener(move |ed, _, _, cx| {
+            ed.close_menu(cx);
+            cx.emit(EditorEvent::PlayVideo { video: video.clone(), block: Some(block) });
+        })))
+    }
 }
 
 /// A `file:` URL's path as a name in the files folder: the file is

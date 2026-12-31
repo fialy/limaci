@@ -1,6 +1,6 @@
 // Not `super::*`: that brings gpui's own `test` attribute along.
 use super::{By, COMMANDS, SHORTCUTS, check, for_action, key_equivalents, workspace_keys};
-use crate::app::{NewDoc, ToggleSidebar, ToggleSubtree, ToggleStudy, ToggleStudySession, ToggleAgent, ToggleLive, ToggleProvider, SidebarPrev, SidebarNext, SidebarFold, SidebarUnfold, OpenSearch, NavBack, NavForward, NewTab, CloseTab, ReopenClosedTab, NextTab, PreviousTab, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToLastTab, CloseWindow, NewWindow};
+use crate::app::{NewDoc, ToggleSidebar, ToggleSubtree, ToggleAgent, ToggleLive, ToggleProvider, SidebarPrev, SidebarNext, SidebarFold, SidebarUnfold, OpenSearch, NavBack, NavForward, NewTab, CloseTab, ReopenClosedTab, NextTab, PreviousTab, GoToTab1, GoToTab2, GoToTab3, GoToTab4, GoToTab5, GoToTab6, GoToTab7, GoToTab8, GoToLastTab, CloseWindow, NewWindow};
 use gpui::{Action, KeyBinding};
 
 /// Every key the workspace binds today, in the order bound: a menu and
@@ -8,10 +8,9 @@ use gpui::{Action, KeyBinding};
 /// changes this list.
 const TODAY: &[(&str, &str)] = &[
     ("cmd-n", "workspace::NewDoc"),
+    ("cmd-alt-n", "workspace::NewNoteUnder"),
     ("cmd-shift-l", "workspace::ToggleSidebar"),
     ("cmd-shift-r", "workspace::ToggleSubtree"),
-    ("cmd-\\", "workspace::ToggleStudy"),
-    ("cmd-shift-s", "workspace::ToggleStudySession"),
     ("cmd-j", "workspace::FocusAgent"),
     ("cmd-shift-i", "workspace::ToggleLive"),
     ("cmd-k", "workspace::OpenSearch"),
@@ -42,6 +41,7 @@ const TODAY: &[(&str, &str)] = &[
     ("cmd-alt-l", "workspace::FocusSidebar"),
     ("cmd-alt-r", "workspace::FocusRightPanel"),
     ("cmd-alt-t", "workspace::FocusTabs"),
+    ("cmd-p", "workspace::PrintNote"),
     // Through the note tree (tree-moves.md): ⌥⌘ arrows first (the keys
     // shown), the older ⌃⌘ arrows still work. The walk through the
     // sidebar's rows has no keys of its own.
@@ -53,10 +53,11 @@ const TODAY: &[(&str, &str)] = &[
     ("ctrl-cmd-left", "workspace::TreePrevious"),
     ("cmd-alt-right", "workspace::TreeNext"),
     ("ctrl-cmd-right", "workspace::TreeNext"),
+    ("cmd-r", "recording::ToggleRecording"),
     ("ctrl-cmd-r", "recording::ToggleRecording"),
     ("escape", "workspace::StopAiOnEscape"),
-    // The key that was Back says where Back went (`moved_keys`).
-    ("cmd-o", "workspace::BackKeyMoved"),
+    // In the AI panel (`focus_keys::AI_PANEL`).
+    ("cmd-n", "workspace::NewChat"),
 ];
 
 fn shown(b: &KeyBinding) -> String {
@@ -77,7 +78,7 @@ fn symbol_shortcuts_are_loaded_with_key_equivalents() {
     }
     // Every symbol key in the table.
     let symbols: Vec<&str> = SHORTCUTS.iter().flat_map(|s| s.keys.iter().copied()).filter(|k| key_equivalents(k)).collect();
-    assert_eq!(symbols, ["cmd-\\", "cmd-[", "cmd-]", "cmd-shift-]", "cmd-shift-[", "cmd-."]);
+    assert_eq!(symbols, ["cmd-[", "cmd-]", "cmd-shift-]", "cmd-shift-[", "cmd-."]);
 }
 
 #[gpui::test]
@@ -94,10 +95,9 @@ fn the_table_binds_exactly_todays_keys_in_their_order(cx: &mut gpui::TestAppCont
 fn every_workspace_action_runs_a_command_in_the_table() {
     let mut actions: Vec<Box<dyn Action>> = Vec::new();
     actions.push(Box::new(NewDoc));
+    actions.push(Box::new(crate::app::NewNoteUnder));
     actions.push(Box::new(ToggleSidebar));
     actions.push(Box::new(ToggleSubtree));
-    actions.push(Box::new(ToggleStudy));
-    actions.push(Box::new(ToggleStudySession));
     actions.push(Box::new(ToggleAgent));
     actions.push(Box::new(ToggleLive));
     actions.push(Box::new(ToggleProvider));
@@ -129,6 +129,7 @@ fn every_workspace_action_runs_a_command_in_the_table() {
     actions.push(Box::new(crate::settings_overlay::OpenSettings));
     actions.push(Box::new(crate::About));
     actions.push(Box::new(crate::settings_overlay::OpenShortcuts));
+    actions.push(Box::new(crate::settings_overlay::OpenHelp));
     actions.push(Box::new(crate::SendFeedback));
     actions.push(Box::new(crate::app::UndoAiAction));
     actions.push(Box::new(crate::app::TreeParent));
@@ -156,6 +157,7 @@ fn every_workspace_action_runs_a_command_in_the_table() {
     actions.push(Box::new(crate::app::AskAboutNote));
     actions.push(Box::new(crate::app::MoveNoteTo));
     actions.push(Box::new(crate::app::DeleteNote));
+    actions.push(Box::new(crate::app::PrintNote));
     actions.push(Box::new(crate::recording::ToggleRecording));
     actions.push(Box::new(crate::trash_panel::OpenDeletedNotes));
     for a in &actions {

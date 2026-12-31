@@ -20,11 +20,15 @@ const LONGEST: u64 = 256 * 1024;
 /// `claude`, with no tool, no MCP server, none of the person's settings or
 /// memory, no session kept, and shut to other sessions; in `dir`, an empty
 /// folder.
-fn command(claude: &Path, dir: &Path) -> Command {
+fn command(claude: &Path, dir: &Path, model: Option<&str>, system: &str) -> Command {
     let mut settings = serde_json::json!({ "permissions": { "deny": ["Read"] } });
     crate::claude_bin::shut_to_other_sessions(&mut settings);
     let mut cmd = Command::new(claude);
-    cmd.args(["-p", "--model", MODEL, "--system-prompt", SYSTEM])
+    cmd.arg("-p");
+    if let Some(m) = model {
+        cmd.args(["--model", m]);
+    }
+    cmd.args(["--system-prompt", system])
         .args(["--tools", "", "--strict-mcp-config", "--setting-sources", ""])
         .args(["--disable-slash-commands", "--no-session-persistence", "--output-format", "json"])
         .args(["--settings", &settings.to_string(), "--name", crate::claude_bin::RUN_NAME])
@@ -41,10 +45,24 @@ fn command(claude: &Path, dir: &Path) -> Command {
 
 /// Runs `cmd` on `prompt` for at most `limit`: the one JSON value in its
 /// answer.
-fn run(mut cmd: Command, prompt: &str, limit: Duration, handle: &ChildHandle) -> Result<serde_json::Value, Refusal> {
+fn run(cmd: Command, prompt: &str, limit: Duration, handle: &ChildHandle) -> Result<serde_json::Value, Refusal> {
+    let (said, ok) = printed(cmd, prompt, limit, handle).map_err(|_| Refusal::Failed)?;
+    told(&said, ok)
+}
+
+/// Why nothing was printed.
+#[derive(Debug, PartialEq)]
+enum End {
+    NotStarted,
+    Slow,
+    Lost,
+}
+
+/// What `cmd` prints when it's given `prompt`, and whether it ended well.
+fn printed(mut cmd: Command, prompt: &str, limit: Duration, handle: &ChildHandle) -> Result<(String, bool), End> {
     use std::io::{Read as _, Write as _};
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = handle.start(&mut cmd).and_then(Result::ok).ok_or(Refusal::Failed)?;
+    let mut child = handle.start(&mut cmd).and_then(Result::ok).ok_or(End::NotStarted)?;
     let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
     // Both alongside, so a full pipe can't stall it.
     let prompt = prompt.to_string();
@@ -61,15 +79,15 @@ fn run(mut cmd: Command, prompt: &str, limit: Duration, handle: &ChildHandle) ->
         match handle.reap(&mut child) {
             Ok(Some(status)) => break status.success(),
             Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
+            ended => {
                 let _ = child.kill();
                 let _ = handle.wait(&mut child);
-                return Err(Refusal::Failed);
+                return Err(if ended.is_ok() { End::Slow } else { End::Lost });
             }
         }
     };
-    let said = read.join().map_err(|_| Refusal::Failed)?;
-    told(&said, ok)
+    let said = read.join().map_err(|_| End::Lost)?;
+    Ok((said, ok))
 }
 
 /// What Claude Code printed, as the answer or why there's none.
@@ -88,7 +106,44 @@ fn told(said: &str, ok: bool) -> Result<serde_json::Value, Refusal> {
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn ask(prompt: &str, handle: &ChildHandle) -> Result<serde_json::Value, Refusal> {
     let claude = crate::claude_bin::find().ok_or(Refusal::Failed)?;
-    run(command(&claude, &crate::claude_bin::run_folder()), prompt, LIMIT, handle)
+    run(command(&claude, &crate::claude_bin::run_folder(), Some(MODEL), SYSTEM), prompt, LIMIT, handle)
+}
+
+/// How long feedback on a transcript may take: a long note, a long answer.
+const LONG_LIMIT: Duration = Duration::from_secs(300);
+
+/// Asks for the person themselves (`said_pane`), with the model their chats
+/// have: the words of the answer, or why there's none, to show. It can do
+/// as little as a page's question: `prompt` has a note in it. Slow: off
+/// the UI thread. (Never in tests.)
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn ask_words(system: &str, prompt: &str, handle: &ChildHandle) -> Result<String, String> {
+    let claude = crate::claude_bin::find().ok_or_else(crate::claude_bin::not_found_message)?;
+    let mut cmd = command(&claude, &crate::claude_bin::run_folder(), None, system);
+    crate::claude_model::add(&mut cmd, &crate::claude_model::now());
+    run_words(cmd, prompt, LONG_LIMIT, handle)
+}
+
+const NO_ANSWER: &str = "The AI helper gave no answer.";
+
+fn run_words(cmd: Command, prompt: &str, limit: Duration, handle: &ChildHandle) -> Result<String, String> {
+    let (said, ok) = printed(cmd, prompt, limit, handle).map_err(|e| match e {
+        End::NotStarted => "Claude Code couldn\u{2019}t be started.".to_string(),
+        End::Slow => "The AI helper took too long to answer.".into(),
+        End::Lost => NO_ANSWER.into(),
+    })?;
+    let v: serde_json::Value = serde_json::from_str(said.trim()).unwrap_or_default();
+    let text = v["result"].as_str().unwrap_or_default().trim();
+    if ok && v["is_error"] != true && !text.is_empty() {
+        return Ok(text.to_string());
+    }
+    Err(match text {
+        "" => NO_ANSWER.into(),
+        t if crate::helper_check::sign_in_failure(t) => crate::helper_check::sign_in_words(None),
+        // The model chosen for Claude Code (`claude_model`).
+        t if v["api_error_status"] == 404 && t.contains("selected model") => crate::claude_health::NO_SUCH_MODEL.into(),
+        t => format!("{NO_ANSWER} Claude Code said: {}", t.chars().take(300).collect::<String>()),
+    })
 }
 
 #[cfg(test)]
@@ -98,7 +153,7 @@ mod tests {
 
     #[test]
     fn the_call_can_do_nothing_and_the_question_is_no_option() {
-        let cmd = command(Path::new("/bin/claude"), Path::new("/tmp"));
+        let cmd = command(Path::new("/bin/claude"), Path::new("/tmp"), Some(MODEL), SYSTEM);
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let after = |k: &str| args.iter().position(|a| a == k).map(|i| args[i + 1].as_str());
         assert_eq!((after("--tools"), after("--setting-sources"), after("-p")), (Some(""), Some(""), Some("--model")), "no words follow -p");
@@ -144,6 +199,26 @@ mod tests {
         ] {
             assert_eq!(go(script, "q", s), Err(why), "{script}");
         }
+    }
+
+    /// Feedback on a transcript: the words as they are, or why there are none.
+    #[test]
+    fn the_words_of_an_answer_or_why_there_are_none() {
+        let cmd = command(Path::new("/bin/claude"), Path::new("/tmp"), None, "rules");
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..3], ["-p", "--system-prompt", "rules"], "the model the chats have");
+        let go = |script: &str| {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", script]);
+            run_words(c, "q", Duration::from_millis(1500), &ChildHandle::default())
+        };
+        assert_eq!(go(r#"echo '{"is_error":false,"result":" Well done. "}'"#), Ok("Well done.".into()));
+        assert!(go(r#"echo '{"is_error":true,"result":"You have hit your session limit"}'; exit 1"#).unwrap_err().contains("session limit"));
+        assert_eq!(go(r#"echo '{"is_error":true,"result":"Not logged in \u00b7 Please run /login"}'; exit 1"#), Err(crate::helper_check::sign_in_words(None)));
+        let missing = r#"echo "{\"is_error\":true,\"api_error_status\":404,\"result\":\"There's an issue with the selected model (x). Run --model to pick a different model.\"}"; exit 1"#;
+        assert_eq!(go(missing), Err(crate::claude_health::NO_SUCH_MODEL.into()));
+        assert_eq!(go("exit 1"), Err(NO_ANSWER.into()));
+        assert!(go("exec sleep 30").unwrap_err().contains("too long"));
     }
 
     #[test]

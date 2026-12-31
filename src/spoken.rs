@@ -1,55 +1,14 @@
-//! Spoken replies (ai-control-voice.md, step 2): a question you asked out
-//! loud gets the start of its answer said back, in Apple's system voice
-//! on this Mac (`learning_skills_speech::Speaker`). What's said comes from
+//! What's said out loud: a quiz's turns (`quiz`), whole, in Apple's system
+//! voice on this Mac (`learning_skills_speech::Speaker`). No other answer is
+//! spoken (the owner, 2026-12-30). How a reply becomes sentences is
 //! `learning_skills_core::format::spoken`; the panel shows all of it.
 //!
-//! - Only for a spoken message: dictated with the mic and sent as it was,
-//!   or with up to `SMALL_FIX` characters changed (`is_spoken`), and only
-//!   while "Speak replies to spoken questions" is on. Not in Live.
-//! - The model is asked to begin with a short answer (`SPOKEN_HINT`).
 //! - In the reply's language when a voice is installed for it; the
 //!   closing line in Dutch or English (`the_rest_in`).
 //! - Stopped by ⌘. and Esc (`Chat::stop`), the mic (barge-in), a new
 //!   message, and another chat.
 
-use learning_skills_core::format::spoken::SpokenReply;
-
-/// What the model is told, after a spoken message.
-pub const SPOKEN_HINT: &str = "(I asked this out loud, and the start of your reply is read to me. Begin with a direct answer in one or two short, plain sentences, then give any detail.)";
-
-/// A dictated message with at most this many characters changed before
-/// it's sent still counts as spoken: people fix a letter.
-pub const SMALL_FIX: usize = 3;
-
-/// Whether the message `sent` was spoken: the dictation's text
-/// (`dictated`) sent with at most `SMALL_FIX` characters changed.
-pub fn is_spoken(dictated: Option<&str>, sent: &str) -> bool {
-    let Some(dictated) = dictated else { return false };
-    let (a, b): (Vec<char>, Vec<char>) = (dictated.trim().chars().collect(), sent.trim().chars().collect());
-    !b.is_empty() && edits_within(&a, &b, SMALL_FIX)
-}
-
-/// Whether `a` becomes `b` with at most `max` characters added, taken
-/// out or changed (Levenshtein, given up once it's past `max`).
-fn edits_within(a: &[char], b: &[char], max: usize) -> bool {
-    if a.len().abs_diff(b.len()) > max {
-        return false;
-    }
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.iter().enumerate() {
-        let mut prev = row[0];
-        row[0] = i + 1;
-        for (j, cb) in b.iter().enumerate() {
-            let here = row[j + 1];
-            row[j + 1] = (prev + usize::from(ca != cb)).min(row[j] + 1).min(here + 1);
-            prev = here;
-        }
-        if row.iter().min().is_some_and(|&m| m > max) {
-            return false;
-        }
-    }
-    row[b.len()] <= max
-}
+use learning_skills_core::format::spoken::{QUIZ_CHARS, SpokenReply};
 
 /// What says text aloud: the system's voice, or the tests' recorder.
 pub trait Speak {
@@ -89,12 +48,11 @@ impl Voice {
         self.turn.is_some() || (self.spoke && self.speaker.is_speaking())
     }
 
-    /// A spoken turn starts: anything still being said stops. `whole`:
-    /// said whole up to that many characters (a quiz turn), else its start.
-    pub fn begin(&mut self, whole: Option<usize>) {
+    /// A quiz's turn starts, said whole up to `QUIZ_CHARS` characters:
+    /// anything still being said stops.
+    pub fn begin(&mut self) {
         self.stop();
-        let reply = whole.map_or_else(SpokenReply::default, SpokenReply::whole);
-        self.turn = Some(Turn { reply, language: None });
+        self.turn = Some(Turn { reply: SpokenReply::whole(QUIZ_CHARS), language: None });
     }
 
     /// Stop speaking, and say nothing more of this turn. Whether anything
@@ -220,7 +178,6 @@ impl Speak for Recorder {
 
 /// A spoken turn's reply, and the language it's said in (told from its
 /// first sentence).
-#[derive(Default)]
 struct Turn {
     reply: SpokenReply,
     language: Option<String>,

@@ -18,6 +18,7 @@ fn two_panes(ids: &[DocId]) -> WindowState {
         sidebar_open: true,
         sidebar_width: 260.,
         subtree_open: false,
+        subtree_pin: Some(ids[1]),
         right_width: 300.,
         agent_open: true,
         agent_width: 380.,
@@ -52,6 +53,14 @@ fn a_note_gone_since_leaves_its_tab_and_every_history() {
     let left = &w.panes[0].1;
     assert_eq!(left.tabs, vec![tab(ids[1], &[ids[1]], 0)], "A's tab gone, and A out of B's history");
     assert_eq!(left.active, 0, "B still the shown one");
+}
+
+#[test]
+fn a_pinned_note_gone_since_leaves_the_right_panel_unpinned() {
+    let (mut lib, ids) = lib();
+    let kept = to_meta(&[two_panes(&ids)]);
+    lib.remove(ids[1]);
+    assert_eq!(from_meta(&kept, &lib)[0].subtree_pin, None);
 }
 
 #[test]

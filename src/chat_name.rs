@@ -111,12 +111,12 @@ pub(crate) fn clean(answer: &str) -> Option<String> {
 }
 
 /// `claude`, with nothing it could do: no built-in tool, no MCP server
-/// (not even ours), none of the person's own settings, no session kept, and
-/// shut to other sessions.
-pub(crate) fn command(claude: &Path, prompt: &str, dir: &Path) -> std::process::Command {
+/// (not even ours), none of the person's own settings, no session kept, shut
+/// to other sessions, and no file added for a path in the prompt, which
+/// `run` gives it.
+pub(crate) fn command(claude: &Path, dir: &Path) -> std::process::Command {
     let mut cmd = std::process::Command::new(claude);
     cmd.arg("-p")
-        .arg(prompt)
         .args(["--model", MODEL, "--system-prompt", SYSTEM])
         .args(["--tools", "", "--strict-mcp-config", "--setting-sources", ""])
         .args(["--disable-slash-commands", "--no-session-persistence", "--output-format", "json"])
@@ -125,22 +125,25 @@ pub(crate) fn command(claude: &Path, prompt: &str, dir: &Path) -> std::process::
         .arg({
             let mut v = serde_json::json!({ "permissions": {} });
             crate::claude_bin::shut_to_other_sessions(&mut v);
+            crate::claude_bin::reads_no_file(&mut v);
             v.to_string()
         })
         .args(["--name", crate::claude_bin::RUN_NAME])
         .current_dir(dir)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     crate::claude_bin::without_parent_session(&mut cmd);
+    crate::claude_bin::adds_no_file(&mut cmd);
     cmd
 }
 
-/// Runs `cmd` for at most `limit`; its answer, if it gave one.
-pub(crate) fn run(mut cmd: std::process::Command, limit: Duration, handle: &ChildHandle) -> Option<String> {
+/// Runs `cmd` on `prompt` for at most `limit`; its answer, if it gave one.
+pub(crate) fn run(mut cmd: std::process::Command, prompt: &str, limit: Duration, handle: &ChildHandle) -> Option<String> {
     use std::io::Read;
     let mut child = handle.start(&mut cmd)?.ok()?;
     let out = child.stdout.take()?;
+    crate::claude_bin::hand_over(&mut child, prompt);
     // Read alongside, so a full pipe can't stall it.
     let read = std::thread::spawn(move || {
         let mut s = String::new();
@@ -175,19 +178,21 @@ pub(crate) fn ask_ollama(host: &str, model: &str, prompt: &str, limit: Duration,
     let start = Instant::now();
     let quick = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).timeout(Duration::from_secs(2)).build();
     let loaded: serde_json::Value = quick.get(&format!("{host}/api/ps")).fetch().ok()?.into_json().ok()?;
-    if !loaded["models"].as_array()?.iter().any(|m| m["name"] == model || m["model"] == model) {
-        return None;
-    }
+    let size = crate::ollama_room::loaded(&loaded, model)?;
     if child.killed() {
         return None;
     }
     let agent = ureq::AgentBuilder::new().timeout(limit.saturating_sub(start.elapsed())).build();
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "stream": false,
         "think": false,
         "messages": [{ "role": "system", "content": SYSTEM }, { "role": "user", "content": prompt }],
     });
+    // The size it's loaded with: another makes Ollama load it again.
+    if size > 0 {
+        body["options"] = serde_json::json!({ "num_ctx": size });
+    }
     let v: serde_json::Value = agent.post(&format!("{host}/api/chat")).fetch_json(body).ok()?.into_json().ok()?;
     v["message"]["content"].as_str().map(str::to_string)
 }
@@ -198,7 +203,7 @@ fn ask(who: &Who, prompt: &str, child: &ChildHandle) -> Option<String> {
     match who {
         Who::Claude => {
             let claude = crate::claude_bin::find()?;
-            run(command(&claude, prompt, persistence::db_path().parent()?), LIMIT, child)
+            run(command(&claude, persistence::db_path().parent()?), prompt, LIMIT, child)
         }
         Who::Ollama { host, model } => ask_ollama(host, model, prompt, LIMIT, child),
         Who::Local { host, model } => ask_local(host, model, prompt),
@@ -210,7 +215,7 @@ fn ask(who: &Who, prompt: &str, child: &ChildHandle) -> Option<String> {
 #[cfg_attr(test, allow(dead_code))]
 fn ask_local(host: &str, model: &str, prompt: &str) -> Option<String> {
     use crate::local_ai::stream::{Assembler, Limits, post_stream};
-    let model = crate::local_ai::model_to_use(model, &crate::local_ai::models(host).ok()?)?;
+    let model = crate::local_ai::model_for(model, host)?;
     let body = serde_json::json!({
         "model": model,
         "stream": true,

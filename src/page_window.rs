@@ -5,7 +5,7 @@
 //! link is its name there.
 //!
 //! The page is not trusted (`learning_skills_lesson`): it can't reach the
-//! notes, the files or the internet, but for its fonts. The one thing it
+//! notes, the files or the internet. The one thing it
 //! can ask for is an answer from Claude, and before its first question
 //! Robora asks the person, in a sheet the page can't draw or press.
 //!
@@ -23,16 +23,21 @@ use std::time::Duration;
 
 const SIZE: (f32, f32) = (1160., 820.);
 const LEAST: (f32, f32) = (420., 420.);
-/// How often what's typed is kept: also how much a quit can lose.
+/// How often what's typed is kept: also how much a quit from the Dock, or
+/// logging out, can lose (`quit_request`: the app goes at once there, unless
+/// a save has failed).
 const KEEP: Duration = Duration::from_millis(100);
+/// How long a quit waits for the pages' last words, all together: a stuck
+/// page never holds it up.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 /// The saved pages, in the data folder.
 pub(crate) const PAGES: &str = "pages";
 
 pub(crate) const NO: &str = "Don\u{2019}t Send";
-pub(crate) const YES: &str = "Send to Claude";
+pub(crate) const YES: &str = "Send to the AI helper";
 const NOT_KEPT: &str = "What you write here isn\u{2019}t being kept. Copy it before you close this window.";
 const GONE: &str = "The page stopped. What you wrote was kept.";
-const USED_UP: &str = "This page has asked Claude as often as it may. Close the window and open the page again to go on.";
+const USED_UP: &str = "This page has asked the AI helper as often as it may. Close the window and open the page again to go on.";
 
 type Answer = Result<serde_json::Value, Refusal>;
 
@@ -47,6 +52,8 @@ pub(crate) trait Screen {
     fn load(&self);
     /// Keeps what's typed, if it changed.
     fn keep(&self);
+    /// Keeps it now: `done` when it's kept.
+    fn keep_now(&self, done: Box<dyn FnOnce()>);
     fn keeping(&self) -> Keeping;
     /// Only `load` brings it back.
     fn died(&self) -> bool;
@@ -61,6 +68,9 @@ impl Screen for learning_skills_lesson::Page {
     }
     fn keep(&self) {
         learning_skills_lesson::Page::keep(self)
+    }
+    fn keep_now(&self, done: Box<dyn FnOnce()>) {
+        learning_skills_lesson::Page::keep_now(self, done)
     }
     fn keeping(&self) -> Keeping {
         learning_skills_lesson::Page::keeping(self)
@@ -82,6 +92,7 @@ fn screen(saved: &Saved, asks: Asks, window: &mut Window, cx: &mut App) -> Optio
         let prompt = std::mem::take(&mut ask.prompt);
         let _ = asks.try_send(Question { prompt, reply: Box::new(move |a| ask.answer(a)) });
     })?;
+    page.ask_links_with(crate::editor::page_link_question);
     // SAFETY: a live NSView, in no other view; from here on only GPUI
     // places it.
     let view = unsafe { NativeView::new(page.view(), window, cx) }.ok()?;
@@ -115,6 +126,8 @@ pub struct PageWindow {
     /// Before `view`: kept first, then out of the window.
     screen: Option<Box<dyn Screen>>,
     view: Option<NativeView>,
+    /// The ground the page was last given: it changes with the look.
+    ground: gpui::Hsla,
     focus: FocusHandle,
     asker: Asker,
     /// The question that waits for the person, or for Claude.
@@ -185,13 +198,56 @@ fn windows(cx: &App) -> Vec<WindowHandle<PageWindow>> {
 /// with them (`main::quit_mode`).
 pub(crate) fn close_without_a_note_window(cx: &mut App) {
     cx.defer(|cx| {
-        if cx.windows().into_iter().any(|w| w.downcast::<Workspace>().is_some()) {
-            return;
-        }
-        for w in windows(cx) {
-            let _ = w.update(cx, |_, window, _| window.remove_window());
+        let none_left = |cx: &App| !cx.windows().into_iter().any(|w| w.downcast::<Workspace>().is_some());
+        if none_left(cx) {
+            after_last_words(cx, move |cx| {
+                // One may have opened meanwhile.
+                if none_left(cx) {
+                    for w in windows(cx) {
+                        let _ = w.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+            });
         }
     });
+}
+
+/// Before a quit: every open page is asked for its words once more, and
+/// `then` runs when they're kept, or after `LAST_WORDS`. At once without a
+/// page. Not from within a page window's own update: it isn't reached.
+pub(crate) fn after_last_words(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
+    let pages = windows(cx);
+    if pages.is_empty() {
+        return then(cx);
+    }
+    let (tx, kept) = async_channel::unbounded();
+    let mut asked = 0;
+    for w in pages {
+        let tx = tx.clone();
+        let _ = w.update(cx, |v, _, _| {
+            if let Some(s) = &v.screen {
+                asked += 1;
+                s.keep_now(Box::new(move || {
+                    let _ = tx.try_send(());
+                }));
+            }
+        });
+    }
+    let timer = cx.background_executor().timer(LAST_WORDS);
+    let late = cx.background_executor().spawn(async move {
+        timer.await;
+        tx.close();
+    });
+    cx.spawn(async move |cx| {
+        for _ in 0..asked {
+            if kept.recv().await.is_err() {
+                break;
+            }
+        }
+        drop(late);
+        cx.update(then);
+    })
+    .detach();
 }
 
 impl PageWindow {
@@ -200,8 +256,9 @@ impl PageWindow {
         let (screen, view) = screen(&saved, tx, window, cx).unzip();
         let view = view.flatten();
         let focus = cx.focus_handle();
+        let ground = color::background();
         if let Some(view) = &view {
-            view.set_background(color::background(), cx);
+            view.set_background(ground, cx);
             // Before the page sees them: it can keep any key.
             view.reserve_action::<CloseTab>();
             view.reserve_action::<CloseWindow>();
@@ -235,6 +292,7 @@ impl PageWindow {
             title,
             screen,
             view,
+            ground,
             focus,
             asker: Asker::default(),
             under_way: None,
@@ -276,8 +334,8 @@ impl PageWindow {
     /// the page picks the moment.
     fn ask_person(&mut self, q: Question, cx: &mut Context<Self>) {
         let Some(screen) = &self.screen else { return };
-        let title = format!("Let \u{201c}{}\u{201d} ask Claude?", self.title);
-        let detail = "What you wrote in this page, and the page\u{2019}s own question about it, go to Claude through your Claude Code. Each question uses your Claude plan.\n\nThis holds until you close the page\u{2019}s window. To be asked again, open it again.";
+        let title = format!("Let \u{201c}{}\u{201d} ask the AI helper?", self.title);
+        let detail = "What you wrote in this page, and the page\u{2019}s own question about it, go to the AI helper through your Claude Code. Each question uses your Claude plan.\n\nThis holds until you close the page\u{2019}s window. To be asked again, open it again.";
         let since = cx.background_executor().now();
         let (tx, answer) = async_channel::bounded(1);
         screen.confirm(&title, detail, Box::new(move |yes| {
@@ -318,6 +376,12 @@ impl PageWindow {
 
 impl Render for PageWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.ground != color::background() {
+            self.ground = color::background();
+            if let Some(view) = &self.view {
+                view.set_background(self.ground, cx);
+            }
+        }
         let notice = if self.screen.is_none() { Some("This page couldn\u{2019}t be opened.") } else { self.notice };
         div()
             // The app's own keys, as they're set, for the few handled here.
@@ -359,4 +423,4 @@ impl Render for PageWindow {
 
 #[cfg(test)]
 #[path = "page_window_tests.rs"]
-mod tests;
+pub(crate) mod tests;

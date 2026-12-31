@@ -292,8 +292,8 @@ fn several_notes_go_along_in_one_message(cx: &mut TestAppContext) {
 fn ten_notes_at_a_time(cx: &mut TestAppContext) {
     let _g = guard("ten");
     let (ws, _, _, cx) = open(cx);
-    let ids: Vec<DocId> = (0..=MAX_NOTES).map(|i| note(&ws, &format!("SYNC TEST {i} with a title too long for one row of the panel"), "b", cx)).collect();
-    ws.update_in(cx, |ws, window, _| ws.set_agent_width(280., window, false));
+    let ids: Vec<DocId> = (0..=MAX_NOTES).map(|i| note(&ws, &format!("SYNC TEST {i} with a title too long for one row of the panel, however narrow or wide it is"), "b", cx)).collect();
+    ws.update_in(cx, |ws, window, _| ws.set_agent_width(crate::agent_panel::AGENT_MIN_W, window, false));
     for id in &ids {
         ask(&ws, *id, cx);
     }
@@ -380,9 +380,10 @@ fn one_gone_of_several_sends_nothing_yet(cx: &mut TestAppContext) {
     assert_eq!(users(&ws, cx), ["About: SYNC TEST other\nCompare"]);
 }
 
-/// While the assistant is busy he can write, and nothing is lost.
+/// While the assistant is busy his message waits with its chip, and
+/// nothing is lost (`waiting`).
 #[gpui::test]
-fn a_message_that_cant_go_keeps_its_text_and_chip(cx: &mut TestAppContext) {
+fn a_message_sent_while_its_busy_waits_with_its_chip(cx: &mut TestAppContext) {
     let _g = guard("busy");
     let (ws, _, other, cx) = open(cx);
     let (_tx, rx) = async_channel::unbounded();
@@ -397,7 +398,9 @@ fn a_message_that_cant_go_keeps_its_text_and_chip(cx: &mut TestAppContext) {
         ws.set_agent_text("second", cx);
         ws.send_agent_message(window, cx);
     });
-    assert_eq!((field(&ws, cx).as_str(), about(&ws, cx).as_slice()), ("second", ["SYNC TEST other".to_string()].as_slice()));
+    assert_eq!((field(&ws, cx).as_str(), about(&ws, cx).as_slice()), ("", [].as_slice()));
+    let q = ws.read_with(cx, |ws, cx| ws.chat.read(cx).waiting());
+    assert_eq!((q.len(), q[0].words.as_str(), q[0].about[0].title.as_str()), (1, "second", "SYNC TEST other"));
     assert_eq!(users(&ws, cx), ["first"]);
 }
 
@@ -467,13 +470,13 @@ fn off_for_a_locked_note_in_a_quiz_and_in_live(cx: &mut TestAppContext) {
     off(&ws, one, cx);
 }
 
-/// Live's words don't take the chip, so it isn't shown then.
+/// Live's words take the chip along, so it's shown then too.
 #[gpui::test]
-fn the_chip_waits_while_live_is_on(cx: &mut TestAppContext) {
+fn the_chip_is_shown_while_live_is_on(cx: &mut TestAppContext) {
     let _g = guard("waits");
     let (ws, _, other, cx) = open(cx);
     ask(&ws, other, cx);
-    for (live, shown) in [(true, false), (false, true)] {
+    for (live, shown) in [(true, true), (false, true)] {
         ws.update(cx, |ws, cx| {
             ws.live_on = live;
             cx.notify();
@@ -727,6 +730,248 @@ fn each_selection_is_its_own_chip(cx: &mut TestAppContext) {
     assert_eq!(parts(&ws, cx), ["the water"]);
 }
 
+/// The quote sent message `line` shows: what's in its bubble, and the
+/// quotes' titles and words.
+fn quoted(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<(String, Vec<(String, String)>)> {
+    ws.read_with(cx, |ws, cx| {
+        let c = ws.chat.read(cx);
+        let (i, t) = c.agent_log.iter().enumerate().rev().find_map(|(i, l)| if let Line::User(t) = l { Some((i, t)) } else { None })?;
+        let q = c.quoted(i, t)?;
+        assert_eq!(ws.reply_views.get(&i).map(|v| v.editor.read(cx).core.doc.blocks[0].text.text.clone()), Some(q.seen.clone()), "the bubble's own text");
+        Some((q.seen.clone(), q.quotes.iter().map(|q| (q.title.clone(), q.text.clone())).collect()))
+    })
+}
+
+fn field_has_keys(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
+    ws.update_in(cx, |ws, window, cx| ws.agent_field.focus_handle(cx).is_focused(window))
+}
+
+/// The format bar's AI button is the right-click's item: the same chip,
+/// the panel open, and the keys in the message field, so what's typed next
+/// goes there and the note keeps its words.
+#[gpui::test]
+fn the_bars_ai_button_does_what_the_right_click_does(cx: &mut TestAppContext) {
+    let _g = guard("sel-bar");
+    let (ws, _, other, cx) = open(cx);
+    set_body(&ws, other, "Boil the water first.\n\nThen add the pasta slowly.", cx);
+    let mut made = Vec::new();
+    for way in ["right-click", "bar"] {
+        ws.update(cx, |ws, cx| {
+            ws.asking_about.clear();
+            ws.agent_open = false;
+            cx.notify();
+        });
+        select(&ws, other, (0, 5), (1, 13), cx);
+        cx.run_until_parked();
+        if way == "bar" {
+            click("format-bar-ai", cx);
+        } else {
+            cx.simulate_keystrokes("shift-f10");
+            cx.run_until_parked();
+            click("ctx-ask-selection", cx);
+        }
+        assert!(ws.read_with(cx, |ws, _| ws.agent_open), "{way}: the panel opens");
+        assert!(field_has_keys(&ws, cx), "{way}: the keys");
+        cx.simulate_input("x");
+        assert_eq!(field(&ws, cx), "x", "{way}");
+        ws.update(cx, |ws, cx| ws.set_agent_text("", cx));
+        made.push(ws.read_with(cx, |ws, _| ws.asking_about.clone()));
+    }
+    assert_eq!(made[0].len(), 1);
+    assert_eq!(made[0], made[1]);
+    assert!(ws.read_with(cx, |ws, cx| ws.lib(cx).get(other).unwrap().blocks[0].text.text == "Boil the water first."), "the note keeps its words");
+}
+
+/// Off for blank words, as the right-click's item; a locked note's and
+/// Live's are refused with the same words, the keys left in the note.
+#[gpui::test]
+fn the_bars_ai_button_is_refused_as_the_right_click_is(cx: &mut TestAppContext) {
+    let _g = guard("sel-bar-off");
+    let (ws, _, other, cx) = open(cx);
+    set_body(&ws, other, "The   secret plan.", cx);
+    select(&ws, other, (0, 3), (0, 6), cx);
+    cx.run_until_parked();
+    assert!(ws.update(cx, |ws, cx| ws.editor.update(cx, |ed, cx| ed.ask_selection_item(false, cx).is_disabled())));
+    click("format-bar-ai", cx);
+    assert!(ws.read_with(cx, |ws, _| ws.asking_about.is_empty() && !ws.agent_open), "blank: nothing");
+    select(&ws, other, (0, 6), (0, 12), cx);
+    ws.update(cx, |ws, _| ws.live_on = true);
+    click("format-bar-ai", cx);
+    assert_eq!(notice(&ws, cx).as_deref(), Some("Stop Live first."));
+    ws.update(cx, |ws, _| ws.live_on = false);
+    lock(other);
+    click("format-bar-ai", cx);
+    assert_eq!(notice(&ws, cx), Some(format!("{}.", crate::quiz::LOCKED)));
+    assert!(ws.read_with(cx, |ws, _| ws.asking_about.is_empty()) && !field_has_keys(&ws, cx), "refused: the keys stay");
+}
+
+/// The bar stays in the window and in its pane, in a narrow one too.
+#[gpui::test]
+fn the_bar_fits_in_a_narrow_pane(cx: &mut TestAppContext) {
+    let _g = guard("sel-bar-narrow");
+    let (ws, _, other, cx) = open(cx);
+    set_body(&ws, other, &"Boil the water first and then add ".repeat(12), cx);
+    for (w, ai) in [(1200., true), (820., true), (820., false), (560., false)] {
+        cx.simulate_resize(gpui::size(px(w), px(700.)));
+        ws.update(cx, |ws, cx| {
+            ws.agent_open = ai;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for at in (0..200).step_by(20) {
+            select(&ws, other, (0, at), (0, at + 4), cx);
+            cx.run_until_parked();
+            let (bar, button) = (cx.debug_bounds("format-bar").unwrap(), cx.debug_bounds("format-bar-ai").unwrap());
+            assert!(bar.left() >= px(0.) && bar.right() <= px(w), "{w} {at}: {bar:?}");
+            if ai {
+                let panel = cx.debug_bounds("agent-panel").expect("the AI panel is drawn");
+                assert!(bar.right() <= panel.left() + px(1.), "{w} {at}: {bar:?}, the AI panel {panel:?}");
+            }
+            assert!(button.left() > bar.left() && button.right() < bar.right(), "{w} {at}: {button:?} in {bar:?}");
+        }
+    }
+}
+
+/// Before sending the words are above the field, at most three rows of
+/// them, inside the composer; after, above the question in its bubble. The
+/// AI gets every word, and the chat is saved as it always was.
+#[gpui::test]
+fn the_quote_is_short_and_the_ai_gets_it_whole(cx: &mut TestAppContext) {
+    let _g = guard("sel-quote");
+    let (ws, one, other, cx) = open(cx);
+    let long = format!("{}the very end", "Boil the water first. ".repeat(100));
+    let mut heights = Vec::new();
+    for body in ["Boil it.", long.as_str()] {
+        // (Opened again, so the editor has the new body.)
+        ws.update_in(cx, |ws, window, cx| ws.open(one, window, cx));
+        cx.run_until_parked();
+        set_body(&ws, other, body, cx);
+        let text = select(&ws, other, (0, 0), (0, body.len()), cx);
+        cx.run_until_parked();
+        click("format-bar-ai", cx);
+        let (quote, composer) = (cx.debug_bounds("agent-about-0").unwrap(), cx.debug_bounds("agent-composer").unwrap());
+        assert!(quote.left() >= composer.left() && quote.right() <= composer.right());
+        heights.push(quote.size.height);
+        send(&ws, "what does this mean", cx);
+        assert!(cx.debug_bounds("agent-about-0").is_none(), "it went");
+        let sent = fresh(&ws, cx).pop().unwrap();
+        assert!(sent.contains(&format!("The selected text:\n\n{text}\n\n(The end of the selected text.)")), "whole");
+        assert_eq!(users(&ws, cx).pop().unwrap(), "About: SYNC TEST other (selection)\nwhat does this mean", "saved as before");
+        let (seen, quotes) = quoted(&ws, cx).expect("quoted");
+        assert_eq!(seen, "what does this mean");
+        assert_eq!(quotes[0].0, "SYNC TEST other");
+        assert!(quotes[0].1.starts_with("Boil") && quotes[0].1.chars().count() <= 601);
+    }
+    // (The title's row is as tall as its ✕, 20.)
+    assert_eq!(heights, [px(12. + 20. + 18.), px(12. + 20. + 3. * 18.)], "one row, and three");
+}
+
+/// A later message in the chat tells the AI the selected words again, whole
+/// (it's asked afresh each time); what's saved stays as it was, and a lock
+/// ends it.
+#[gpui::test]
+fn a_later_question_still_has_the_selected_words(cx: &mut TestAppContext) {
+    let _g = guard("sel-follow");
+    let (ws, one, other, cx) = open(cx);
+    let long = format!("Boil the water first. {}the very end", "Then wait. ".repeat(100));
+    set_body(&ws, other, &long, cx);
+    select(&ws, other, (0, 0), (0, long.len()), cx);
+    cmd_l(cx);
+    send(&ws, "What is this?", cx);
+    // The note changes: it's told what was asked about.
+    set_body(&ws, other, "Something else.", cx);
+    ws.update_in(cx, |ws, window, cx| ws.open(one, window, cx));
+    send(&ws, "And why?", cx);
+    let told = format!("User: About: SYNC TEST other (selection)\nWhat is this?\n\n(The text I had selected in \u{201C}SYNC TEST other\u{201D}:)\n\n{long}\n\n(The end of the selected text.)\n\nAssistant: ok");
+    let last = fresh(&ws, cx).pop().unwrap();
+    assert!(last.contains(&told), "{last}");
+    let saved = ["About: SYNC TEST other (selection)\nWhat is this?", "And why?"];
+    assert_eq!(users(&ws, cx), saved);
+    let id = ws.read_with(cx, |ws, cx| ws.chat.read(cx).current_chat).unwrap();
+    let kept: Vec<String> = crate::persistence::load_chat(id).into_iter().filter_map(|l| if let Line::User(t) = l { Some(t) } else { None }).collect();
+    assert_eq!(kept, saved, "saved as before");
+    // The history an AI on this Mac starts from has them too.
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, cx| { c.new_chat(cx); c.open_chat(id, None, cx) }));
+    cx.run_until_parked();
+    assert!(ws.read_with(cx, |ws, cx| serde_json::to_string(&ws.chat.read(cx).ollama_history).unwrap().contains("the very end")));
+    lock(other);
+    send(&ws, "And now?", cx);
+    let last = fresh(&ws, cx).pop().unwrap();
+    assert!(!last.contains("the very end") && !last.contains("Boil"), "{last}");
+}
+
+/// Something else selected, or a click elsewhere, before he sends: the
+/// quote and what's sent stay what he asked about.
+#[gpui::test]
+fn another_selection_before_sending_changes_nothing(cx: &mut TestAppContext) {
+    let _g = guard("sel-later");
+    let (ws, one, other, cx) = open(cx);
+    set_body(&ws, other, "Boil the water first.", cx);
+    select(&ws, other, (0, 5), (0, 14), cx);
+    cx.run_until_parked();
+    click("format-bar-ai", cx);
+    select(&ws, other, (0, 0), (0, 4), cx);
+    select(&ws, one, (0, 0), (0, 3), cx);
+    select(&ws, one, (0, 3), (0, 3), cx);
+    cx.run_until_parked();
+    assert_eq!(parts(&ws, cx), ["the water"]);
+    send(&ws, "And?", cx);
+    assert!(fresh(&ws, cx).pop().unwrap().contains("The selected text:\n\nthe water\n\n"));
+    assert_eq!(quoted(&ws, cx).unwrap().1, [("SYNC TEST other".to_string(), "the water".to_string())]);
+}
+
+/// A whole note asked about too keeps its line; a note alone has no quote.
+#[gpui::test]
+fn whole_notes_look_as_they_did(cx: &mut TestAppContext) {
+    let _g = guard("sel-mixed");
+    let (ws, one, other, cx) = open(cx);
+    ask(&ws, one, cx);
+    send(&ws, "Why?", cx);
+    assert_eq!(quoted(&ws, cx), None);
+    assert_eq!(users(&ws, cx).pop().unwrap(), "About: SYNC TEST open\nWhy?");
+    set_body(&ws, other, "Boil the water first.", cx);
+    ask(&ws, one, cx);
+    select(&ws, other, (0, 5), (0, 14), cx);
+    cmd_l(cx);
+    send(&ws, "And?", cx);
+    let (seen, quotes) = quoted(&ws, cx).unwrap();
+    assert_eq!((seen.as_str(), quotes.len()), ("About: SYNC TEST open\nAnd?", 1));
+}
+
+/// Another chat and back: the quote is there. After a restart, and in a
+/// chat from before, its saved line shows as it always did.
+#[gpui::test]
+fn a_chat_opened_again_shows_its_quote_or_its_saved_line(cx: &mut TestAppContext) {
+    let _g = guard("sel-again");
+    let (ws, _, other, cx) = open(cx);
+    set_body(&ws, other, "Boil the water first.", cx);
+    select(&ws, other, (0, 5), (0, 14), cx);
+    cmd_l(cx);
+    send(&ws, "And?", cx);
+    let id = ws.read_with(cx, |ws, cx| ws.chat.read(cx).current_chat).expect("saved");
+    let show = |id: Option<i64>, cx: &mut VisualTestContext| {
+        ws.update(cx, |ws, cx| {
+            ws.chat.update(cx, |c, cx| match id {
+                Some(id) => _ = c.open_chat(id, None, cx),
+                None => c.show_chat(None, Vec::new(), None),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    show(None, cx);
+    assert_eq!(quoted(&ws, cx), None);
+    show(Some(id), cx);
+    assert_eq!(quoted(&ws, cx).map(|q| q.0).as_deref(), Some("And?"));
+    show(None, cx);
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.quoted.clear()));
+    show(Some(id), cx);
+    assert_eq!(quoted(&ws, cx), None);
+    let line = "About: SYNC TEST other (selection)\nAnd?";
+    assert_eq!(users(&ws, cx), [line]);
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.reply_views[&0].editor.read(cx).core.doc.blocks[0].text.text.clone()), line);
+}
+
 /// The gate plan's 6 (ai-backend.md §7): a locked open note's body is
 /// never in what Ollama is given, as for the other assistants.
 #[gpui::test]
@@ -801,4 +1046,260 @@ fn a_selection_starting_inside_a_typed_link_hides_it(cx: &mut TestAppContext) {
     assert_eq!(got.len(), 1, "{got:?}");
     assert!(!got[0].contains("SYNC") && !got[0].contains(&slug[..8]), "{:?}", got[0]);
     assert_eq!(got[0], "a link not shown too.");
+}
+
+/// Locked and deleted on another device, both in one sync: a later
+/// question in the chat has none of the words selected from that note.
+#[gpui::test]
+fn a_note_locked_and_deleted_elsewhere_takes_its_words_along(cx: &mut TestAppContext) {
+    use learning_skills_store::{ai_marks, log};
+    let _g = guard("sel-locked-deleted");
+    let (ws, one, other, cx) = open(cx);
+    set_body(&ws, other, "Boil the water first.", cx);
+    select(&ws, other, (0, 0), (0, 21), cx);
+    cmd_l(cx);
+    send(&ws, "What is this?", cx);
+    ws.update_in(cx, |ws, window, cx| ws.open(one, window, cx));
+    send(&ws, "And why?", cx);
+    assert!(fresh(&ws, cx).pop().unwrap().contains("Boil the water"));
+    let uid = crate::trash_ui::uid_of(other).unwrap();
+    let phone = learning_skills_store::open_in_memory().unwrap();
+    log::enable_sync(&phone, Some("lib")).unwrap();
+    ai_marks::set_ai_level_in(&phone, &uid, ai_marks::AiLevel::Locked).unwrap();
+    log::emit(&phone, learning_skills_sync::Op::NoteDeleted { uid: uid.clone() }).unwrap();
+    let made: Vec<String> = phone.prepare("SELECT payload FROM pending_changes ORDER BY rowid").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    let pulled: Vec<_> = made.iter().enumerate().map(|(i, p)| learning_skills_sync::Pulled { seq: i as u64 + 1, change: learning_skills_sync::Change::from_json(p).unwrap() }).collect();
+    crate::persistence::with_conn(|c| {
+        // (The hub has the note.)
+        c.execute("DELETE FROM pending_changes", []).unwrap();
+        learning_skills_sync::apply_batch(c, &pulled).unwrap();
+        assert_eq!(c.query_row("SELECT count(*) FROM cards WHERE uid = ?", [&uid], |r| r.get::<_, i64>(0)).unwrap(), 0, "gone");
+    });
+    send(&ws, "And now?", cx);
+    let last = fresh(&ws, cx).pop().unwrap();
+    assert!(last.contains("And now?") && !last.contains("Boil") && !last.contains("What is this?"), "{last}");
+}
+
+/// "SYNC TEST other" with a link to "SYNC TEST open" (`one`), a second
+/// paragraph without one, and a table with one.
+fn linking(ws: &Entity<Workspace>, one: DocId, other: DocId, cx: &mut VisualTestContext) -> String {
+    let slug = ws.read_with(cx, |ws, cx| ws.lib(cx).slug(one).unwrap().to_string());
+    set_body(ws, other, &format!("Read [[{slug}|SYNC TEST open]] first.\n\nBoil the water.\n\nTyped \\[\\[SYNC TEST open]] too.\n\n| a | b |\n| --- | --- |\n| [[{slug}|SYNC TEST open]] | 2 |"), cx);
+    slug
+}
+
+fn unlock(id: DocId) {
+    crate::persistence::with_conn(|c| _ = crate::ai_lock_ui::set_in(c, &[id], false).unwrap());
+}
+
+/// A selection with a link to a note that's locked before he sends: it
+/// goes, nothing is sent, and it says why. One without the link stays.
+/// Nor do the link's words go with a later question.
+#[gpui::test]
+fn a_link_to_a_note_locked_before_sending_takes_the_selection_out(cx: &mut TestAppContext) {
+    let _g = guard("sel-lock-later");
+    let (ws, one, other, cx) = open(cx);
+    linking(&ws, one, other, cx);
+    select(&ws, other, (1, 0), (1, 15), cx);
+    cmd_l(cx);
+    // A link's mark (part of its words), one typed out, and a table's.
+    for (from, to) in [((0, 0), (0, 9)), ((2, 0), (2, 16))] {
+        select(&ws, other, from, to, cx);
+        cmd_l(cx);
+    }
+    ws.update_in(cx, |ws, window, cx| {
+        ws.editor.update(cx, |ed, _| ed.core.select_cells_to(3, (0, 0), (1, 1)));
+        let f = ws.editor.read(cx).focus_handle(cx);
+        window.focus(&f, cx);
+    });
+    cmd_l(cx);
+    assert_eq!(parts(&ws, cx).len(), 4);
+    lock(one);
+    send(&ws, "What is this?", cx);
+    assert!(fresh(&ws, cx).is_empty(), "nothing was sent");
+    assert_eq!((parts(&ws, cx), field(&ws, cx)), (vec!["Boil the water.".to_string()], "What is this?".to_string()));
+    assert_eq!(notice(&ws, cx).as_deref(), Some("3 of these are locked or deleted now, or have a link to a note that\u{2019}s locked from AI now, so nothing was sent. Press Return to send without them."));
+    send(&ws, "What is this?", cx);
+    send(&ws, "And why?", cx);
+    let sent = fresh(&ws, cx);
+    assert!(sent.len() == 2 && sent[1].contains("Boil the water."));
+    assert!(!sent.concat().contains("SYNC TEST open") && !sent.concat().contains("Read SYN"), "{}", sent[1]);
+}
+
+/// One selection alone: which note it's from, and which one is locked.
+/// Unlocked again before he sends, it goes as it was.
+#[gpui::test]
+fn it_says_which_link_and_an_unlock_lets_the_selection_go(cx: &mut TestAppContext) {
+    let _g = guard("sel-lock-unlock");
+    let (ws, one, other, cx) = open(cx);
+    linking(&ws, one, other, cx);
+    let text = select(&ws, other, (0, 0), (0, 26), cx);
+    assert!(text.contains("SYNC TEST open"), "{text}");
+    cmd_l(cx);
+    lock(one);
+    unlock(one);
+    send(&ws, "What is this?", cx);
+    assert!(fresh(&ws, cx).pop().unwrap().contains("SYNC TEST open"));
+    cmd_l_again(&ws, other, cx);
+    lock(one);
+    send(&ws, "And this?", cx);
+    assert_eq!(fresh(&ws, cx).len(), 1, "nothing more was sent");
+    assert_eq!(notice(&ws, cx).as_deref(), Some("The text from \u{201C}SYNC TEST other\u{201D} has a link to \u{201C}SYNC TEST open\u{201D}, which is locked from AI now, so nothing was sent."));
+    assert!(parts(&ws, cx).is_empty());
+    send(&ws, "And now?", cx);
+    let last = fresh(&ws, cx).pop().unwrap();
+    assert!(last.contains("And now?") && !last.contains("SYNC TEST open"), "{last}");
+}
+
+fn cmd_l_again(ws: &Entity<Workspace>, id: DocId, cx: &mut VisualTestContext) {
+    select(ws, id, (0, 0), (0, 26), cx);
+    cmd_l(cx);
+}
+
+/// Renamed, the link taken out of the note, or locked and deleted: the
+/// selection still has the words it had.
+#[gpui::test]
+fn a_link_is_known_whatever_happened_since(cx: &mut TestAppContext) {
+    let _g = guard("sel-lock-since");
+    let (ws, one, other, cx) = open(cx);
+    linking(&ws, one, other, cx);
+    cmd_l_again(&ws, other, cx);
+    set_body(&ws, other, "Nothing here now.", cx);
+    ws.update(cx, |ws, cx| ws.shared.update(cx, |s, _| {
+        s.library.get_mut(one).unwrap().title = learning_skills_core::RichText::plain("SYNC TEST renamed");
+        crate::persistence::save_changes(&mut s.library);
+    }));
+    // A deleted, locked note had the linked note's slug before it.
+    let chip = ws.read_with(cx, |ws, _| ws.asking_about[0].clone());
+    let slug = ws.read_with(cx, |ws, cx| ws.lib(cx).slug(one).unwrap().to_string());
+    crate::persistence::with_conn(|c| {
+        c.execute_batch("SAVEPOINT old").unwrap();
+        c.execute("INSERT INTO note_sync(uid, title, slug, deleted) VALUES ('sync-test-old', 'SYNC TEST old', ?, 1)", [&slug]).unwrap();
+        c.execute("INSERT INTO meta(key, value) VALUES ('ai.locked', '[\"sync-test-old\"]') ON CONFLICT(key) DO UPDATE SET value = excluded.value", []).unwrap();
+        assert!(crate::ai_lock::locked_deleted_in(c).unwrap().iter().any(|(s, _)| *s == slug));
+    });
+    assert_eq!(ws.read_with(cx, |ws, cx| super::locked_link(ws.lib(cx), &chip)), None);
+    crate::persistence::with_conn(|c| c.execute_batch("ROLLBACK TO old; RELEASE old").unwrap());
+    lock(one);
+    // Deleted by a sync that isn't shown here yet: it's still in memory.
+    let (chips, uid) = (ws.read_with(cx, |ws, _| ws.asking_about.clone()), crate::trash_ui::uid_of(one).unwrap());
+    crate::persistence::with_conn(|c| {
+        c.execute_batch("SAVEPOINT gone").unwrap();
+        c.execute("UPDATE note_sync SET deleted = 1 WHERE uid = ?", [&uid]).unwrap();
+        c.execute("DELETE FROM cards WHERE id = ?", [one.0 as i64]).unwrap();
+    });
+    assert!(ws.read_with(cx, |ws, cx| super::locked_link(ws.lib(cx), &chips[0])).is_some());
+    // And its old slug given to another note by that sync.
+    crate::persistence::with_conn(|c| _ = c.execute("INSERT INTO cards(id, slug, title, created_at, modified_at) VALUES (999999, ?, 'SYNC TEST new', 0, 0)", [&slug]).unwrap());
+    assert!(ws.read_with(cx, |ws, cx| super::locked_link(ws.lib(cx), &chips[0])).is_some());
+    crate::persistence::with_conn(|c| c.execute_batch("ROLLBACK TO gone; RELEASE gone").unwrap());
+    ws.update_in(cx, |ws, window, cx| ws.remove_notes_now(&[one], window, cx));
+    cx.run_until_parked();
+    send(&ws, "What is this?", cx);
+    assert!(fresh(&ws, cx).is_empty() && parts(&ws, cx).is_empty());
+    let why = notice(&ws, cx).unwrap();
+    assert!(why.contains("has a link to \u{201C}SYNC TEST renamed\u{201D}, which is locked from AI now"), "{why}");
+}
+
+/// Ask AI About This Picture: the file waits at the message field with the
+/// keys there. An AI that can't see it, a locked note, a quiz: said, and
+/// nothing is handed over.
+#[gpui::test]
+fn a_picture_goes_to_the_field_or_it_says_why_not(cx: &mut TestAppContext) {
+    let _g = guard("picture");
+    let (ws, one, _, cx) = open(cx);
+    let mut png = std::io::Cursor::new(Vec::new());
+    ::image::RgbaImage::new(3, 2).write_to(&mut png, ::image::ImageFormat::Png).unwrap();
+    let src = crate::editor::image::store_image(&png.into_inner(), "png", Some("cat")).unwrap();
+    let file = crate::persistence::assets_dir().join(&src);
+    let ask = |p: Provider, cx: &mut VisualTestContext| {
+        ws.update(cx, |ws, cx| {
+            ws.chat.update(cx, |c, _| c.provider = p);
+            let ev = crate::editor::EditorEvent::AskAboutPicture { file: file.clone(), name: "cat.png".into() };
+            ws.editor.update(cx, |_, cx| cx.emit(ev));
+        });
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, cx| ws.chat.read(cx).attachments.as_ref().map_or(Vec::new(), |l| l.waiting().map(|f| f.name.clone()).collect::<Vec<_>>()))
+    };
+    for (p, why) in [
+        (Provider::OpenRouter, super::CANT_SEE_PICTURES),
+        (Provider::Ollama, super::CANT_SEE_PICTURES),
+        (Provider::Local, super::CANT_SEE_PICTURES),
+        (Provider::Nobody, super::PICTURE_NO_AI),
+    ] {
+        assert!(ask(p, cx).is_empty(), "{p:?}");
+        assert_eq!(notice(&ws, cx).as_deref(), Some(why), "{p:?}");
+    }
+    assert_eq!(ask(Provider::Claude, cx), ["cat.png"]);
+    assert!(ws.update_in(cx, |ws, window, cx| ws.agent_field.focus_handle(cx).is_focused(window)));
+    lock(one);
+    assert_eq!(ask(Provider::Claude, cx).len(), 1, "not a second one");
+    assert_eq!(notice(&ws, cx).as_deref(), Some("This note is locked from AI."));
+}
+
+/// A picture named "The red key.png" handed over from note `one`, with
+/// Claude Code chosen.
+fn hand_picture(ws: &Entity<Workspace>, cx: &mut VisualTestContext) {
+    let mut png = std::io::Cursor::new(Vec::new());
+    ::image::RgbaImage::new(3, 2).write_to(&mut png, ::image::ImageFormat::Png).unwrap();
+    let src = crate::editor::image::store_image(&png.into_inner(), "png", Some("cat")).unwrap();
+    let file = crate::persistence::assets_dir().join(&src);
+    ws.update(cx, |ws, cx| {
+        ws.chat.update(cx, |c, _| c.provider = Provider::Claude);
+        ws.editor.update(cx, |_, cx| cx.emit(crate::editor::EditorEvent::AskAboutPicture { file, name: "The red key.png".into() }));
+    });
+    cx.run_until_parked();
+}
+
+fn files(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> usize {
+    ws.read_with(cx, |ws, cx| ws.chat.read(cx).attachments.as_ref().map_or(0, |l| l.waiting().count()))
+}
+
+fn refusals(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> String {
+    ws.read_with(cx, |ws, cx| ws.chat.read(cx).file_refusals.join(" "))
+}
+
+/// Its note is locked while the question waits for its turn, and the
+/// question is changed and sent then: not even the picture's name goes.
+#[gpui::test]
+fn a_locked_notes_picture_never_goes_with_a_changed_question(cx: &mut TestAppContext) {
+    let _g = guard("picture-locked");
+    let (ws, one, _, cx) = open(cx);
+    let (first, rx) = async_channel::unbounded();
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.fake_runs.push_back(rx)));
+    send(&ws, "first", cx);
+    hand_picture(&ws, cx);
+    assert_eq!(files(&ws, cx), 1);
+    send(&ws, "What is this?", cx);
+    let q = ws.read_with(cx, |ws, cx| ws.chat.read(cx).waiting());
+    assert_eq!((q.len(), q[0].files.len()), (1, 1));
+    lock(one);
+    ws.update_in(cx, |ws, window, cx| ws.change_waiting(q[0].id, window, cx));
+    cx.run_until_parked();
+    assert_eq!(files(&ws, cx), 0);
+    assert!(refusals(&ws, cx).contains("locked from AI now"), "{}", refusals(&ws, cx));
+    send(&ws, "What is this?", cx);
+    drop(first);
+    cx.run_until_parked();
+    ws.update(cx, |ws, cx| ws.release_waiting(cx));
+    cx.run_until_parked();
+    assert!(!fresh(&ws, cx).iter().any(|p| p.contains("red key")), "{:?}", fresh(&ws, cx));
+}
+
+/// Locked with nothing else done: the message stays, the picture goes.
+/// And an AI that can't see it, chosen since: nothing is sent.
+#[gpui::test]
+fn a_picture_is_looked_at_again_when_sent(cx: &mut TestAppContext) {
+    let _g = guard("picture-again");
+    let (ws, one, _, cx) = open(cx);
+    hand_picture(&ws, cx);
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.provider = Provider::Ollama));
+    send(&ws, "What is this?", cx);
+    assert_eq!((field(&ws, cx).as_str(), files(&ws, cx), refusals(&ws, cx).as_str()), ("What is this?", 1, super::CANT_SEE_PICTURES));
+    assert!(users(&ws, cx).is_empty() && fresh(&ws, cx).is_empty());
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.provider = Provider::Claude));
+    lock(one);
+    send(&ws, "What is this?", cx);
+    assert_eq!((files(&ws, cx), refusals(&ws, cx).as_str()), (0, crate::chat_files::NOTE_LOCKED));
+    assert!(users(&ws, cx).is_empty() && fresh(&ws, cx).is_empty());
 }

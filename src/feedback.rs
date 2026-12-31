@@ -11,13 +11,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Where feedback goes.
-// TODO(beta-launch.md, Builder 1 step 4): the owner's chosen feedback
-// address. Never a personal address.
-pub const FEEDBACK_ADDRESS: &str = "feedback@example.invalid";
+/// Where feedback goes: the website gives the same address.
+pub const FEEDBACK_ADDRESS: &str = "feedback@limaci.com";
 
 /// The mail's subject.
-const SUBJECT: &str = "Robora feedback";
+const SUBJECT: &str = "Limaci feedback";
 
 /// At most this much of a crash report goes in a mail (a `mailto:` URL
 /// that's too long doesn't open).
@@ -88,7 +86,7 @@ fn mail_app() -> bool {
 
 /// The versions, as Copy Details copies them.
 fn version_lines(version: &str, macos: &str) -> String {
-    format!("Robora {version}\nmacOS {macos}\n")
+    format!("Limaci {version}\nmacOS {macos}\n")
 }
 
 /// The `mailto:` URL "Send feedback…" opens: the address, a subject, and a
@@ -127,7 +125,7 @@ pub fn details(what: &str, error: &str) -> String {
 }
 
 fn details_for(version: &str, macos: &str, what: &str, error: &str, home: Option<&str>) -> String {
-    tilde_all(&format!("Robora {version}\nmacOS {macos}\n{what}: {error}\n"), home)
+    tilde_all(&format!("Limaci {version}\nmacOS {macos}\n{what}: {error}\n"), home)
 }
 
 /// The crash log's folder, next to the library.
@@ -183,7 +181,7 @@ fn tilde_all(text: &str, home: Option<&str>) -> String {
 pub fn crash_report(version: &str, macos: &str, thread: &str, location: &str, message: &str, backtrace: &str, home: Option<&str>) -> String {
     let frames: Vec<&str> = backtrace.lines().take(MAX_FRAMES_LINES).collect();
     let report = format!(
-        "Robora {version}\nmacOS {macos}\nThread: {thread}\nAt: {location}\nPanic: {}\n\nBacktrace:\n{}\n",
+        "Limaci {version}\nmacOS {macos}\nThread: {thread}\nAt: {location}\nPanic: {}\n\nBacktrace:\n{}\n",
         redact(message),
         frames.join("\n")
     );
@@ -354,14 +352,14 @@ mod tests {
     #[test]
     fn the_feedback_mail_has_the_versions_and_nothing_from_the_library() {
         let url = mail_url(FEEDBACK_ADDRESS, "0.1.0", "26.2", None);
-        assert!(url.starts_with("mailto:feedback@example.invalid?subject="), "{url}");
+        assert!(url.starts_with("mailto:feedback@limaci.com?subject="), "{url}");
         // One query, encoded: no raw spaces, newlines or extra separators.
         assert!(!url.contains(' ') && !url.contains('\n'), "{url}");
         assert_eq!(url.matches('&').count(), 1, "{url}");
         let body = decode(url.split("&body=").nth(1).unwrap());
-        assert!(body.contains("Robora 0.1.0\nmacOS 26.2\n"), "{body}");
+        assert!(body.contains("Limaci 0.1.0\nmacOS 26.2\n"), "{body}");
         assert!(!body.contains("crash"), "no report unless chosen: {body}");
-        assert_eq!(decode(url.split("subject=").nth(1).unwrap().split('&').next().unwrap()), "Robora feedback");
+        assert_eq!(decode(url.split("subject=").nth(1).unwrap().split('&').next().unwrap()), "Limaci feedback");
         // A chosen report goes in, kept to a size a mail URL takes.
         let big = "x".repeat(20_000);
         let with = decode(mail_url(FEEDBACK_ADDRESS, "0.1.0", "26.2", Some(&big)).split("&body=").nth(1).unwrap());
@@ -381,7 +379,7 @@ mod tests {
         assert!(r.contains("At: ~/development/app/src/editor/mod.rs:42"), "{r}");
         assert!(!r.contains("my secret note text"), "{r}");
         assert!(r.contains("of `…`"), "{r}");
-        assert!(r.starts_with("Robora 0.1.0\nmacOS 26.2\nThread: main\n"), "{r}");
+        assert!(r.starts_with("Limaci 0.1.0\nmacOS 26.2\nThread: main\n"), "{r}");
         // Quotes in plain words stay.
         assert_eq!(redact("it's \"a title\" and 'b' (\"c\")"), "it's \"…\" and '…' (\"…\")");
         assert_eq!(redact("called `Option::unwrap()` on a `None` value"), "called `…` on a `…` value");
@@ -418,7 +416,7 @@ mod tests {
         assert!(!out.status.success(), "the child panicked");
         let dir = home.join("Library/Application Support/learning-skills-app/crashes");
         let (_, report) = latest_crash_in(&dir).expect("a report was written");
-        assert!(report.starts_with(&format!("Robora {}\nmacOS ", env!("CARGO_PKG_VERSION"))), "{report}");
+        assert!(report.starts_with(&format!("Limaci {}\nmacOS ", env!("CARGO_PKG_VERSION"))), "{report}");
         assert!(report.contains("At: src/feedback.rs:"), "{report}");
         assert!(report.contains("is not a char boundary"), "{report}");
         assert!(!report.contains("secret note text"), "{report}");
@@ -431,7 +429,7 @@ mod tests {
     #[test]
     fn copied_details_name_the_versions_and_no_home_folder() {
         let d = details_for("0.1.0", "26.2", "Sync with iPhone", "bind /Users/someone/x: address in use", Some("/Users/someone"));
-        assert_eq!(d, "Robora 0.1.0\nmacOS 26.2\nSync with iPhone: bind ~/x: address in use\n");
+        assert_eq!(d, "Limaci 0.1.0\nmacOS 26.2\nSync with iPhone: bind ~/x: address in use\n");
     }
 
     #[test]

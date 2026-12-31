@@ -14,6 +14,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Built as a test copy for the real server (`scripts/test-copy.sh`): its
+/// ID, in the program file itself. It's a throwaway run however it's
+/// started, also with its app's Info.plist changed or its file copied out
+/// of the app. `None` in every other build.
+pub const BUILT_AS: Option<&str> = option_env!("LIMACI_TEST_COPY");
+
 /// The variable that turns it on.
 pub const VAR: &str = "LSKILLS_SANDBOX";
 
@@ -126,7 +132,38 @@ pub fn test_copy(exe: &Path, id: Option<&str>) -> Result<Option<String>, String>
         Some(crate::APP_ID) => Ok(None),
         // It becomes a folder's name.
         Some(id) if !id.starts_with('.') && !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) => Ok(Some(id.into())),
-        _ => Err(format!("{} is no Robora, and its bundle ID can't be used: {id:?}", exe.display())),
+        _ => Err(format!("{} is no Limaci, and its bundle ID can't be used: {id:?}", exe.display())),
+    }
+}
+
+/// The test copy that this run is, if it is one: built as one (`built`,
+/// whatever holds the file), or by its bundle ID (`test_copy`).
+pub fn which_copy(built: Option<&str>, exe: &Path, id: Option<&str>) -> Result<Option<String>, String> {
+    match built {
+        // It becomes a folder's name; and Limaci itself is no test copy.
+        Some(b) if b == crate::APP_ID || b.is_empty() || b.starts_with('.') || !b.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)) => {
+            Err(format!("built as a test copy with an ID that can't be used: {b:?}"))
+        }
+        Some(b) => Ok(Some(b.into())),
+        None => test_copy(exe, id),
+    }
+}
+
+/// What names another library or folder: `var` is `LSKILLS_SANDBOX`. A test
+/// copy built for the real server takes none of it, only its own folder.
+pub fn names_another(var: Option<&std::ffi::OsStr>, args: &[String]) -> Option<&'static str> {
+    let flag = ["--sandbox-seed", "--sandbox", "--db"].into_iter().find(|f| args.iter().any(|a| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('='))));
+    flag.or(var.is_some_and(|v| !v.is_empty()).then_some(VAR))
+}
+
+/// The own folder `dir` and what's kept in it are really there: no part of
+/// them is a link to somewhere else.
+pub fn no_links(dir: &Path) -> Result<(), String> {
+    let up = dir.parent().into_iter().map(Path::to_path_buf);
+    let kept = ["library.db", "library.db-wal", "library.db-shm", "assets", "audio"].map(|f| dir.join(f));
+    match up.chain([dir.to_path_buf()]).chain(kept).find(|p| p.is_symlink()) {
+        Some(p) => Err(format!("refusing {}: it's a link", p.display())),
+        None => Ok(()),
     }
 }
 
@@ -172,15 +209,26 @@ fn bundle_id(exe: &Path) -> Option<String> {
 /// for, or a test copy's own.
 fn choose(args: &[String], real: &Path) -> Result<Option<PathBuf>, String> {
     let exe = std::env::current_exe().and_then(|e| e.canonicalize()).map_err(|e| format!("can't tell which app this is: {e}"))?;
-    let copy = test_copy(&exe, bundle_id(&exe).as_deref())?;
+    let copy = which_copy(BUILT_AS, &exe, bundle_id(&exe).as_deref())?;
+    if BUILT_AS.is_some()
+        && let Some(what) = names_another(std::env::var_os(VAR).as_deref(), args)
+    {
+        return Err(format!("refusing {what}: this test copy only opens its own notes"));
+    }
     let asked = resolve(std::env::var(VAR).ok().as_deref(), args, real)?;
     let (None, Some(id)) = (&asked, copy) else { return Ok(asked) };
     let dir = copys_folder(&id, real)?;
+    if BUILT_AS.is_some() {
+        no_links(&dir)?;
+    }
     // `sandbox-run.sh` refuses a binary without this line in it.
     eprintln!("learning-skills-app: a test copy keeps to its own notes");
     std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
     if let Some(contents) = exe.parent().and_then(Path::parent) {
-        seed_copy(&contents.join("Resources/test-library"), &dir)?;
+        // Limaci Test starts empty, whatever is put beside its program.
+        if BUILT_AS.is_none() {
+            seed_copy(&contents.join("Resources/test-library"), &dir)?;
+        }
     }
     Ok(Some(dir))
 }
@@ -260,6 +308,25 @@ pub fn light_unless_set(dir: &Path) -> Result<(), String> {
     )
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// The mark at the foot of every window of a test copy built for the real
+/// server (`BUILT_AS`), so it's never taken for Limaci itself. Clicks go
+/// through it.
+pub fn mark() -> gpui::Div {
+    use crate::design::color;
+    use gpui::{FontWeight, ParentElement, Styled, div, px};
+    div().absolute().bottom(px(8.)).left_0().right_0().flex().justify_center().child(
+        div()
+            .px(px(10.))
+            .py(px(3.))
+            .rounded(px(999.))
+            .bg(color::warning())
+            .text_color(color::warning_foreground())
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child("TEST COPY \u{00B7} made-up notes only"),
+    )
 }
 
 /// The window title: " — test" at the end in a throwaway run.

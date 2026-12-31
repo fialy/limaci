@@ -136,13 +136,19 @@ pub fn store_svg_in(assets: &Path, bytes: &[u8]) -> Result<String, ImageError> {
         return Err(ImageError::TooBig(bytes.len() as u64, MAX_SVG_BYTES));
     }
     svg::check(bytes).map_err(|_| ImageError::NotAPicture)?;
-    let file = format!("{}.svg", svg::short_hash(bytes));
+    let file = svg_name(bytes);
     std::fs::create_dir_all(assets).map_err(|e| ImageError::Unreadable(e.to_string()))?;
     let dest = assets.join(&file);
     if !dest.is_file() {
         std::fs::write(&dest, bytes).map_err(|e| ImageError::Unreadable(e.to_string()))?;
     }
     Ok(file)
+}
+
+/// The name `store_svg_in` gives these very bytes. Other pictures' names
+/// start with a random id, and say nothing of what's in them.
+pub fn svg_name(bytes: &[u8]) -> String {
+    format!("{}.svg", svg::short_hash(bytes))
 }
 
 /// `check_picture` for a file of extension `ext`: an SVG must parse.
@@ -623,11 +629,21 @@ pub fn record_bytes(conn: &Connection, name: &str, sha256: &str, size: i64) -> r
     Ok(())
 }
 
+/// Raised whenever what's taken as a picture changes (`check_file_as`, the
+/// size limits, `pictures::svg`, an update of `image` or `roxmltree`): refusals under other rules don't count,
+/// so a picture given up on is tried again by the version that may take it.
+pub const PICTURE_RULES: u32 = 1;
+
+/// How a refusal of the bytes `sha256` is kept: with the rules it was under.
+fn under_rules(sha256: &str) -> String {
+    format!("{PICTURE_RULES}:{sha256}")
+}
+
 /// How often the hub refused picture `name` with these bytes (`sha256`,
 /// of the file as it is now): 0 when it never did, or did other bytes.
 pub fn refusals(conn: &Connection, name: &str, sha256: &str) -> rusqlite::Result<u32> {
     Ok(conn
-        .query_row("SELECT count FROM asset_refusals WHERE name = ? AND sha256 = ?", params![name, sha256], |r| r.get(0))
+        .query_row("SELECT count FROM asset_refusals WHERE name = ? AND sha256 = ?", params![name, under_rules(sha256)], |r| r.get(0))
         .optional()?
         .unwrap_or(0))
 }
@@ -638,9 +654,31 @@ pub fn note_refusal(conn: &Connection, name: &str, sha256: &str) -> rusqlite::Re
     conn.execute(
         "INSERT INTO asset_refusals(name, sha256, count) VALUES (?1, ?2, 1)
          ON CONFLICT(name) DO UPDATE SET count = CASE WHEN sha256 = excluded.sha256 THEN count + 1 ELSE 1 END, sha256 = excluded.sha256",
-        params![name, sha256],
+        params![name, under_rules(sha256)],
     )?;
     refusals(conn, name, sha256)
+}
+
+/// How often what came down as `name` was refused here (its bytes aren't
+/// known before they come again, and a name is never reused).
+pub fn refusals_of(conn: &Connection, name: &str) -> rusqlite::Result<u32> {
+    Ok(conn
+        .query_row("SELECT count FROM asset_refusals WHERE name = ? AND sha256 LIKE ?", params![name, under_rules("%")], |r| r.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+/// The pictures that aren't here because what came was refused.
+pub fn refused_here(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare("SELECT a.name FROM assets a JOIN asset_refusals r ON r.name = a.name WHERE a.have = 0 AND r.sha256 LIKE ? ORDER BY a.rowid")?
+        .query_map(params![under_rules("%")], |r| r.get(0))?
+        .collect()
+}
+
+/// `name` came after all: its refusals are over.
+pub fn forget_refusals(conn: &Connection, name: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM asset_refusals WHERE name = ?", params![name])?;
+    Ok(())
 }
 
 /// The file for `name` arrived (its hash checked): `have = 1`.

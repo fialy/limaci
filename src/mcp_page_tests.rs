@@ -107,3 +107,28 @@ fn with_the_app_closed_a_link_that_cant_be_saved_takes_its_page_along() {
     call().unwrap();
     assert_eq!(d.pages(), 1);
 }
+
+/// The assistant is told which fonts a page has: exactly the app's own.
+#[test]
+fn the_assistant_knows_the_pages_fonts() {
+    let all = tool_specs_pub();
+    let said = all.iter().find(|t| t["name"] == "add_page").unwrap()["description"].as_str().unwrap().to_string();
+    for name in learning_skills_lesson::fonts() {
+        assert!(said.contains(&format!("{name} (")), "{name}");
+    }
+    assert!(!said.contains("Google"));
+}
+
+/// A page is asked for with a design for light and dark, and nowhere as a
+/// "small" one: that word made plain pages.
+#[test]
+fn the_assistant_is_asked_for_a_designed_page() {
+    let all = tool_specs_pub();
+    let said = all.iter().find(|t| t["name"] == "add_page").unwrap()["description"].as_str().unwrap();
+    assert!(said.contains("prefers-color-scheme"));
+    let prompt = crate::app::compose_prompt(None, None, "hi", crate::app::PromptMode::Fresh { history: None, web: false });
+    let line = prompt.split(". ").find(|s| s.contains("with add_page")).unwrap();
+    for text in [said, line] {
+        assert!(!text.to_lowercase().contains("small"), "{text}");
+    }
+}

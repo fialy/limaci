@@ -1,8 +1,10 @@
-//! What's said aloud of an AI reply to a spoken question
-//! (ai-control-voice.md, step 2): its first paragraph, at most
-//! `MAX_SENTENCES` sentences, read as words (no Markdown, no URLs, no
-//! code, tables or pictures), and `THE_REST` when anything was left out.
-//! The panel always shows the whole reply.
+//! What's said aloud of an AI reply: in the Mac app only a spoken quiz's
+//! turns, whole up to `QUIZ_CHARS` characters (`SpokenReply::whole`).
+//! Read as words (no Markdown, no URLs, no code, tables or pictures), and
+//! `THE_REST` when anything was left out. The panel always shows the whole
+//! reply. The default, its first paragraph and at most `MAX_SENTENCES`
+//! sentences, was for replies to spoken questions; nothing uses it since
+//! those aren't said any more (the owner, 2026-12-30).
 //!
 //! Fed as the reply streams, so speech starts at the first sentence: a
 //! sentence is said once it's followed by more text, or its paragraph or

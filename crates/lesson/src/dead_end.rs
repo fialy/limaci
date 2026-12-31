@@ -1,9 +1,8 @@
-//! Every connection of the page's but those to the font hosts goes to a
+//! Every connection of the page's goes to a
 //! proxy that isn't there: the last layer, under WebKit's own rules, which
 //! leave a scripted click on a link to open a connection (its host's name
 //! alone can carry words out). macOS 14 and later.
 
-use crate::rules::FONTS;
 use objc2::{ClassType as _, msg_send};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -36,31 +35,26 @@ pub fn can_open() -> bool {
 /// make something.
 pub(crate) const PORT: u16 = 1;
 
-/// Whether `store` now reaches only the font hosts. `None`: this macOS
+/// Whether `store` now reaches nothing. `None`: this macOS
 /// can't, and the page must not be opened.
-pub(crate) fn only_fonts(store: &WKWebsiteDataStore, port: u16) -> Option<()> {
+pub(crate) fn nowhere(store: &WKWebsiteDataStore, port: u16) -> Option<()> {
     if !can_open() {
         return None;
     }
     let endpoint = function(c"nw_endpoint_create_host")?;
     let create = function(c"nw_proxy_config_create_socksv5")?;
     let failover = function(c"nw_proxy_config_set_failover_allowed")?;
-    let exclude = function(c"nw_proxy_config_add_excluded_domain")?;
     // SAFETY: the C signatures in Network.framework's headers; both
     // `create`s give an object we own, or null.
     unsafe {
         let endpoint: unsafe extern "C" fn(*const c_char, *const c_char) -> Object = std::mem::transmute(endpoint);
         let create: unsafe extern "C" fn(Object) -> Object = std::mem::transmute(create);
         let failover: unsafe extern "C" fn(Object, bool) = std::mem::transmute(failover);
-        let exclude: unsafe extern "C" fn(Object, *const c_char) = std::mem::transmute(exclude);
         let port = CString::new(port.to_string()).ok()?;
-        let nowhere = Retained::from_raw(endpoint(c"127.0.0.1".as_ptr(), port.as_ptr()))?;
-        let proxy = Retained::from_raw(create(Retained::as_ptr(&nowhere).cast_mut()))?;
+        let end = Retained::from_raw(endpoint(c"127.0.0.1".as_ptr(), port.as_ptr()))?;
+        let proxy = Retained::from_raw(create(Retained::as_ptr(&end).cast_mut()))?;
         let p = Retained::as_ptr(&proxy).cast_mut();
         failover(p, false);
-        for host in FONTS {
-            exclude(p, CString::new(host).ok()?.as_ptr());
-        }
         let list = NSArray::from_retained_slice(&[proxy]);
         let _: () = msg_send![store, setProxyConfigurations: &*list];
     }

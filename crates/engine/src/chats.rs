@@ -87,6 +87,7 @@ pub(crate) fn step_label(tool: &str) -> String {
         "create_note" | "add_child" => "Made a note".into(),
         "write_note" | "edit_note" => "Changed a note".into(),
         "append_to_note" => "Added to a note".into(),
+        "practice_history" => "Looked at past practice".into(),
         "web_search" => "Searched the web".into(),
         "web_fetch" => "Read a web page".into(),
         _ => format!("Used {tool}"),

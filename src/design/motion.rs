@@ -1,32 +1,40 @@
 //! The app's motion: 150 ms fades, eased out. Menus and popovers
 //! fade in, toasts fade in and out, a sidebar row's buttons fade in on
 //! hover, and the overlay scrollbar fades out. Nothing else moves; panels
-//! show and hide at once. One window is an exception the owner chose
-//! (2026-12-26): the video window's buttons and numbers rise, sink and grow
-//! (`video_look`), and stand still when [`reduced`]. The Ink theme has its own two durations
-//! ([`pop`], [`settle`]).
+//! show and hide at once. Five exceptions the owner chose, all still
+//! under macOS's "Reduce motion": the video window's buttons and numbers
+//! rise, sink and grow (`video_look`, 2026-12-26), the AI's steps turn from
+//! one into the next in their pill, which glides down with the text
+//! (`step_pill`, 2026-12-27), a sent message comes out from behind the AI
+//! panel's field and rises to its place (`sent_lift`, 2026-12-27), the
+//! line that draws itself while the assistant works (`line_mark`,
+//! 2026-12-29), and a brand-new library's welcome screen
+//! (`welcome_screen`, 2026-12-30).
+//! The Ink theme has its own two durations ([`pop`], [`settle`]).
 //!
 //! With macOS's "Reduce motion" on, or "Fade menus and popovers" off
-//! (Settings › Appearance), there are no fades: things appear and go at
+//! (Settings › Appearance, off at first), there are no fades: things appear and go at
 //! once. macOS's setting is read once at launch ([`init`]); ours as it
-//! changes ([`set_fades`]).
+//! changes ([`set_fades`]). The AI panel's own animation (the steps' pill,
+//! the sent message and the line) heeds only macOS's (the owner, 2026-12-27:
+//! [`ai_panel_still`]).
 
-use gpui::{Animation, AnimationExt, AnyElement, ElementId, IntoElement, Styled};
+use gpui::{Animation, AnimationExt, AnyElement, App, ElementId, IntoElement, Styled};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub const FADE: Duration = Duration::from_millis(150);
 
-/// What pops in (menus, popups, a row's buttons, a tab): `FADE`; Ink's
-/// is quicker, 120 ms.
+/// What pops in (menus, popups, a row's buttons, a tab): `FADE`, in every
+/// theme.
 pub fn pop() -> Duration {
-    if crate::theme::theme() == crate::theme::Theme::Ink { Duration::from_millis(120) } else { FADE }
+    FADE
 }
 
-/// What settles in and leaves (a toast, the scrollbar going): `FADE`;
-/// Ink's is slower, 200 ms.
+/// What settles in and leaves (a toast, the scrollbar going): `FADE`, in
+/// every theme.
 pub fn settle() -> Duration {
-    if crate::theme::theme() == crate::theme::Theme::Ink { Duration::from_millis(200) } else { FADE }
+    FADE
 }
 
 static REDUCED: AtomicBool = AtomicBool::new(false);
@@ -35,8 +43,14 @@ thread_local! {
     static NO_FADES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Where "Fade menus and popovers" is stored: "0" off, anything else on.
+/// Where "Fade menus and popovers" is stored.
 pub const FADES_KEY: &str = "look.fades";
+
+/// Fades as saved: off until they're turned on (the owner, 2026-12-31).
+/// Whoever used the switch keeps what they chose.
+pub fn saved_on(saved: Option<&str>) -> bool {
+    saved.is_some_and(|v| v != "0")
+}
 
 /// Read "Reduce motion" (System Settings → Accessibility → Display).
 pub fn init() {
@@ -45,13 +59,24 @@ pub fn init() {
 
 /// No fades: "Reduce motion" is on, or fades are turned off.
 pub fn reduced() -> bool {
-    REDUCED.load(Ordering::Relaxed) || NO_FADES.get()
+    system_reduced() || NO_FADES.get()
 }
 
 /// macOS's "Reduce motion" alone, for what moves without being a fade (a
-/// recording's bar, which shows where playback is).
+/// recording's bar, which shows where playback is; the AI panel's own) and
+/// for the light that shows where a link landed or a chip arrived.
 pub fn system_reduced() -> bool {
+    #[cfg(test)]
+    if STILL.get() {
+        return true;
+    }
     REDUCED.load(Ordering::Relaxed)
+}
+
+/// The AI panel's own animation stands still: "Reduce motion" is on, here
+/// or as GPUI has it. "Fade menus and popovers" isn't asked.
+pub fn ai_panel_still(cx: &App) -> bool {
+    system_reduced() || cx.reduce_motion()
 }
 
 /// "Fade menus and popovers" on or off.
@@ -108,6 +133,8 @@ pub fn fade_out<E: IntoElement + Styled + 'static>(e: E, id: impl Into<ElementId
 
 #[cfg(test)]
 thread_local! {
+    /// "Reduce motion" on, for this test alone.
+    pub(crate) static STILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Frames drawn with a fade under way.
     static PLAYED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -141,21 +168,6 @@ fn system_reduces_motion() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{ease_out, system_reduces_motion};
-
-    /// B(vi): every fade is 150 ms in the themes from before; Ink pops in
-    /// 120 and settles in 200.
-    #[test]
-    fn the_fades_are_150_as_before_and_ink_has_its_own() {
-        use crate::theme::{Theme, set_theme};
-        for t in [Theme::Default, Theme::Studio, Theme::Paper] {
-            set_theme(t);
-            assert_eq!((super::pop(), super::settle()), (super::FADE, super::FADE), "{t:?}");
-        }
-        assert_eq!(super::FADE.as_millis(), 150);
-        set_theme(Theme::Ink);
-        assert_eq!((super::pop().as_millis(), super::settle().as_millis()), (120, 200));
-        set_theme(Theme::Default);
-    }
 
     #[test]
     fn ease_out_runs_from_0_to_1_fast_then_slow() {

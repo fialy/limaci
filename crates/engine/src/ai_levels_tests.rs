@@ -10,7 +10,7 @@ fn ai_changes(e: &Engine) -> i64 {
 }
 
 /// A chat with a line, resuming a Claude session: what a lock cuts.
-fn chat_with_session(e: &Engine) -> i64 {
+pub(crate) fn chat_with_session(e: &Engine) -> i64 {
     let uid = e.send_line(None, "what is in my notes?".into()).unwrap().uid;
     e.with(|s| {
         let id: i64 = s.conn.query_row("SELECT id FROM chats WHERE uid = ?", [&uid], |r| r.get(0))?;
@@ -20,7 +20,7 @@ fn chat_with_session(e: &Engine) -> i64 {
     .unwrap()
 }
 
-fn session(e: &Engine, chat: i64) -> Option<String> {
+pub(crate) fn session(e: &Engine, chat: i64) -> Option<String> {
     e.with(|s| Ok(learning_skills_store::chat::chat_session_in(&s.conn, chat))).unwrap()
 }
 

@@ -54,6 +54,7 @@ impl Workspace {
         if !crate::trash_ui::on() {
             return false;
         }
+        let front = self.front_keys(window, cx);
         self.trash_rows = Some(crate::trash_ui::rows());
         let p = &mut self.trash_panel;
         p.selected = 0;
@@ -63,6 +64,7 @@ impl Workspace {
         }
         let f = p.focus.clone();
         window.focus(&f, cx);
+        self.keep_front(front, &f, window, cx);
         cx.notify();
         true
     }
@@ -74,8 +76,9 @@ impl Workspace {
         }
         self.trash_panel.note = None;
         match self.trash_panel.back.take() {
-            Some(f) => window.focus(&f, cx),
-            None => self.refocus_editor(window, cx),
+            // Settings opened under it since: there, not the note.
+            Some(f) if !self.settings.open || self.settings.focus.contains(&f, window) => window.focus(&f, cx),
+            _ => self.refocus_editor(window, cx),
         }
         cx.notify();
     }

@@ -32,7 +32,7 @@ REPO = os.path.dirname(HERE)
 
 # The order a choice is made in. Every one of these is permissive, or
 # (MPL-2.0) file-level copyleft, and can go in a GPL-3 app.
-PREFER = ["MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause", "ISC", "Zlib", "Unicode-3.0", "MPL-2.0", "CDLA-Permissive-2.0"]
+PREFER = ["MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause", "ISC", "Zlib", "Unicode-3.0", "MPL-2.0", "CDLA-Permissive-2.0", "Unlicense"]
 ALLOWED = set(PREFER)
 
 # How each licence's text is recognised in a package's files.
@@ -45,11 +45,12 @@ SIGNS = {
     "Zlib": ["This software is provided 'as-is'"],
     "Unicode-3.0": ["UNICODE LICENSE V3"],
     "MPL-2.0": ["Mozilla Public License", "2.0"],
+    "Unlicense": ["This is free and unencumbered software released into the public domain"],
     "CDLA-Permissive-2.0": ["Community Data License Agreement", "Permissive", "2.0"],
 }
 
 # Standard texts for a package that ships none (scripts/licences/).
-STANDARD = {"MIT": "MIT.txt", "MPL-2.0": "MPL-2.0.txt"}
+STANDARD = {"MIT": "MIT.txt", "MPL-2.0": "MPL-2.0.txt", "Unlicense": "Unlicense.txt"}
 
 
 class Stop(Exception):

@@ -223,6 +223,8 @@ struct Shared {
     name: String,
     hub_id: String,
     library_id: String,
+    /// Devices that paired again and haven't used their new token yet.
+    before: Mutex<HashMap<String, pairing::Before>>,
     code: Mutex<Option<Code>>,
     /// The pairing link on screen now (its secret's hash).
     link: Mutex<Option<LinkCode>>,
@@ -232,6 +234,13 @@ struct Shared {
     /// Devices whose push or upload the full disk refused, and when; for
     /// the Mac's card. A device's next stored push or upload clears it.
     disk_full: Mutex<HashMap<String, Instant>>,
+    /// Devices refused for a clock, when, and by how many minutes theirs
+    /// ran ahead: for the Mac's card, like `disk_full`.
+    clock_refused: Mutex<HashMap<String, (Instant, u64)>>,
+    /// Files that aren't what was recorded any more, so they weren't sent,
+    /// and when one was last asked for: for the Mac's card. Gone once the
+    /// file is sent again.
+    damaged: Mutex<HashMap<String, Instant>>,
     /// Requests without a valid token, per device address.
     open: Mutex<OpenLimits>,
     on_push: Box<dyn Fn() + Send + Sync>,
@@ -309,11 +318,14 @@ impl HubServer {
             name: o.name.clone(),
             hub_id: o.hub_id.clone(),
             library_id: o.library_id,
+            before: Mutex::new(HashMap::new()),
             code: Mutex::new(None),
             link: Mutex::new(None),
             tls: std::sync::OnceLock::new(),
             rate: Mutex::new(HashMap::new()),
             disk_full: Mutex::new(HashMap::new()),
+            clock_refused: Mutex::new(HashMap::new()),
+            damaged: Mutex::new(HashMap::new()),
             open: Mutex::new(OpenLimits::default()),
             on_push: o.on_push,
             relay: crate::relay::Relay { ai: o.ai, waiters: Default::default(), poll_wait: o.poll_wait },
@@ -433,12 +445,38 @@ impl HubServer {
         names
     }
 
+    /// The card's words when this Mac refused a device's changes for their
+    /// time (in the last `DISK_FULL_SHOWN`, and took none since). Either
+    /// clock may be the wrong one.
+    pub fn clock_refused_words(&self) -> Option<String> {
+        let refused = relock(&self.shared.clock_refused).clone();
+        let device = self.devices().into_iter().find(|d| refused.get(&d.device_id).is_some_and(|(at, _)| at.elapsed() < DISK_FULL_SHOWN))?;
+        let minutes = refused.get(&device.device_id)?.1;
+        Some(format!(
+            "{}\u{2019}s changes carry a time {minutes} minutes ahead of this Mac\u{2019}s, so they can\u{2019}t be taken. They\u{2019}re kept on that device. Turn on Set Automatically in {} on both.",
+            device.name,
+            learning_skills_sync::CLOCK_WORDS
+        ))
+    }
+
+    /// The files a device asked for (in the last `DISK_FULL_SHOWN`) and
+    /// didn't get, as they changed here since they came: by name, in order.
+    pub fn damaged_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = relock(&self.shared.damaged).iter().filter(|(_, at)| at.elapsed() < DISK_FULL_SHOWN).map(|(n, _)| n.clone()).collect();
+        names.sort();
+        names
+    }
+
     /// Unpair `device_id`: its token stops working. An error leaves it
     /// paired, its token still working, and it's returned so the Mac can
     /// say so (unpair-failure-said.md); its AI turn ends only once it's
     /// gone.
     pub fn remove_device(&self, device_id: &str) -> rusqlite::Result<()> {
-        pairing::remove(&db(&self.shared), device_id)?;
+        // Both, under the database's lock: no token of its works after.
+        let conn = db(&self.shared);
+        pairing::remove(&conn, device_id)?;
+        relock(&self.shared.before).remove(device_id);
+        drop(conn);
         // Its AI turn ends, and the Mac may sleep again.
         if let Some(ai) = &self.shared.relay.ai {
             ai.device_removed(device_id);
@@ -710,6 +748,7 @@ fn note_refusal(s: &Shared, device: &str, words: &str) {
 /// A device's write was stored: its full-disk refusal, if any, is over.
 fn note_stored(s: &Shared, device: &str) {
     relock(&s.disk_full).remove(device);
+    relock(&s.clock_refused).remove(device);
 }
 
 fn error(req: Request, status: u16, code: &str, message: &str) {
@@ -797,6 +836,11 @@ fn handle(s: &Arc<Shared>, mut req: Request, via: Via) {
                 return error(req, 403, "tls_only", "only over TLS");
             }
             let Some(device) = authorize(s, &req, via) else { return unauthorized(s, req) };
+            // Let in by the token from before it paired again: that one ends
+            // or comes back (`Before`), and never makes another.
+            if relock(&s.before).contains_key(&device) {
+                return slow_down(req, 60);
+            }
             if let Some(wait) = limited(s, &format!("rotate:{device}")) {
                 return slow_down(req, wait);
             }
@@ -826,7 +870,7 @@ fn handle(s: &Arc<Shared>, mut req: Request, via: Via) {
             }
             let token = pairing::new_token();
             let name = if device_name.is_empty() { "Phone".to_string() } else { device_name };
-            if let Err(e) = pairing::add(&db(s), &device_id, &name, &token, false) {
+            if let Err(e) = add_device(s, &device_id, &name, &token, false) {
                 return error(req, 500, "storage", &sql_words(&e));
             }
             reply(req, 200, json!({ "token": token, "hub_id": s.hub_id, "library_id": s.library_id }), &[])
@@ -851,7 +895,7 @@ fn handle(s: &Arc<Shared>, mut req: Request, via: Via) {
             }
             let token = pairing::new_token();
             let name = if device_name.trim().is_empty() { "Phone".to_string() } else { device_name };
-            if let Err(e) = pairing::add(&db(s), &device_id, &name, &token, true) {
+            if let Err(e) = add_device(s, &device_id, &name, &token, true) {
                 return error(req, 500, "storage", &sql_words(&e));
             }
             reply(req, 200, json!({ "token": token, "hub_id": s.hub_id, "library_id": s.library_id, "name": s.name }), &[])
@@ -879,16 +923,9 @@ fn handle(s: &Arc<Shared>, mut req: Request, via: Via) {
             }
             let mut changes = Vec::with_capacity(list.len());
             for v in list {
-                let c = v.as_str().and_then(Change::from_json);
-                match c {
-                    Some(c) if c.op.is_chat() && !chat_op_ok(v.as_str().unwrap_or_default(), &c) => {
-                        return error(req, 400, "bad_change", "a chat change out of bounds");
-                    }
-                    Some(c) if c.op.is_ai_access() && !chat_op_ok(v.as_str().unwrap_or_default(), &c) => {
-                        return error(req, 400, "bad_change", "an AI-access change out of bounds");
-                    }
-                    Some(c) => changes.push(c),
-                    None => return error(req, 400, "bad_change", "a change this hub can't read"),
+                match Change::from_device(v.as_str().unwrap_or_default()) {
+                    Ok(c) => changes.push(c),
+                    Err(m) => return error(req, 400, "bad_change", m),
                 }
             }
             let result = learning_skills_hub::lock(&s.hub).push(&changes);
@@ -902,7 +939,16 @@ fn handle(s: &Arc<Shared>, mut req: Request, via: Via) {
                         (s.on_push)();
                     }
                 }
-                Err(e) => {
+                Err(learning_skills_hub::PushError::Clock(r)) => {
+                    let ahead = changes.iter().find(|c| c.id == r.change).and_then(|c| learning_skills_store::hlc::Hlc::parse(&c.hlc)).map_or(0, |h| h.wall_ms.saturating_sub(r.hub_ms));
+                    if !r.bad {
+                        relock(&s.clock_refused).insert(device.clone(), (Instant::now(), ahead / 60_000));
+                    }
+                    reply(req, 409, r.to_json(), &[])
+                }
+                Err(learning_skills_hub::PushError::Moving) => moving(req),
+                Err(learning_skills_hub::PushError::Moved(to)) => moved(req, &to),
+                Err(learning_skills_hub::PushError::Storage(e)) => {
                     note_refusal(s, &device, &e);
                     error(req, 500, "storage", &e)
                 }
@@ -912,6 +958,10 @@ fn handle(s: &Arc<Shared>, mut req: Request, via: Via) {
             let Some(device) = authorize(s, &req, via) else { return unauthorized(s, req) };
             if let Some(wait) = limited(s, &device) {
                 return reply(req, 429, json!({ "error": "slow_down", "message": "too many requests" }), &[("Retry-After", wait.to_string())]);
+            }
+            // Its log ends where the move was: the rest is on the server.
+            if let Some(to) = moved_to(s) {
+                return moved(req, &to);
             }
             let mut limit = 200usize;
             for kv in query.split('&') {
@@ -970,6 +1020,9 @@ fn handle(s: &Arc<Shared>, mut req: Request, via: Via) {
             if let Some(wait) = limited(s, &device) {
                 return reply(req, 429, json!({ "error": "slow_down", "message": "too many requests" }), &[("Retry-After", wait.to_string())]);
             }
+            if let Some(to) = moved_to(s) {
+                return moved(req, &to);
+            }
             let since = param(query, "since").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
             let limit = param(query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(PULL_MAX).clamp(1, PULL_MAX);
             let rows = assets::list_since(&db(s), since, limit + 1);
@@ -990,6 +1043,50 @@ fn handle(s: &Arc<Shared>, mut req: Request, via: Via) {
         (Method::Put, p) if p.starts_with("/v1/assets/") => put_asset(s, req, &p["/v1/assets/".len()..], via),
         _ => error(req, 404, "not_found", "no such endpoint"),
     }
+}
+
+/// Record a file that arrived, unless the library began to move while it
+/// was on its way: then why, and the device keeps it to send again. One
+/// transaction: a file is either in the move's list, or refused.
+fn keep_open(s: &Shared, name: &str, sha: &str, size: i64) -> rusqlite::Result<Option<learning_skills_hub::PushError>> {
+    use learning_skills_hub::{PushError, moving};
+    let conn = db(s);
+    let mut closed = None;
+    learning_skills_store::in_tx(&conn, || {
+        closed = match moving::state(&conn)? {
+            (moving::State::Serving, _) => None,
+            (moving::State::Moving, _) => Some(PushError::Moving),
+            (moving::State::Moved, to) => Some(PushError::Moved(to)),
+        };
+        if closed.is_none() { assets::mark_have(&conn, name, sha, size) } else { Ok(()) }
+    })?;
+    Ok(closed)
+}
+
+fn closed_answer(req: Request, why: learning_skills_hub::PushError) {
+    match why {
+        learning_skills_hub::PushError::Moved(to) => moved(req, &to),
+        _ => moving(req),
+    }
+}
+
+/// Where the library moved to, if it did (`hub::moving`).
+fn moved_to(s: &Shared) -> Option<String> {
+    match learning_skills_hub::lock(&s.hub).open() {
+        Err(learning_skills_hub::PushError::Moved(to)) => Some(to),
+        _ => None,
+    }
+}
+
+/// The library moved to an account: sync goes on there.
+fn moved(req: Request, to: &str) {
+    reply(req, 409, json!({ "error": "moved", "message": "this Mac moved its notes to an account; sign in to it to go on syncing", "to": to }), &[])
+}
+
+/// The library is being copied to an account: what the device has waits.
+fn moving(req: Request) {
+    let wait = learning_skills_hub::MOVING_RETRY.as_secs().to_string();
+    reply(req, 503, json!({ "error": "moving", "message": "this Mac is moving its notes to an account; try again in a moment" }), &[("Retry-After", wait)])
 }
 
 fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -1042,6 +1139,9 @@ fn get_asset(s: &Arc<Shared>, req: Request, raw: &str, query: &str, via: Via) {
     if let Some(wait) = limited(s, &device) {
         return reply(req, 429, json!({ "error": "slow_down", "message": "too many requests" }), &[("Retry-After", wait.to_string())]);
     }
+    if let Some(to) = moved_to(s) {
+        return moved(req, &to);
+    }
     if let Some(named) = file_wire_name(raw) {
         let (name, bare) = match named {
             Ok(v) => v,
@@ -1071,6 +1171,11 @@ fn get_asset(s: &Arc<Shared>, req: Request, raw: &str, query: &str, via: Via) {
         return send_stored(s, req, &name, &path, assets::mime("m4a"), false);
     }
     let Ok(bytes) = std::fs::read(&path) else { return error(req, 404, "not_found", "no such picture") };
+    let recorded = assets::get(&db(s), &name).ok().flatten().and_then(|a| a.sha256);
+    if recorded.is_some_and(|sha| sha != assets::sha256_hex(&bytes)) {
+        return damaged(s, req, name);
+    }
+    relock(&s.damaged).remove(&name);
     let (body, content_type) = match param(query, "as") {
         None => (bytes, assets::mime(&ext).to_string()),
         Some("png") => {
@@ -1098,20 +1203,36 @@ fn get_asset(s: &Arc<Shared>, req: Request, raw: &str, query: &str, via: Via) {
     send_picture(req, body, &content_type);
 }
 
+/// `name`'s file isn't what was recorded when it came (emptied, cut off,
+/// changed): not here, as far as a device is told, so it asks again later
+/// and never keeps the damage as the picture. The Mac's card says so.
+fn damaged(s: &Shared, req: Request, name: String) {
+    relock(&s.damaged).insert(name, Instant::now());
+    error(req, 404, "not_found", "no such picture")
+}
+
 /// A recording or a File block's file, from its file: its hash recorded
 /// when it came (else read through once), its length said, never chunked.
-/// A file goes as a download (`attachment`), only what it says.
+/// Too big to be read through each time: one with another size is
+/// `damaged`; one changed at the same size goes with the recorded hash,
+/// which the device finds wrong. A file goes as a download (`attachment`),
+/// only what it says.
 fn send_stored(s: &Shared, req: Request, name: &str, path: &Path, content_type: &str, attachment: bool) {
     let Ok(file) = std::fs::File::open(path) else { return error(req, 404, "not_found", "no such picture") };
     let Ok(len) = file.metadata().map(|m| m.len()) else { return error(req, 404, "not_found", "no such picture") };
-    let recorded = assets::get(&db(s), name).ok().flatten().filter(|a| a.size == Some(len as i64)).and_then(|a| a.sha256);
-    let sha = match recorded {
-        Some(sha) => sha,
-        None => match hash_file(path) {
+    let recorded = assets::get(&db(s), name).ok().flatten().and_then(|a| Some((a.sha256?, a.size)));
+    let sha = match &recorded {
+        Some((sha, Some(size))) if *size == len as i64 => sha.clone(),
+        Some((_, Some(_))) => return damaged(s, req, name.to_string()),
+        _ => match hash_file(path) {
             Ok(sha) => sha,
             Err(_) => return error(req, 404, "not_found", "no such picture"),
         },
     };
+    if recorded.is_some_and(|(was, _)| was != sha) {
+        return damaged(s, req, name.to_string());
+    }
+    relock(&s.damaged).remove(name);
     let mut headers = vec![
         header("Content-Type", content_type),
         header("ETag", &format!("\"{sha}\"")),
@@ -1212,6 +1333,11 @@ fn put_asset(s: &Arc<Shared>, mut req: Request, raw: &str, via: Via) {
     let Some(device) = authorize(s, &req, via) else { return unauthorized(s, req) };
     if let Some(wait) = limited(s, &device) {
         return reply(req, 429, json!({ "error": "slow_down", "message": "too many requests" }), &[("Retry-After", wait.to_string())]);
+    }
+    // Closed as a push is: a picture taken now might miss the copy.
+    let open = learning_skills_hub::lock(&s.hub).open();
+    if let Err(closed @ (learning_skills_hub::PushError::Moved(_) | learning_skills_hub::PushError::Moving)) = open {
+        return closed_answer(req, closed);
     }
     if let Some(named) = file_wire_name(raw) {
         return match named {
@@ -1316,8 +1442,10 @@ fn put_file(s: &Arc<Shared>, mut req: Request, name: &str, bare: &str) {
         }
         Err(e) => return error(req, 500, "storage", &io_words(&e)),
     }
-    if let Err(e) = assets::mark_have(&db(s), name, &sha, bytes.len() as i64) {
-        return error(req, 500, "storage", &sql_words(&e));
+    match keep_open(s, name, &sha, bytes.len() as i64) {
+        Ok(None) => {}
+        Ok(Some(closed)) => return closed_answer(req, closed),
+        Err(e) => return error(req, 500, "storage", &sql_words(&e)),
     }
     reply(req, 200, json!({ "name": name, "sha256": sha }), &[]);
     (s.on_push)();
@@ -1408,8 +1536,10 @@ fn put_recording(s: &Arc<Shared>, mut req: Request, name: &str, path: &Path, wan
         }
         Err(e) => return error(req, 500, "storage", &io_words(&e)),
     }
-    if let Err(e) = assets::mark_have(&db(s), name, &sha, size as i64) {
-        return error(req, 500, "storage", &sql_words(&e));
+    match keep_open(s, name, &sha, size as i64) {
+        Ok(None) => {}
+        Ok(Some(closed)) => return closed_answer(req, closed),
+        Err(e) => return error(req, 500, "storage", &sql_words(&e)),
     }
     reply(req, 200, json!({ "name": name, "sha256": sha }), &[]);
     (s.on_push)();
@@ -1453,11 +1583,14 @@ fn keep_asset(s: &Shared, req: Request, device: &str, name: &str, path: &std::pa
             }
         }
     }
-    let marked = assets::mark_have(&db(s), name, sha, bytes.len() as i64);
-    if let Err(e) = marked {
-        let words = sql_words(&e);
-        note_refusal(s, device, &words);
-        return error(req, 500, "storage", &words);
+    match keep_open(s, name, sha, bytes.len() as i64) {
+        Ok(None) => {}
+        Ok(Some(closed)) => return closed_answer(req, closed),
+        Err(e) => {
+            let words = sql_words(&e);
+            note_refusal(s, device, &words);
+            return error(req, 500, "storage", &words);
+        }
     }
     note_stored(s, device);
     reply(req, 200, json!({ "name": name, "sha256": sha }), &[]);
@@ -1528,13 +1661,13 @@ fn ai(s: &Shared, mut req: Request, post: bool, path: &str, query: &str, via: Vi
                     req,
                     403,
                     "ai_not_for_phone",
-                    "Your Mac's AI is OpenRouter, which can't answer for the iPhone yet. To use it from the phone, choose Claude or Ollama in Settings \u{203A} AI.",
+                    "Your Mac's AI is OpenRouter, which can't answer for the iPhone yet. To use it from the phone, choose Claude Code or Ollama in Settings \u{203A} AI.",
                 ),
                 Err(StartError::NotForPhone { local: true }) => error(
                     req,
                     403,
                     "ai_not_for_phone",
-                    "Your Mac's AI runs only on the Mac, and can't answer for the iPhone yet. To use it from the phone, choose Claude or Ollama in Settings \u{203A} AI.",
+                    "Your Mac's AI runs only on the Mac, and can't answer for the iPhone yet. To use it from the phone, choose Claude Code or Ollama in Settings \u{203A} AI.",
                 ),
                 Err(StartError::NoAi) => error(req, 403, "no_ai", "This Mac has no AI set up: choose one in Settings \u{203A} AI."),
                 Err(StartError::NotReady) => error(req, 409, "chats_not_ready", "Your Mac's chats aren't set up for syncing yet; update the app on your Mac."),
@@ -1617,18 +1750,32 @@ fn read_json_sized(req: &mut Request) -> Result<Value, BadBody> {
     serde_json::from_slice(&buf).map_err(|_| BadBody::NotJson)
 }
 
-/// A chat op (8a) within its limits (`Op::check`) and with exactly its
-/// own fields: an unknown one (say `claude_session`) is refused, not
-/// dropped on the way in.
-fn chat_op_ok(raw: &str, c: &Change) -> bool {
-    let sent = serde_json::from_str::<Value>(raw).ok().and_then(|v| v.get("op").cloned());
-    c.op.check().is_ok() && sent.is_some() && sent == serde_json::to_value(&c.op).ok()
-}
-
 fn authorize(s: &Shared, req: &Request, via: Via) -> Option<String> {
     let h = header_of(req, "Authorization")?;
     let token = h.strip_prefix("Bearer ")?.trim();
-    pairing::check_token(&db(s), token, via == Via::Tls).ok().flatten()
+    let conn = db(s);
+    let mut before = relock(&s.before);
+    if let Some(id) = pairing::check_token(&conn, token, via == Via::Tls).ok()? {
+        before.remove(&id);
+        return Some(id);
+    }
+    let (id, back) = before.iter_mut().find_map(|(id, b)| b.check(&conn, id, token, via == Via::Tls).ok().flatten().map(|back| (id.clone(), back)))?;
+    if back {
+        before.remove(&id);
+    }
+    Some(id)
+}
+
+/// A device paired: its token stored, and what it had kept until the new
+/// one is used.
+fn add_device(s: &Shared, device_id: &str, name: &str, token: &str, tls_only: bool) -> rusqlite::Result<()> {
+    let conn = db(s);
+    let was = pairing::Before::of(&conn, device_id)?;
+    pairing::add(&conn, device_id, name, token, tls_only)?;
+    if let Some(was) = was {
+        relock(&s.before).entry(device_id.to_string()).and_modify(pairing::Before::again).or_insert(was);
+    }
+    Ok(())
 }
 
 /// Seconds to wait, if this device is over its rate. Only ever asked

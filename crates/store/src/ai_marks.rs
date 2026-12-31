@@ -409,6 +409,9 @@ pub struct LockedNotes {
     level: HashMap<String, AiLevel>,
     /// Each note's parent (`Levels::parent`), for what was above it.
     parent: HashMap<String, Option<String>>,
+    /// The deleted notes, and whether each reads as locked by what its
+    /// record and the marks still say.
+    gone: HashMap<String, bool>,
 }
 
 /// The marks above a note that, changed, open it by his own act and not
@@ -422,11 +425,20 @@ impl LockedNotes {
     /// (made in between): a note deleted here that came back may be quoted
     /// by a chat from before its delete. An extra cut is harmless; a
     /// missed one would leak.
+    /// A note that's deleted in `after` counts too, if it was known and
+    /// readable (here, or deleted) in `self`: locked and deleted elsewhere
+    /// before this device heard of either, it's never here and locked, and
+    /// a chat may quote it all the same.
     /// `Some(by_move)` if any did: `by_move` when none of them had its own
     /// level changed (it, or its parent, was moved under a locked note),
     /// so a lock wins in a batch with both. `None`: none closed.
     pub fn newly_locked(&self, after: &LockedNotes, created: &std::collections::HashSet<&str>) -> Option<bool> {
-        let mut closed = after.locked.iter().filter(|u| if self.all.contains(*u) { !self.locked.contains(*u) } else { !created.contains(u.as_str()) }).peekable();
+        let closed = after.locked.iter().filter(|u| if self.all.contains(*u) { !self.locked.contains(*u) } else { !created.contains(u.as_str()) });
+        let readable = |u: &String| if self.all.contains(u) { !self.locked.contains(u) } else { self.gone.get(u) == Some(&false) };
+        // (Or its own lock, when it read as locked only by where it was.)
+        let own = |u: &String| after.own.get(u) == Some(&AiLevel::Locked) && self.own.get(u) != Some(&AiLevel::Locked) && self.gone.contains_key(u);
+        let gone = after.gone.iter().filter(|(u, locked)| **locked && (readable(u) || own(u))).map(|(u, _)| u);
+        let mut closed = closed.chain(gone).peekable();
         closed.peek()?;
         Some(closed.all(|u| self.own.get(u) == after.own.get(u)))
     }
@@ -480,7 +492,39 @@ pub fn locked_notes_in(conn: &Connection) -> rusqlite::Result<LockedNotes> {
     let l = levels_in(conn)?;
     let level: HashMap<String, AiLevel> = l.parent.keys().map(|u| (u.clone(), l.of(u))).collect();
     let locked = level.iter().filter(|(_, v)| **v == AiLevel::Locked).map(|(u, _)| u.clone()).collect();
-    Ok(LockedNotes { all: l.parent.keys().cloned().collect(), locked, own: l.own.clone(), level, parent: l.parent })
+    let gone = gone_in(conn, &l)?;
+    Ok(LockedNotes { all: l.parent.keys().cloned().collect(), locked, own: l.own.clone(), level, parent: l.parent, gone })
+}
+
+/// The deleted notes, each with whether it reads as locked: by its own
+/// mark, or from above, by the parents the deleted ones' records name up to
+/// the first note that's here, which reads as it's shown (`Levels::of`).
+/// One that names no note known, or a loop, is locked, as in
+/// `locked_from_above`.
+fn gone_in(conn: &Connection, levels: &Levels) -> rusqlite::Result<HashMap<String, bool>> {
+    // (Never their text: this runs twice for every batch.)
+    let parent: HashMap<String, Option<String>> = conn
+        .prepare("SELECT uid, parent_uid FROM note_sync WHERE deleted = 1")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let locked = |uid: &str| {
+        let mut seen = std::collections::HashSet::new();
+        let mut at = uid;
+        loop {
+            if levels.parent.contains_key(at) {
+                return levels.of(at) == AiLevel::Locked;
+            }
+            if levels.own(at) == Some(AiLevel::Locked) || !seen.insert(at) {
+                return true;
+            }
+            match parent.get(at) {
+                Some(Some(p)) => at = p,
+                Some(None) => return false,
+                None => return true,
+            }
+        }
+    };
+    Ok(parent.keys().filter(|u| !levels.parent.contains_key(*u)).map(|u| (u.clone(), locked(u))).collect())
 }
 
 /// Set once the Mac's own lists (`ai.locked`, `ai.hands_off` in `meta`)

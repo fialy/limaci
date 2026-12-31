@@ -40,24 +40,24 @@ pub(crate) fn menu_items(
     use crate::design::menu::MenuItem;
     let has_children = !ws.lib(cx).children(id).is_empty();
     let c1 = close.clone();
-    let mut items = vec![MenuItem::new("row-menu-export", "Export as Markdown\u{2026}").icon("download").on_click(cx.listener(move |ws, _, window, cx| {
+    let mut items = vec![MenuItem::new("row-menu-export", "Export as Markdown\u{2026}").icon("share").on_click(cx.listener(move |ws, _, window, cx| {
         c1(ws, window, cx);
         ws.export_markdown(id, false, window, cx);
     }))];
     if has_children {
         let c2 = close.clone();
-        items.push(MenuItem::new("row-menu-export-tree", "Export with Notes Under It\u{2026}").icon("download").on_click(cx.listener(move |ws, _, window, cx| {
+        items.push(MenuItem::new("row-menu-export-tree", "Export with Notes Under It\u{2026}").icon("share").on_click(cx.listener(move |ws, _, window, cx| {
             c2(ws, window, cx);
             ws.export_markdown(id, true, window, cx);
         })));
     }
     let c3 = close.clone();
-    items.push(MenuItem::new("row-menu-export-pdf", "Export as PDF\u{2026}").icon("download").on_click(cx.listener(move |ws, _, window, cx| {
+    items.push(MenuItem::new("row-menu-export-pdf", "Export as PDF\u{2026}").icon("share").on_click(cx.listener(move |ws, _, window, cx| {
         c3(ws, window, cx);
         ws.export_pdf(id, false, window, cx);
     })));
     if has_children {
-        items.push(MenuItem::new("row-menu-export-pdf-tree", "Export with Notes Under It as PDF\u{2026}").icon("download").on_click(cx.listener(move |ws, _, window, cx| {
+        items.push(MenuItem::new("row-menu-export-pdf-tree", "Export with Notes Under It as PDF\u{2026}").icon("share").on_click(cx.listener(move |ws, _, window, cx| {
             close(ws, window, cx);
             ws.export_pdf(id, true, window, cx);
         })));
@@ -69,7 +69,7 @@ pub(crate) fn menu_items(
 /// main thread when it starts.
 pub(crate) struct Snapshot {
     pub(crate) locked: std::collections::HashSet<DocId>,
-    uids: std::collections::HashMap<DocId, String>,
+    pub(crate) uids: std::collections::HashMap<DocId, String>,
     pub(crate) assets: PathBuf,
     pub(crate) audio: PathBuf,
 }

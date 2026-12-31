@@ -52,9 +52,13 @@ impl AccountApi for Fake {
 
 const SERVER: &str = "https://api.example.test";
 
+fn mac() -> ThisMac {
+    ThisMac { device_id: "mac-1".into(), name: "Test Mac".into(), library: None }
+}
+
 fn signed_in(api: &Fake, tokens: &MemoryTokens) -> AccountState {
     start(api, " Sam@Example.org ").unwrap();
-    verify(api, tokens, SERVER, "Sam@Example.org", "1234 5678").unwrap()
+    verify(api, tokens, SERVER, &mac(), "Sam@Example.org", "1234 5678").unwrap()
 }
 
 #[test]
@@ -98,7 +102,7 @@ fn a_wrong_code_or_no_network_says_so_and_saves_nothing() {
     let (api, tokens) = (Fake::default(), MemoryTokens::default());
     start(&api, "sam@example.org").unwrap();
     api.fail_next(TransportError::Unauthorized);
-    let e = verify(&api, &tokens, SERVER, "sam@example.org", "12345678").unwrap_err();
+    let e = verify(&api, &tokens, SERVER, &mac(), "sam@example.org", "12345678").unwrap_err();
     assert!(e.contains("isn't right"), "{e}");
     assert_eq!(tokens.get(), None);
 
@@ -118,19 +122,65 @@ fn what_isnt_an_email_or_a_code_never_goes_to_the_server() {
     let long = format!("{}@example.org", "a".repeat(250));
     assert!(start(&api, &long).is_err());
     for bad in ["", "1234567", "123456789", "1234abcd", "12345678x"] {
-        assert!(verify(&api, &tokens, SERVER, "sam@example.org", bad).is_err(), "{bad:?}");
+        assert!(verify(&api, &tokens, SERVER, &mac(), "sam@example.org", bad).is_err(), "{bad:?}");
     }
     assert_eq!(api.calls(), Vec::<String>::new());
 }
 
+/// This build's server: https, beside the website. No test ever gets it.
 #[test]
-fn signing_in_again_keeps_this_macs_device_id() {
+fn the_server_is_ours_and_no_test_reaches_it() {
+    assert_eq!(super::SERVER, Some("https://api.limaci.com"));
+    assert_eq!(server_for(None), None);
+    assert_eq!(super::server_in(None, false).as_deref(), super::SERVER, "Limaci, and a copy built for it");
+    assert_eq!(super::server_in(Some(" http://127.0.0.1:9 "), false).as_deref(), Some("http://127.0.0.1:9"));
+}
+
+/// The iPhone app has its own copy of the address: where one stands in its
+/// code, it's this one. (Read while testing; a copy of the code without
+/// `ios/` is fine.)
+#[test]
+fn the_iphone_app_names_the_same_server() {
+    let Ok(dir) = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/ios/LearningSkills")) else { return };
+    for file in dir.map(|f| f.unwrap().path()).filter(|f| f.extension().is_some_and(|e| e == "swift")) {
+        let code = std::fs::read_to_string(&file).unwrap();
+        for at in code.match_indices("\"https://api.").map(|(i, _)| i + 1) {
+            let address = code[at..].split('"').next().unwrap();
+            assert_eq!(Some(address), super::SERVER, "{}", file.display());
+        }
+    }
+}
+
+/// The device the server knows is the one the notes sync as.
+#[test]
+fn it_signs_in_as_the_librarys_own_device() {
     let (api, tokens) = (Fake::default(), MemoryTokens::default());
     signed_in(&api, &tokens);
-    let first = saved(&tokens).unwrap().device_id;
-    assert_eq!(first.len(), 32, "{first}");
-    signed_in(&api, &tokens);
-    assert_eq!(saved(&tokens).unwrap().device_id, first);
+    assert!(api.calls()[1].ends_with(" mac-1"), "{:?}", api.calls());
+    let s = saved(&tokens).unwrap();
+    assert_eq!((s.device_id.as_str(), s.user_id.as_str(), s.library_id.as_str(), s.deleting), ("mac-1", "u1", "l1", false));
+}
+
+/// Notes that are in one account never meet another's.
+#[test]
+fn a_mac_whose_notes_are_in_an_account_signs_in_to_no_other() {
+    let (api, tokens) = (Fake::default(), MemoryTokens::default());
+    let of = |l: &str| ThisMac { library: Some(l.into()), ..mac() };
+    assert_eq!(verify(&api, &tokens, SERVER, &of("another"), "sam@example.org", "12345678").unwrap_err(), OTHER_ACCOUNT);
+    assert_eq!(api.calls().last().unwrap(), &format!("remove {TOKEN} mac-1"), "signed out there again");
+    assert_eq!(tokens.get(), None);
+    verify(&api, &tokens, SERVER, &of("l1"), "sam@example.org", "12345678").unwrap();
+}
+
+/// An item from before the library was kept there still reads.
+#[test]
+fn an_older_sign_in_still_reads() {
+    let tokens = MemoryTokens::default();
+    tokens.set(&format!(r#"{{"v":1,"server":"{SERVER}","email":"sam@example.org","device_id":"d","token":"t"}}"#)).unwrap();
+    let s = saved(&tokens).unwrap();
+    assert_eq!((s.library_id.as_str(), s.deleting), ("", false));
+    keep(&tokens, &Saved { deleting: true, ..s }).unwrap();
+    assert!(saved(&tokens).unwrap().deleting);
 }
 
 #[test]
@@ -161,7 +211,7 @@ fn the_chip_and_menu_words() {
 /// domain only, never the name before it; no token.
 #[test]
 fn the_saved_accounts_debug_shows_only_the_domain() {
-    let s = Saved { server: SERVER.into(), email: "sam@example.org".into(), device_id: "d".into(), token: TOKEN.into() };
+    let s = Saved { server: SERVER.into(), email: "sam@example.org".into(), device_id: "d".into(), token: TOKEN.into(), user_id: "u1".into(), library_id: String::new(), deleting: false };
     let shown = format!("{s:?}");
     assert!(!shown.contains("sam"), "{shown}");
     assert!(shown.contains("\"…@example.org\""), "{shown}");
@@ -176,7 +226,7 @@ fn the_saved_accounts_debug_shows_only_the_domain() {
 #[test]
 fn the_account_never_prints_its_address_or_token() {
     let state = AccountState::SignedIn { email: "sam.private@example.org".into() };
-    let saved = Saved { server: "https://s".into(), email: "sam.private@example.org".into(), device_id: "d1".into(), token: "tok-SECRET-123".into() };
+    let saved = Saved { server: "https://s".into(), email: "sam.private@example.org".into(), device_id: "d1".into(), token: "tok-SECRET-123".into(), user_id: "u1".into(), library_id: "l".into(), deleting: false };
     let shown = format!("{state:?} {state:#?} {saved:?} {saved:#?}");
     assert!(!shown.contains("sam.private") && !shown.contains("tok-SECRET-123"), "{shown}");
     assert!(shown.contains("…@example.org"), "{shown}");

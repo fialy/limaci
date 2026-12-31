@@ -31,6 +31,8 @@ pub struct Pending {
     reply: Reply,
     /// The turn of the call parked: a yes's change carries it.
     turn: Option<u64>,
+    /// Told how it ended (`outcome`).
+    told: Option<async_channel::Sender<Option<crate::live_steps::Why>>>,
 }
 
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
@@ -67,6 +69,11 @@ fn redraw(came: bool) {
     }
 }
 
+/// Asks about a search (the web's, or for pictures), not a change.
+fn is_search(tool: &str) -> bool {
+    tool == crate::web_pages::TOOL || tool == crate::web_finds::FIND
+}
+
 /// A tool's reply that isn't an error: the user's answer.
 fn said(text: &str) -> Vec<Value> {
     vec![serde_json::json!({ "type": "text", "text": text })]
@@ -96,10 +103,20 @@ pub fn park(tool: &str, args: Value, question: String, reply: Reply) -> Option<u
         return None;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    *p = Some(Pending { id, tool: tool.into(), args, question, reply, turn: crate::ai_journal::applying_turn() });
+    *p = Some(Pending { id, tool: tool.into(), args, question, reply, turn: crate::ai_journal::applying_turn(), told: None });
     drop(p);
     redraw(true);
     Some(id)
+}
+
+/// How question `id` ends, said once: `None`, its call was made; else why
+/// not (a no, no answer, or a yes that came to nothing).
+pub(crate) fn outcome(id: u64) -> Option<async_channel::Receiver<Option<crate::live_steps::Why>>> {
+    let mut p = pending();
+    let p = p.as_mut().filter(|p| p.id == id)?;
+    let (tx, rx) = async_channel::bounded(1);
+    p.told = Some(tx);
+    Some(rx)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +142,7 @@ pub fn settle(id: u64, answer: Answer, apply: impl FnOnce(&str, &Value) -> Resul
     };
     redraw(false);
     // Keeping it, or not answering, is the user's answer, not a failure.
-    let search = p.tool == crate::web_pages::TOOL;
+    let search = is_search(&p.tool);
     let _turn = crate::ai_journal::Applying::new(p.turn);
     // Its turn was stopped while the card was open (it's closed then,
     // `close_for_turn`; this is for a yes on its way): nothing is done.
@@ -133,10 +150,22 @@ pub fn settle(id: u64, answer: Answer, apply: impl FnOnce(&str, &Value) -> Resul
     let res = match answer {
         Answer::Yes if stopped => Err(crate::mcp_bridge::STOPPED.into()),
         Answer::Yes => apply(&p.tool, &p.args),
-        no if search => Ok(crate::web_pages::no_search(no)),
+        no if p.tool == crate::web_pages::TOOL => Ok(crate::web_pages::no_search(no)),
+        Answer::Keep if search => Ok(said(crate::web_finds::SAID_NO)),
+        _ if search => Ok(said(crate::web_finds::NO_ANSWER)),
         Answer::Keep => Ok(said(KEPT)),
         Answer::TimedOut | Answer::Over => Ok(said(NO_ANSWER)),
     };
+    if let Some(tx) = &p.told {
+        use crate::live_steps::Why;
+        let why = match (&res, answer) {
+            (Err(e), _) => Some(Why::of_error(e)),
+            (_, Answer::Yes) => None,
+            (_, Answer::Keep) => Some(Why::SaidNo),
+            (_, Answer::TimedOut | Answer::Over) => Some(Why::NoAnswer),
+        };
+        let _ = tx.try_send(why);
+    }
     // Kept: in the activity list (a yes is there as the change it made).
     if answer != Answer::Yes || stopped {
         let how = match answer {
@@ -158,7 +187,7 @@ pub fn settle(id: u64, answer: Answer, apply: impl FnOnce(&str, &Value) -> Resul
 /// (nothing done), on the Mac's card and the phone's.
 pub(crate) fn close_for_turn(turn: u64) {
     // A search stopped is "stopped, so it wasn't made", not his "no".
-    let open = pending().as_ref().filter(|p| p.turn == Some(turn)).map(|p| (p.id, p.tool == crate::web_pages::TOOL));
+    let open = pending().as_ref().filter(|p| p.turn == Some(turn)).map(|p| (p.id, is_search(&p.tool)));
     if let Some((id, search)) = open {
         let answer = if search { Answer::Over } else { Answer::Keep };
         settle(id, answer, |_, _| unreachable!("only a yes applies"));
@@ -191,8 +220,32 @@ impl AskHost for crate::app::Workspace {
         if tool == crate::web_pages::TOOL {
             return Ok(self.chat.read(cx).search_allowed(args));
         }
-        match self.apply_call(tool, args, crate::mcp::Asked::Yes, window, cx)? {
-            crate::mcp::Outcome::Done(parts) => Ok(parts),
+        // A yes to a search for pictures: whoever asked makes it, unless it
+        // was switched off meanwhile.
+        if tool == crate::web_finds::FIND {
+            crate::ai_tools::check(tool)?;
+            if crate::web_finds::web() == crate::web_pages::Web::Off {
+                return Err(crate::web_finds::WEB_OFF.into());
+            }
+            return Ok(crate::web_finds::to_look_up(&crate::web_finds::words(args)?));
+        }
+        let newest = || crate::ai_journal::journal().entries.last().map(|e| (e.id, e.turn));
+        let before = newest();
+        let done = self.apply_call(tool, args, crate::mcp::Asked::Yes, window, cx);
+        // Its step's Undo, as for a call that needn't ask (`route_call`).
+        if let Some((entry, turn)) = newest().filter(|n| Some(*n) != before) {
+            self.chat.update(cx, |c, _| c.asked_step_journal(tool, entry, turn));
+        }
+        match done? {
+            crate::mcp::Outcome::Done(parts) => {
+                // The note it made: its step opens it (any other call's is
+                // known from before the question).
+                if tool == "create_note" && self.chat.read(cx).agent_streaming {
+                    let opens = crate::live_steps::Opens::of_call(tool, None, Some(&parts), |ids| crate::persistence::note_uids(self.lib(cx), ids));
+                    self.chat.update(cx, |c, _| c.asked_step_opens(tool, opens));
+                }
+                Ok(parts)
+            }
             crate::mcp::Outcome::Ask(_) => Err("It couldn't be confirmed; nothing was changed.".into()),
         }
     }
@@ -211,12 +264,12 @@ pub fn time_out(id: u64) {
 
 /// A question about a web search is open.
 pub fn searching() -> bool {
-    pending().as_ref().is_some_and(|p| p.tool == crate::web_pages::TOOL)
+    pending().as_ref().is_some_and(|p| is_search(&p.tool))
 }
 
 /// The search he's asked about isn't made, whatever he answers later.
 pub fn drop_search() {
-    let id = pending().as_ref().filter(|p| p.tool == crate::web_pages::TOOL).map(|p| p.id);
+    let id = pending().as_ref().filter(|p| is_search(&p.tool)).map(|p| p.id);
     if let Some(id) = id {
         settle(id, Answer::Over, |_, _| unreachable!("only a yes applies"));
     }
@@ -248,10 +301,10 @@ pub fn card<H: AskHost>(cx: &mut Context<H>) -> Option<AnyElement> {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .rounded(px(shape::radius()))
+            .rounded(px(8.))
             .border_1()
-            .border_color(color::border())
-            .bg(color::card())
+            .border_color(color::ask_edge())
+            .bg(color::ask_card())
             .child(div().text_size(px(shape::ui_text())).text_color(color::foreground()).child(q))
             .child(
                 div()

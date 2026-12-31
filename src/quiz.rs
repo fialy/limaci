@@ -32,6 +32,9 @@ pub const TICK: std::time::Duration = std::time::Duration::from_millis(250);
 // Used by the real mic only (tests stand in for it).
 #[cfg_attr(test, allow(dead_code))]
 pub const MAX_SILENCES: u8 = 3;
+/// With Whisper: no words for this long is a silence. (Apple's recognizer
+/// says so itself.)
+const SILENCE: std::time::Duration = std::time::Duration::from_secs(20);
 
 const NO_NOTE: &str = "Open a note to be quizzed on it.";
 /// Why a locked note gets no quiz.
@@ -133,6 +136,15 @@ pub struct Ear {
     rec: Option<learning_skills_speech::Recognizer>,
     /// When words were last heard, for the pause that ends an answer.
     pub(crate) last_heard: Option<std::time::Instant>,
+    /// With Whisper, the pause is heard in the mic's level, as in Live: its
+    /// words come too far apart to tell.
+    pub(crate) utterance: Option<crate::live_pause::Utterance>,
+    /// With Whisper: when its pause was first looked for, and when the mic
+    /// stopped, its last words still to come.
+    from: Option<std::time::Instant>,
+    ending: Option<std::time::Instant>,
+    /// Bumped each time it opens: an older one's last words aren't heard.
+    pub(crate) opened: u64,
     /// Silences in a row.
     silences: u8,
     /// Bumped by each quiz: an older quiz's turn-taking loop ends.
@@ -144,6 +156,9 @@ impl Ear {
         self.on = false;
         self.rec = None;
         self.last_heard = None;
+        self.utterance = None;
+        self.from = None;
+        self.ending = None;
     }
 }
 
@@ -162,15 +177,16 @@ impl Workspace {
             return;
         }
         // The microphone opens by itself in a quiz: its panel shows.
-        if !self.agent_open {
+        if !self.fit().ai {
             self.agent_open = true;
+            self.panel_to_front(crate::narrow::Front::Ai, cx);
             self.check_helper(cx);
         }
         self.start_quiz(cx);
     }
 
     /// Why a quiz on `id` can't start now, if it can't.
-    fn no_quiz_on(&self, id: Option<DocId>, cx: &gpui::App) -> Option<String> {
+    pub(crate) fn no_quiz_on(&self, id: Option<DocId>, cx: &gpui::App) -> Option<String> {
         if self.chat.read(cx).busy() {
             return Some(format!("{}.", crate::app::commands::stop_first(cx)));
         }
@@ -196,10 +212,14 @@ impl Workspace {
         };
         let title = learning_skills_core::links::shown_title(&self.lib(cx).get(id).map(|d| d.title.text.clone()).unwrap_or_default());
         let title = if title.trim().is_empty() { "Untitled".to_string() } else { title };
+        // The field is for answers now, in every window.
+        if self.changed_elsewhere(cx) {
+            return;
+        }
+        self.settle_change(cx);
         let screen = self.on_screen(cx);
         self.stop_speaking(cx);
         self.quiz_ear.close();
-        self.dictated = None;
         let quiz = Quiz::new(uid, title, crate::settings::quiz_length().questions());
         if self.chat.update(cx, |c, cx| c.start_quiz(quiz, screen, cx)).is_err() {
             return;
@@ -234,6 +254,11 @@ impl Workspace {
             return false;
         }
         if self.quiz_ear.on {
+            let level = self.quiz_ear.rec.as_ref().and_then(|r| r.level());
+            if self.quiz_ear.utterance.is_some() {
+                self.quiz_pause(std::time::Instant::now(), level, cx);
+                return true;
+            }
             // You stopped talking: that's the answer.
             if self.quiz_ear.last_heard.is_some_and(|at| at.elapsed() >= ANSWER_PAUSE) {
                 let heard = self.take_agent_text(cx);
@@ -250,14 +275,48 @@ impl Workspace {
             cx.notify();
             return false;
         }
+        // Recorded in the composer: that's the answer, once it's sent. The
+        // ear would write over it.
+        if self.composer_mic_on(cx) || self.recorded_unsent(cx) {
+            return true;
+        }
         self.quiz_listen(cx);
         cx.notify();
         true
     }
 
+    /// With Whisper: you've been quiet long enough at `now`, the mic at
+    /// `level`. The mic stops, and Whisper's final is the answer; what's
+    /// heard so far, if none comes.
+    pub(crate) fn quiz_pause(&mut self, now: std::time::Instant, level: Option<f32>, cx: &mut gpui::Context<Self>) {
+        use crate::live_pause::{Decision, Pause};
+        let typed = self.agent_text(cx);
+        let ear = &mut self.quiz_ear;
+        let Some(u) = ear.utterance.as_mut() else { return };
+        if let Some(at) = ear.ending {
+            // Its last words are on their way.
+            if now.duration_since(at) >= crate::voice_commands::LAST_WORDS_WHISPER {
+                let heard = self.take_agent_text(cx);
+                self.quiz_heard(heard, cx);
+            }
+            return;
+        }
+        let from = *ear.from.get_or_insert(now);
+        // Not while an answer is being typed.
+        let silent = now.duration_since(from) >= SILENCE && u.silent(level) && typed.trim().is_empty();
+        if u.tick(now, level, Pause::Secs2) == Decision::Wait && !silent {
+            return;
+        }
+        ear.ending = Some(now);
+        if let Some(rec) = &ear.rec {
+            rec.stop();
+        }
+    }
+
     /// Open the mic for an answer.
     fn quiz_listen(&mut self, cx: &mut gpui::Context<Self>) {
         self.quiz_ear.on = true;
+        self.quiz_ear.opened += 1;
         self.quiz_ear.last_heard = None;
         // Tests: what it hears is given to `quiz_heard`.
         #[cfg(not(test))]
@@ -281,47 +340,63 @@ impl Workspace {
                 return;
             }
         };
+        self.quiz_ear.utterance = rec.is_whisper().then(Default::default);
         self.quiz_ear.rec = Some(rec);
+        let ear = self.quiz_ear.opened;
         cx.spawn(async move |this, cx| {
             while let Ok(t) = rx.recv().await {
-                let go = this
-                    .update(cx, |ws, cx| {
-                        if !ws.quiz_ear.on {
-                            return false;
-                        }
-                        if t.text.starts_with("(recognition error:") {
-                            if !t.is_final {
-                                return true;
-                            }
-                            let heard = ws.take_agent_text(cx);
-                            if !heard.trim().is_empty() {
-                                ws.quiz_heard(heard, cx);
-                            } else {
-                                ws.quiz_ear.close();
-                                ws.quiz_ear.silences += 1;
-                                if ws.quiz_ear.silences >= MAX_SILENCES {
-                                    ws.chat.update(cx, |c, cx| c.end_quiz("No answer heard, so the quiz ended", cx));
-                                }
-                            }
-                            cx.notify();
-                            return false;
-                        }
-                        if t.is_final {
-                            ws.quiz_heard(t.text.clone(), cx);
-                            return false;
-                        }
-                        ws.set_agent_text(&t.text, cx);
-                        ws.quiz_ear.last_heard = Some(std::time::Instant::now());
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
+                let go = this.update(cx, |ws, cx| ws.quiz_transcript(ear, t, cx)).unwrap_or(false);
                 if !go {
                     break;
                 }
             }
         })
         .detach();
+    }
+
+    /// What the ear opened as number `ear` heard; false once it's done with.
+    pub(crate) fn quiz_transcript(&mut self, ear: u64, t: learning_skills_speech::Transcript, cx: &mut gpui::Context<Self>) -> bool {
+        if !self.quiz_ear.on || self.quiz_ear.opened != ear {
+            return false;
+        }
+        let error = t.text.starts_with("(recognition error:");
+        if error && !t.is_final {
+            return true;
+        }
+        // No answer can be heard until he turns it on: not a silence.
+        if learning_skills_speech::is_dictation_off(&t.text) {
+            self.quiz_ear.close();
+            self.chat.update(cx, |c, cx| c.end_quiz("Quiz stopped", cx));
+            self.chat_notice(crate::chat_lines::QUIZ_DICTATION_OFF.into(), cx);
+            cx.notify();
+            return false;
+        }
+        // Whisper's end without words is a silence, too.
+        if error || (t.is_final && self.quiz_ear.utterance.is_some() && t.text.trim().is_empty()) {
+            let heard = self.take_agent_text(cx);
+            if !heard.trim().is_empty() {
+                self.quiz_heard(heard, cx);
+            } else {
+                self.quiz_ear.close();
+                self.quiz_ear.silences += 1;
+                if self.quiz_ear.silences >= MAX_SILENCES {
+                    self.chat.update(cx, |c, cx| c.end_quiz("No answer heard, so the quiz ended", cx));
+                }
+            }
+            cx.notify();
+            return false;
+        }
+        if t.is_final {
+            self.quiz_heard(t.text, cx);
+            return false;
+        }
+        self.set_agent_text(&t.text, cx);
+        self.quiz_ear.last_heard = Some(std::time::Instant::now());
+        if let Some(u) = &mut self.quiz_ear.utterance {
+            u.heard_words(std::time::Instant::now(), &t.text);
+        }
+        cx.notify();
+        true
     }
 
     /// An answer heard (or typed and sent in a quiz): a stop phrase ends
@@ -358,7 +433,7 @@ pub(crate) fn menu_item(
     cx: &mut gpui::Context<Workspace>,
 ) -> crate::design::menu::MenuItem {
     let off = locked(id) || ws.chat.read(cx).quiz.is_some();
-    crate::design::menu::MenuItem::new(elem, "Quiz Me Out Loud").icon("graduation-cap").disabled(off).on_click(cx.listener(move |ws, _, window, cx| {
+    crate::design::menu::MenuItem::new(elem, "Quiz Me Out Loud").icon("message-circle-question-mark").disabled(off).on_click(cx.listener(move |ws, _, window, cx| {
         close(ws, window, cx);
         ws.quiz_on(id, window, cx);
     }))

@@ -4,11 +4,10 @@
 //! blocks, study sessions, the change log) for every platform.
 
 use crate::agent_panel::Line;
-use crate::study::{StudyLog, StudySession};
 use learning_skills_core::{DocId, Library};
-use learning_skills_store::study as st;
 use rusqlite::{Connection, params};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -31,17 +30,24 @@ fn save_changes_cutting_in(conn: &Connection, lib: &mut Library, now: i64, after
     // Read just before the save's transaction opens, on the same one
     // connection, which nothing else writes in between.
     let before = crate::ai_lock::before_in(conn);
+    let writing = lib.dirty_ids();
     // The check reads `dirty_ids()`, while the store's `write_tree` also
     // writes a clean note with no saved card. Safe today: only the loader
     // and these checked saves make a note clean, so a clean note's links
     // are the stored ones, which the check never changes.
     let saved = unlink_new_unsafe(conn, lib, &lib.dirty_ids()).and_then(|()| {
         learning_skills_store::save_changes_then_in(conn, lib, now, |c| {
+            // First, so `after` (a duplicate's lock) reads them.
+            crate::ai_lock::mark_held_in_tx(c).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
             after(c)?;
             crate::ai_lock::cut_if_newly_locked_in(c, &before, &[])?;
             Ok(())
         })
     });
+    if saved.is_ok() {
+        crate::ai_lock::held_are_marked(conn);
+        note_saved(lib, &writing);
+    }
     crate::ai_lock::settle_after_save(saved.is_ok());
     saved
 }
@@ -407,7 +413,7 @@ pub fn sync_chats_at_start_in(conn: &Connection) -> Result<Option<usize>, String
 /// Meta keys of chats whose last turn is still open, by chat id; the
 /// value is who answers (as `Sending` names it), after `FIRST` if it's
 /// the chat's first turn.
-const OPEN_TURN: &str = "chat.open_turn.";
+pub(crate) const OPEN_TURN: &str = "chat.open_turn.";
 const FIRST: &str = "first:";
 
 thread_local! {
@@ -443,12 +449,48 @@ pub fn mark_open_turn(id: i64, provider: Option<&str>, first: bool) {
     }
 }
 
+/// `<this><chat id>` = the AI that last got the chat, by kind alone
+/// ("claude", "openrouter", "local", and for Ollama also whether it
+/// answered on this Mac, "ollama here", or not, "ollama away"): for the
+/// notice above the message field (`chat_lines`). This Mac's own: never
+/// synced. Anything else reads as not known.
+const LAST_AI: &str = "chat.last_ai.";
+
+pub(crate) fn chat_last_ai(id: i64) -> Option<String> {
+    read_meta(&format!("{LAST_AI}{id}"))
+}
+
+pub(crate) fn set_chat_last_ai(id: i64, ai: &str) {
+    write_meta(&format!("{LAST_AI}{id}"), ai);
+}
+
+pub(crate) fn forget_chat_last_ai(id: i64) {
+    let Ok(conn) = open() else { return };
+    let _ = conn.execute("DELETE FROM meta WHERE key = ?", [format!("{LAST_AI}{id}")]);
+}
+
+/// `LAST_AI` of the chats that are gone, deleted here or by a sync: a
+/// chat's number may go to another.
+pub(crate) fn forget_last_ai_of_deleted() {
+    let Ok(conn) = open() else { return };
+    let gone = |live: &str| {
+        let sql = format!("DELETE FROM meta WHERE substr(key, 1, ?1) = ?2 AND CAST(substr(key, ?1 + 1) AS INTEGER) NOT IN (SELECT id FROM chats{live})");
+        conn.execute(&sql, params![LAST_AI.len() as i64, LAST_AI])
+    };
+    // (`deleted` came with synced chats.)
+    let done = if chat_store::chats_synced(&conn) { gone(" WHERE deleted = 0") } else { gone("") };
+    if let Err(e) = done {
+        eprintln!("which AI had a deleted chat wasn't forgotten: {e}");
+    }
+}
+
 /// At launch, before any window: each chat whose last turn never ended
 /// (the app crashed or was killed while it answered; `mark_open_turn`)
 /// gets `chat::CUT_OFF` under what was saved of it, stored as the turn's
 /// end: said once, and the turn goes to the other devices as it stands.
 /// The reply's empty start, if no word came, becomes the line. How many.
 pub fn close_cut_turns() -> usize {
+    forget_last_ai_of_deleted();
     let Ok(conn) = open() else { return 0 };
     let open_turns: Vec<(String, String)> = conn
         .prepare("SELECT key, value FROM meta WHERE substr(key, 1, ?) = ?")
@@ -459,6 +501,7 @@ pub fn close_cut_turns() -> usize {
         let Some(id) = key.strip_prefix(OPEN_TURN).and_then(|s| s.parse::<i64>().ok()) else { continue };
         let title: Option<String> = conn.query_row("SELECT title FROM chats WHERE id = ?", [id], |r| r.get(0)).ok();
         let (mut lines, uids) = load_chat_with_uids(id);
+        let steps = load_step_notes(id, &lines, &uids);
         let Some(title) = title.filter(|_| !lines.is_empty()) else {
             mark_open_turn(id, None, false);
             continue;
@@ -472,7 +515,11 @@ pub fn close_cut_turns() -> usize {
         let asked = lines.iter().rposition(|l| matches!(l, Line::User(_))).unwrap_or(0);
         let providers: Vec<&str> = (0..lines.len()).map(|i| if i >= asked { provider } else { "claude" }).collect();
         match save_chat_lines(Some(id), &title, &lines, &uids, None, &providers) {
-            Ok(_) => {
+            Ok((_, uids)) => {
+                // Its steps open what they did: the turn's words changed.
+                if let Some(steps) = &steps {
+                    save_step_notes(id, &uids, steps);
+                }
                 mark_open_turn(id, None, false);
                 closed += 1;
             }
@@ -613,6 +660,30 @@ thread_local! {
     static SAVE_STATE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// While a sync round is under way: the notes saved here since it
+    /// began, as last saved.
+    static SAVED_SINCE: RefCell<Option<std::collections::HashMap<DocId, learning_skills_core::Document>>> = const { RefCell::new(None) };
+}
+
+/// Keep what's saved from now (a round begins), or stop and let it go.
+pub fn keep_saved(on: bool) {
+    SAVED_SINCE.with(|s| *s.borrow_mut() = on.then(Default::default));
+}
+
+/// What `keep_saved` kept so far.
+pub fn saved_since() -> std::collections::HashMap<DocId, learning_skills_core::Document> {
+    SAVED_SINCE.with(|s| s.borrow().clone().unwrap_or_default())
+}
+
+fn note_saved(lib: &Library, ids: &[DocId]) {
+    SAVED_SINCE.with(|s| {
+        if let Some(kept) = s.borrow_mut().as_mut() {
+            kept.extend(ids.iter().filter(|&&d| !lib.is_dirty(d)).filter_map(|&d| Some((d, lib.get(d)?.clone()))));
+        }
+    });
+}
+
 /// The failure his changes are waiting behind, if any.
 pub fn save_failure() -> Option<SaveFailure> {
     SAVE_FAILURE.with(|f| f.borrow().clone())
@@ -667,6 +738,7 @@ pub fn test_write_result() -> Result<(), SaveFailure> {
 pub fn saved_ok(lib: &Library) {
     if lib.is_clean() {
         set_failure(None);
+        crate::ai_journal::notes_saved();
     }
 }
 
@@ -729,6 +801,12 @@ pub fn save_note(lib: &mut Library, id: DocId) {
         }
     });
     if done {
+        // Its place isn't written here; its title is.
+        if let (false, Some(mut card), Some(doc)) = (lib.is_dirty(id), lib.saved_card(id).cloned(), lib.get(id)) {
+            card.title = doc.title.text.clone();
+            lib.set_saved_card(id, card);
+        }
+        note_saved(lib, &[id]);
         saved_ok(lib);
     }
 }
@@ -789,61 +867,69 @@ pub fn write_meta(key: &str, value: &str) {
     );
 }
 
-/// Load every study session and its items from disk. Returns an empty log
-/// if the tables are empty or unreadable; never fails outward.
-pub fn load_study() -> StudyLog {
-    match open() {
-        Ok(c) => st::load_study_in(&c),
-        Err(_) => StudyLog::default(),
+/// Titles dropped as the app quit, for the next launch to say: each
+/// note's slug and the words. On this Mac only, gone once they're said.
+pub(crate) const TITLES_DROPPED: &str = "titles.dropped";
+
+thread_local! {
+    /// The same, for an app that stays after all: the library may take no
+    /// save just then.
+    static TITLES_DROPPED_NOW: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn titles_dropped() -> Vec<(String, String)> {
+    read_meta(TITLES_DROPPED).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+}
+
+pub fn title_dropped(slug: String, msg: String) {
+    let mut all = titles_dropped();
+    all.push((slug.clone(), msg.clone()));
+    if let Ok(v) = serde_json::to_string(&all) {
+        write_meta(TITLES_DROPPED, &v);
     }
+    TITLES_DROPPED_NOW.with_borrow_mut(|now| now.push((slug, msg)));
 }
 
-// ---- live study sessions ----
-//
-// Times are Unix seconds (`now()`), as the imported rows; `paused_ms` is
-// milliseconds of whole seconds.
+pub fn take_titles_dropped() -> Vec<(String, String)> {
+    let mut all = titles_dropped();
+    if !all.is_empty()
+        && let Ok(c) = open()
+    {
+        let _ = c.execute("DELETE FROM meta WHERE key = ?", [TITLES_DROPPED]);
+    }
+    for one in TITLES_DROPPED_NOW.take() {
+        if !all.contains(&one) {
+            all.push(one);
+        }
+    }
+    all
+}
 
-/// Start a session; returns its id.
-pub fn start_session(name: &str, now: i64) -> rusqlite::Result<i64> {
-    st::start_session_in(&open()?, name, now)
-}
-/// Pause a running session (no-op if paused or ended).
-pub fn pause_session(id: i64, now: i64) -> rusqlite::Result<()> {
-    st::pause_session_in(&open()?, id, now)
-}
-/// Resume a paused session: the pause (now − paused_at) joins `paused_ms`.
-pub fn resume_session(id: i64, now: i64) -> rusqlite::Result<()> {
-    st::resume_session_in(&open()?, id, now)
-}
-/// End a session at `now` (a pause in progress counts up to then).
-pub fn end_session(id: i64, now: i64) -> rusqlite::Result<()> {
-    st::end_session_in(&open()?, id, now)
-}
-pub fn rename_session(id: i64, name: &str) -> rusqlite::Result<()> {
-    st::rename_session_in(&open()?, id, name)
-}
-/// Delete a session and its items.
-pub fn delete_session(id: i64) -> rusqlite::Result<()> {
-    st::delete_session_in(&mut open()?, id)
-}
-pub fn add_study_item(
-    session: i64,
-    ts: i64,
-    kind: &str,
-    key: &str,
-    label: &str,
-) -> rusqlite::Result<()> {
-    st::add_study_item_in(&open()?, session, ts, kind, key, label)
-}
-/// The session started in the app and not ended yet, if any (the latest,
-/// should there be more). Imported sessions are never picked: several came
-/// from the plugin without an end, and they're the plugin's record.
-pub fn open_session() -> Option<StudySession> {
-    open().ok().and_then(|c| st::open_session_in(&c).ok().flatten())
-}
-/// The `ts` of a session's last item.
-pub fn last_item_ts(session: i64) -> Option<i64> {
-    open().ok().and_then(|c| st::last_item_ts_in(&c, session).ok().flatten())
+/// Whether the library takes a save now: a row is added and removed in one
+/// step, which writes to the disk and leaves nothing. (Rolled back, it
+/// would never reach the disk, and a full one wouldn't be noticed.) `meta`
+/// doesn't sync. If it fails, it counts as any failed save; if somebody
+/// else is writing, it isn't waited for, and is no failure.
+pub fn takes_a_save() -> bool {
+    if test_failed_save() {
+        return false;
+    }
+    let mut done = false;
+    with_hot_conn(|c| {
+        let waits = c.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, u32>(0)).map_or(5000, u64::from);
+        let _ = c.busy_timeout(std::time::Duration::from_millis(200));
+        match c.execute_batch("BEGIN IMMEDIATE; INSERT OR REPLACE INTO meta(key, value) VALUES('quit.try', ''); DELETE FROM meta WHERE key = 'quit.try'; COMMIT;") {
+            Ok(()) => done = true,
+            Err(e) => {
+                let _ = c.execute_batch("ROLLBACK;");
+                if e.sqlite_error_code() != Some(rusqlite::ErrorCode::DatabaseBusy) {
+                    save_failed(&e.to_string());
+                }
+            }
+        }
+        let _ = c.busy_timeout(std::time::Duration::from_millis(waits));
+    });
+    done
 }
 
 // ---- saved agent chats ----
@@ -858,7 +944,9 @@ pub fn last_item_ts(session: i64) -> Option<i64> {
 
 /// A saved chat, as the sidebar lists it.
 pub use learning_skills_store::chat::ChatSummary;
+use crate::live_steps::{Opens, Step, Uid};
 use learning_skills_store::chat::{self as chat_store, ChatLine};
+use learning_skills_store::chat_steps::{self, StepNotes};
 
 /// Create the chat tables if they don't exist yet. Called from `open()`.
 fn chat_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -893,7 +981,7 @@ fn line_kind(l: &Line) -> (&'static str, &str) {
     }
 }
 
-fn line_from(kind: &str, text: String) -> Line {
+pub(crate) fn line_from(kind: &str, text: String) -> Line {
     match kind {
         "user" => Line::User(text),
         "assistant" => Line::Assistant(text),
@@ -952,6 +1040,12 @@ pub fn load_chat_with_uids(id: i64) -> (Vec<Line>, Vec<Option<String>>) {
         .unwrap_or_default()
 }
 
+/// Chat `id`'s lines on `conn`, to search them (`chat_search`). Empty if
+/// they can't be read.
+pub fn chat_lines_in(conn: &Connection, id: i64) -> Vec<Line> {
+    chat_store::load_chat_lines_in(conn, id).unwrap_or_default().into_iter().map(|(_, l)| line_from(&l.kind, l.text)).collect()
+}
+
 /// Save the chat open here (8a): by its lines' uids, `known[i]` for
 /// `lines[i]` (as loaded or last saved), so a line pulled from another
 /// device meanwhile is never overwritten or trimmed; uids past the end
@@ -978,6 +1072,125 @@ pub fn save_chat_lines(
     Ok((id, uids.into_iter().map(Some).collect()))
 }
 
+/// Keep what the steps of saved chat `id` open (`chat_steps`), right after
+/// `save_chat_lines` gave its lines' `uids`. Apart from the chat's own
+/// save: if this fails, the chat is kept all the same.
+pub fn save_step_notes(id: i64, uids: &[Option<String>], steps: &HashMap<usize, Step>) {
+    let mut open_these: Vec<StepNotes> = steps
+        .iter()
+        .filter_map(|(&line, s)| {
+            let own = |uids: &[Uid]| -> Vec<String> { uids.iter().map(|u| u.to_string()).collect() };
+            Some(match &s.opens {
+                Opens::Nothing => return None,
+                Opens::Note(uid) => StepNotes { line, found: false, notes: own(std::slice::from_ref(uid)) },
+                Opens::Found(uids) => StepNotes { line, found: true, notes: own(uids) },
+            })
+        })
+        .collect();
+    open_these.sort_by_key(|s| s.line);
+    if let Err(e) = open().and_then(|mut c| chat_steps::save_step_notes_in(&mut c, id, uids, &open_these)) {
+        eprintln!("save what the steps open: {e}");
+    }
+    let made: Vec<(usize, u64)> = steps.iter().filter_map(|(&line, s)| Some((line, s.journal?))).collect();
+    if !made.is_empty()
+        && crate::ai_journal::file_on()
+        && let Err(e) = save_step_entries(id, uids, &made)
+    {
+        eprintln!("save which changes the steps made: {e}");
+    }
+}
+
+/// Which of the AI's changes (`ai_journal`) each step made, into its Undo
+/// file, not the library (`ai_undo_file::save_steps_in`). By the lines as
+/// they're stored: another device's may stand between by now.
+fn save_step_entries(id: i64, uids: &[Option<String>], made: &[(usize, u64)]) -> Result<(), String> {
+    let conn = open().map_err(|e| e.to_string())?;
+    let lines = chat_store::load_chat_lines_in(&conn, id).map_err(|e| e.to_string())?;
+    let places = chat_steps::step_places_in(&conn, id, &lines).map_err(|e| e.to_string())?;
+    let at = |line: usize| match uids.get(line).and_then(|u| u.as_ref()) {
+        Some(uid) => lines.iter().position(|l| l.0.as_ref() == Some(uid)),
+        None => Some(line),
+    };
+    let made: Vec<(usize, u64)> = made.iter().filter_map(|&(line, entry)| Some((at(line)?, entry))).collect();
+    let mut file = crate::ai_undo_file::open_at(&crate::ai_undo_file::path())?;
+    crate::ai_undo_file::save_steps_in(&mut file, id, &places, &made)
+}
+
+/// The changes the steps of chat `id` made, by their line; none when
+/// they can't be read (what's kept stays: a save only adds to it).
+fn load_step_entries(id: i64, lines: &[(Option<String>, ChatLine)]) -> HashMap<usize, u64> {
+    let p = crate::ai_undo_file::path();
+    if !crate::ai_journal::file_on() || !p.exists() || !lines.iter().any(|l| l.1.text.starts_with(crate::live_steps::TOOL_PREFIX)) {
+        return HashMap::new();
+    }
+    let read = || {
+        let places = open().and_then(|c| chat_steps::step_places_in(&c, id, lines)).map_err(|e| e.to_string())?;
+        crate::ai_undo_file::steps_in(&crate::ai_undo_file::open_at(&p)?, id, &places)
+    };
+    read().inspect_err(|e| eprintln!("which changes the steps made couldn't be read: {e}")).unwrap_or_default()
+}
+
+/// The changes the steps of all kept chats made. A deleted chat has none,
+/// nor has a step that can't be surely told (`ai_undo_file::steps_in`).
+pub fn kept_step_entries() -> Result<std::collections::HashSet<u64>, String> {
+    let p = crate::ai_undo_file::path();
+    let mut out = std::collections::HashSet::new();
+    if !crate::ai_journal::file_on() || !p.exists() {
+        return Ok(out);
+    }
+    let file = crate::ai_undo_file::open_at(&p)?;
+    let with_steps = crate::ai_undo_file::chats_in(&file)?;
+    if with_steps.is_empty() {
+        return Ok(out);
+    }
+    let lib = open().map_err(|e| e.to_string())?;
+    for c in list_chats_in(&lib).map_err(|e| e.to_string())?.into_iter().filter(|c| with_steps.contains(&c.id)) {
+        let lines = chat_store::load_chat_lines_in(&lib, c.id).map_err(|e| e.to_string())?;
+        let places = chat_steps::step_places_in(&lib, c.id, &lines).map_err(|e| e.to_string())?;
+        out.extend(crate::ai_undo_file::steps_in(&file, c.id, &places)?.into_values());
+    }
+    Ok(out)
+}
+
+/// The steps of chat `id` that open something or made a change, by their place in `lines`
+/// (as `load_chat_with_uids` gave them). `None`: they couldn't be read,
+/// so what's kept must stay (`save_step_notes` would put these in place).
+pub fn load_step_notes(id: i64, lines: &[Line], uids: &[Option<String>]) -> Option<HashMap<usize, Step>> {
+    let with: Vec<(Option<String>, ChatLine)> = to_store(lines).into_iter().enumerate().map(|(i, l)| (uids.get(i).cloned().flatten(), l)).collect();
+    let kept = open().and_then(|c| chat_steps::step_notes_in(&c, id, &with)).inspect_err(|e| eprintln!("what the steps open couldn't be read: {e}")).ok()?;
+    let mut steps: HashMap<usize, Step> = kept
+        .into_iter()
+        .filter_map(|k| {
+            let tool = crate::live_steps::tool_of(lines.get(k.line)?)?;
+            let mut notes = k.notes.iter().map(|u| Uid::from(u.as_str()));
+            let opens = if k.found { Opens::Found(notes.collect()) } else { Opens::Note(notes.next()?) };
+            Some((k.line, Step::stored(tool, opens)))
+        })
+        .collect();
+    for (line, entry) in load_step_entries(id, &with) {
+        let Some(tool) = lines.get(line).and_then(crate::live_steps::tool_of) else { continue };
+        steps.entry(line).or_insert_with(|| Step::stored(tool, Opens::Nothing)).journal = Some(entry);
+    }
+    Some(steps)
+}
+
+/// The uids of the notes `ids` of `lib`, in their order, but for any not
+/// saved yet. By number and link name: a number alone could be another
+/// note's in the file by now.
+pub fn note_uids(lib: &Library, ids: &[DocId]) -> Vec<Uid> {
+    let mut out = Vec::new();
+    with_conn(|c| {
+        let Ok(mut q) = c.prepare_cached("SELECT uid FROM cards WHERE id = ?1 AND (slug = ?2 OR slug = '') AND uid != ''") else { return };
+        out = ids.iter().filter_map(|&id| q.query_row(params![id.0 as i64, lib.slug(id)?], |r| r.get::<_, String>(0)).ok()).map(Uid::from).collect();
+    });
+    out
+}
+
+/// Every note's number now, by its uid.
+pub fn notes_by_uid_in(conn: &Connection) -> rusqlite::Result<HashMap<String, DocId>> {
+    conn.prepare_cached("SELECT uid, id FROM cards WHERE uid != ''")?.query_map([], |r| Ok((r.get(0)?, DocId(r.get::<_, i64>(1)? as u64))))?.collect()
+}
+
 #[cfg(test)] // the app loads and saves with uids (`load_chat_with_uids`, `save_chat_lines`)
 /// Save a chat: a new one (`id` None) or over an existing one, its lines
 /// replaced, in one transaction; `updated` becomes now. Returns its id.
@@ -1000,7 +1213,9 @@ pub fn rename_chat(id: i64, title: &str) -> rusqlite::Result<()> {
 /// Delete a chat and its lines.
 pub fn delete_chat(id: i64) -> rusqlite::Result<()> {
     let mut conn = open()?;
-    delete_chat_in(&mut conn, id)
+    delete_chat_in(&mut conn, id)?;
+    forget_last_ai_of_deleted();
+    Ok(())
 }
 
 fn list_chats_in(conn: &Connection) -> rusqlite::Result<Vec<ChatSummary>> {
@@ -1282,14 +1497,31 @@ pub(crate) fn lock_path(db: &Path) -> PathBuf {
     db.with_file_name(name)
 }
 
-/// Called by the app and the MCP server at start: a shared lock on the
-/// database's lock file, held while the returned file lives, so two
-/// copies of the app can tell the other is there.
-pub fn hold_app_lock(db: &Path) -> Option<std::fs::File> {
+/// Why the library's lock couldn't be had.
+#[derive(Debug)]
+pub enum NoLock {
+    /// Someone has it: another copy of the app, or an AI tool call made
+    /// while the app was closed.
+    Held,
+    /// The lock file can't be made or locked here (a folder that can't be
+    /// written, a disk without locks).
+    Cant(std::io::Error),
+}
+
+/// The library's lock, for its one writer: the app while it runs, or the
+/// MCP server for one call. The system's own lock on the lock file, held
+/// while the returned file lives and gone with its process, however that
+/// ends. Alone: an app from before 1.0 has it shared, which keeps this out
+/// too.
+pub fn hold_app_lock(db: &Path) -> Result<std::fs::File, NoLock> {
     if let Some(dir) = db.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(db)).ok()?;
-    f.try_lock_shared().ok()?;
-    Some(f)
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(lock_path(db)).map_err(NoLock::Cant)?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(NoLock::Held),
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Interrupted => Err(NoLock::Held),
+        Err(std::fs::TryLockError::Error(e)) => Err(NoLock::Cant(e)),
+    }
 }

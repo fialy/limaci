@@ -3,13 +3,9 @@
 #
 #   scripts/release.sh               # build, bundle, sign ad-hoc, make the .dmg
 #   scripts/release.sh --notarize    # also notarize and staple (owner only)
-#   scripts/release.sh --owner-openrouter
-#                                    # the owner's own build, with OpenRouter:
-#                                    # ...-OWNER-openrouter.dmg, signed ad-hoc,
-#                                    # never notarized, never for testers
 #
-# Output: target/release-bundle/Robora.app and
-#         target/release-bundle/Robora-<version>-<build>.dmg
+# Output: target/release-bundle/Limaci.app and
+#         target/release-bundle/Limaci-<version>-<build>.dmg
 # (target/ is CARGO_TARGET_DIR when that's set).
 # It opens nothing.
 #
@@ -33,14 +29,19 @@
 
 set -euo pipefail
 
+# Left from building Limaci Test (test-copy.sh), it would make this app a
+# test copy.
+unset LIMACI_TEST_COPY
+
 # The binary's file name (cargo's), which the bundle runs.
 APP_NAME="learning-skills-app"
-# The name people see: the .app, the Dock, the .dmg (robora-rename.md).
-DISPLAY_NAME="Robora"
-# The app's ID (owner, 2026-12-24); it may change once more before the
-# first public build (docs/parked/tasks/bundle-id.md).
-BUNDLE_ID="io.github.fialy.robora"
-MIN_MACOS="12.0"
+# The name people see: the .app, the Dock, the .dmg (owner, 2026-12-28).
+DISPLAY_NAME="Limaci"
+# The app's ID (owner, 2026-12-29), for good.
+BUNDLE_ID="com.limaci.mac"
+# 13: the speech part (crates/speech/build.rs) is built for it.
+# 13.3: whisper.cpp uses the Accelerate functions that came with it.
+MIN_MACOS="13.3"
 
 # The [package] version in Cargo.toml at $1.
 version_from_cargo() {
@@ -91,7 +92,7 @@ write_info_plist() {
   <string>$DISPLAY_NAME uses your local network to sync with your iPhone.</string>
   <key>NSBonjourServices</key>
   <array><string>_lskills._tcp</string></array>
-  <!-- A pack page's "Open in Robora": robora://pack/<id> (crates/packs/src/link.rs). -->
+  <!-- A pack page's "Open in Limaci": robora://pack/<id> (crates/packs/src/link.rs). -->
   <key>CFBundleURLTypes</key>
   <array><dict>
     <key>CFBundleURLName</key><string>$BUNDLE_ID</string>
@@ -180,52 +181,93 @@ sign() {
   fi
 }
 
+# The compilers write the paths of the source files into the program, for its
+# crash reports. Without the builder's home folder, and so their name.
+hide_home() {
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=~"
+  export CFLAGS="${CFLAGS:+$CFLAGS }-ffile-prefix-map=$HOME=~"
+  export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffile-prefix-map=$HOME=~"
+}
+
+# Where cargo builds the release, for the target folder $1: not in the home
+# folder, as the Metal compiler writes its whole path into the shaders. Only
+# a folder of this user's own.
+build_dir() {
+  case "$1/" in "$HOME"/*) ;; *) echo "$1"; return ;; esac
+  local dir="${LIMACI_BUILD_DIR:-/private/tmp/limaci-release}"
+  mkdir -m 700 "$dir" 2>/dev/null || true
+  if [[ ! -d "$dir" || -L "$dir" || ! -O "$dir" ]]; then
+    echo "release: $dir can't be used to build in" >&2
+    return 1
+  fi
+  echo "$dir"
+}
+
+# Stops when a C library that cargo built in $1 is for a newer macOS than
+# MIN_MACOS: made for this Mac's own, whisper.cpp needs what older ones
+# don't have, and the app wouldn't even start there.
+check_min_macos() {
+  local lib v all bad="" n=0
+  while IFS= read -r -d '' lib; do
+    all="$(set -o pipefail; otool -l "$lib" | awk '$1 == "minos" { print $2 }' | sort -u)" && [[ -n "$all" ]] || bad+="$lib (can't tell) "
+    n=$((n + 1))
+    for v in $all; do
+      if [[ "$(printf '%s\n%s\n' "$v" "$MIN_MACOS" | sort -V | tail -1)" != "$MIN_MACOS" ]]; then
+        bad+="$lib ($v) "
+      fi
+    done
+  done < <(find "$1/release/build" -name '*.a' -print0)
+  if [[ "$n" == 0 ]]; then
+    echo "release: no C libraries in $1/release/build to look at" >&2
+    return 1
+  fi
+  if [[ -n "$bad" ]]; then
+    echo "release: built for a newer macOS than $MIN_MACOS (remove $1/release and build again): $bad" >&2
+    return 1
+  fi
+}
+
+# Stops when a file in the .app at $1 still has the home folder's path.
+check_no_home() {
+  local found rc=0
+  found="$(LC_ALL=C grep -rlaF -- "$HOME" "$1")" || rc=$?
+  # (1: looked, and found nothing. Anything else isn't a yes.)
+  if [[ "$rc" != 1 ]]; then
+    echo "release: your home folder's path is in the app, or it couldn't be looked through: $found" >&2
+    return 1
+  fi
+}
+
+# Stops when the .dmg at $1 is too big for where the website is kept:
+# 25 MiB a file (Cloudflare Pages).
+check_size() {
+  if (( $(stat -f %z "$1") >= 25 * 1024 * 1024 )); then
+    echo "release: $1 is 25 MiB or more, too big for the website" >&2
+    return 1
+  fi
+}
+
 # The .dmg at $2 for the .app at $1, its volume named $3: the app and a
 # link to /Applications to drag it onto. Its staging folder goes, also
-# when hdiutil fails.
+# when hdiutil fails. LZMA (macOS 10.15 and later): a third smaller.
 make_dmg() {
   local stage rc=0
   stage="$(mktemp -d)"
   cp -R "$1" "$stage/" && ln -s /Applications "$stage/Applications" &&
-    hdiutil create -quiet -volname "$3" -srcfolder "$stage" -ov -format UDZO "$2" || rc=$?
+    hdiutil create -quiet -volname "$3" -srcfolder "$stage" -ov -format ULMO "$2" || rc=$?
   rm -rf "$stage"
   return "$rc"
 }
 
-# The owner's own features (`openrouter`: his key, his account) are never
-# in a release: not on by default in Cargo.toml at $1.
-check_no_owner_features() {
-  if awk '/^\[features\]/ { f = 1; next } /^\[/ { f = 0 } f && /^default[[:space:]]*=/' "$1" | grep -q openrouter; then
-    echo "release: the openrouter feature is for the owner's own build only; it can't be in a release" >&2
-    return 1
-  fi
-}
-
-# The options: sets `notarize` and `owner` (1 or 0), or refuses them.
-# The owner's build is never notarized nor signed for others: nothing of
-# it can go to testers.
+# The options: sets `notarize` (1 or 0), or refuses them.
 parse_args() {
   notarize=0
-  owner=0
   for arg in "$@"; do
     case "$arg" in
       --notarize) notarize=1 ;;
-      --owner-openrouter) owner=1 ;;
-      *) echo "usage: scripts/release.sh [--notarize | --owner-openrouter]" >&2; return 2 ;;
+      *) echo "usage: scripts/release.sh [--notarize]" >&2; return 2 ;;
     esac
   done
-  if [[ "$owner" == 1 && "$notarize" == 1 ]]; then
-    echo "release: --owner-openrouter is the owner's own build; it's never notarized" >&2
-    return 1
-  fi
-  # His own build may carry his Apple Development certificate (one identity
-  # from build to build, so his Keychain items stop asking; keychain-prompt.md),
-  # never one that signs for others.
-  if [[ "$owner" == 1 && -n "${LSKILLS_SIGN_IDENTITY:-}" \
-        && "$LSKILLS_SIGN_IDENTITY" != "Apple Development: "* ]]; then
-    echo "release: --owner-openrouter is signed ad-hoc or with an Apple Development identity only" >&2
-    return 1
-  fi
 }
 
 # Where cargo builds, for the repository at $1.
@@ -233,20 +275,27 @@ target_dir() {
   echo "${CARGO_TARGET_DIR:-$1/target}"
 }
 
-# And not in the binary at $1, however it got there.
-check_binary_has_no_owner_features() {
-  if LC_ALL=C grep -q "openrouter.ai" "$1"; then
-    echo "release: this build has OpenRouter in it (the owner's own build); it can't be released" >&2
+# While a Mac still uses the old ID, no build is made from this tree by
+# mistake. The public build sets LIMACI_NEW_ID=yes. The public copy of the
+# code has no such Mac: there, nothing stops. It's known as build.rs knows
+# it, by the server's crate missing from the repository at $1.
+new_id_only_when_asked() {
+  [[ -f "$1/crates/server/Cargo.toml" ]] || return 0
+  if [[ "${LIMACI_NEW_ID:-}" != "yes" ]]; then
+    echo "release: stopped, nothing was built. This tree has the new app ID (com.limaci.mac)." >&2
+    echo "The Mac that still uses the old ID gets its update from the branch last-with-todays-ids." >&2
+    echo "For the public build only: set LIMACI_NEW_ID=yes." >&2
     return 1
   fi
 }
 
 main() {
-  local notarize owner
+  new_id_only_when_asked "$(dirname "${BASH_SOURCE[0]}")/.." || return 1
+  local notarize
   parse_args "$@" || exit $?
   check_apple_settings "$notarize"
 
-  local root target out version build app dmg ent
+  local root target built out version build app dmg ent
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
   check_feedback_address "$notarize" "$root/src/feedback.rs"
 
@@ -258,28 +307,26 @@ main() {
   dmg="$out/$DISPLAY_NAME-$version-$build.dmg"
   echo "release: $DISPLAY_NAME $version ($build)"
 
-  check_no_owner_features "$root/Cargo.toml"
-  if [[ "$owner" == 1 ]]; then
-    dmg="$out/$DISPLAY_NAME-$version-$build-OWNER-openrouter.dmg"
-    echo "release: the owner's own build, with OpenRouter: not for testers"
-    (cd "$root" && cargo build --release --bin "$APP_NAME" --features openrouter)
-  else
-    (cd "$root" && cargo build --release --bin "$APP_NAME")
-    check_binary_has_no_owner_features "$target/release/$APP_NAME"
-  fi
+  hide_home
+  export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
+  built="$(build_dir "$target")"
+  (cd "$root" && CARGO_TARGET_DIR="$built" cargo build --release --bin "$APP_NAME")
+  check_min_macos "$built"
 
   rm -rf "$app" "$dmg"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-  cp "$target/release/$APP_NAME" "$app/Contents/MacOS/$APP_NAME"
+  cp "$built/release/$APP_NAME" "$app/Contents/MacOS/$APP_NAME"
   write_info_plist "$app/Contents/Info.plist" "$version" "$build"
   put_icon "$root" "$app"
   write_notices "$root/scripts/notices.py" "$app"
   ent="$out/app.entitlements"
   write_entitlements "$ent"
+  check_no_home "$app"
   sign "$app" "$ent"
   codesign --verify --strict "$app"
 
   make_dmg "$app" "$dmg" "$DISPLAY_NAME"
+  check_size "$dmg"
   if [[ -n "${LSKILLS_SIGN_IDENTITY:-}" ]]; then
     sign "$dmg" ""
   fi

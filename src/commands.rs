@@ -11,6 +11,9 @@ use super::*;
 use learning_skills_core::ai_access::Effect;
 use serde_json::{Value, json};
 
+/// In the answers to the AI's `note.new`.
+pub(crate) const UNTITLED: &str = "It gets a title from the first words you write in it by its id; or name it with run_command note.rename.";
+
 /// Who runs a command: the user (a key, a menu, a click) or the AI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum By {
@@ -86,10 +89,10 @@ const fn cmd(id: &'static str, title: &'static str, effect: Effect, ai: bool) ->
 /// as a tool come in the next step.
 pub static COMMANDS: &[Command] = &[
     cmd("note.new", "New note", Effect::Edit, true),
+    cmd("note.new_child", "New note under this one", Effect::Edit, false),
     cmd("recording.toggle", "Start or stop recording", Effect::Edit, false),
     cmd("panel.sidebar", "Show or hide the sidebar", Effect::Navigate, true),
     cmd("panel.subtree", "Show or hide the notes under this one", Effect::Navigate, true),
-    cmd("panel.study", "Show or hide the Study list", Effect::Navigate, true),
     cmd("panel.agent", "Show or hide the AI panel", Effect::Navigate, true),
     cmd("focus.note", "Go back to the note", Effect::Navigate, false),
     cmd("focus.agent", "Go to the AI panel's field, or close it from there", Effect::Navigate, false),
@@ -107,7 +110,7 @@ pub static COMMANDS: &[Command] = &[
     cmd("ai.ask_about", "Ask the AI about this note, or the selection", Effect::Navigate, false),
     cmd("note.move_picker", "Move this note to\u{2026}", Effect::Navigate, false),
     cmd("note.delete", "Delete this note (asks first)", Effect::Edit, false),
-    cmd("study.session", "Start, pause or resume a study session", Effect::Edit, false),
+    cmd("note.print", "Print this note", Effect::Navigate, false),
     cmd("live.toggle", "Start or stop Live (the microphone)", Effect::Edit, false),
     cmd("ai.provider", "Switch between Claude Code and Ollama", Effect::Edit, false),
     cmd("editor.vim", "Turn Vim keys on or off", Effect::Edit, false),
@@ -209,6 +212,7 @@ pub static COMMANDS: &[Command] = &[
     cmd("app.settings", "Settings", Effect::Navigate, false),
     cmd("app.about", "About", Effect::Navigate, false),
     cmd("app.shortcuts", "Keyboard shortcuts", Effect::Navigate, false),
+    cmd("app.help", "Help", Effect::Navigate, false),
     cmd("app.feedback", "Send feedback", Effect::Navigate, false),
     // The AI can't undo its own actions: you do, from the panel and the
     // activity list (step 5); ⌘Z in the note undoes its edit there too.
@@ -354,10 +358,9 @@ macro_rules! shortcut {
 /// first key (⌃Tab before ⌘⇧]).
 static SHORTCUTS: &[Shortcut] = &[
     shortcut!(NewDoc, "note.new", ["cmd-n"]),
+    shortcut!(NewNoteUnder, "note.new_child", ["cmd-alt-n"]),
     shortcut!(ToggleSidebar, "panel.sidebar", ["cmd-shift-l"]),
     shortcut!(ToggleSubtree, "panel.subtree", ["cmd-shift-r"]),
-    shortcut!(ToggleStudy, "panel.study", ["cmd-\\"]),
-    shortcut!(ToggleStudySession, "study.session", ["cmd-shift-s"]),
     // ⌘J is "Go to AI Panel" (focus-keys.md): to its field first. The
     // View menu's Show / Hide only shows or hides it.
     shortcut!(ToggleAgent, "panel.agent", []),
@@ -396,12 +399,13 @@ static SHORTCUTS: &[Shortcut] = &[
     shortcut!(crate::settings_overlay::OpenSettings, "app.settings", []),
     shortcut!(crate::About, "app.about", []),
     shortcut!(crate::settings_overlay::OpenShortcuts, "app.shortcuts", []),
+    shortcut!(crate::settings_overlay::OpenHelp, "app.help", []),
     shortcut!(crate::SendFeedback, "app.feedback", []),
     shortcut!(UndoAiAction, "ai.undo", []),
-    // ⌘., the Mac's "stop", everywhere; Esc too where nothing else wants
-    // it (`workspace_keys`, `stop_ai_on_escape`).
+    // ⌘., the Mac's "stop", everywhere; Esc too in the AI panel
+    // (`workspace_keys`, `stop_ai_on_escape`).
     shortcut!(StopAi, "ai.stop", ["cmd-."]),
-    // No keys yet: proposed to the owner.
+    // ⌘N while the AI panel has the keys (`workspace_keys`).
     shortcut!(NewChat, "chat.new", []),
     shortcut!(ChatHistory, "chat.history", []),
     shortcut!(crate::trash_panel::OpenDeletedNotes, "trash.open", []),
@@ -426,15 +430,16 @@ static SHORTCUTS: &[Shortcut] = &[
     shortcut!(AskAboutNote, "ai.ask_about", []),
     shortcut!(MoveNoteTo, "note.move_picker", []),
     shortcut!(DeleteNote, "note.delete", []),
+    shortcut!(PrintNote, "note.print", ["cmd-p"]),
     // Through the note tree (tree-moves.md): free in the app and in
     // macOS's default shortcuts (Mission Control and Spaces are ⌃ alone).
     shortcut!(TreeParent, "tree.parent", ["cmd-alt-up", "ctrl-cmd-up"]),
     shortcut!(TreeChild, "tree.child", ["cmd-alt-down", "ctrl-cmd-down"]),
     shortcut!(TreePrevious, "tree.previous", ["cmd-alt-left", "ctrl-cmd-left"]),
     shortcut!(TreeNext, "tree.next", ["cmd-alt-right", "ctrl-cmd-right"]),
-    // Start or Stop Recording. ⌃⌘R: free in the app and in Vim (⌃R alone
-    // is Vim's redo), not a macOS key.
-    shortcut!(crate::recording::ToggleRecording, "recording.toggle", ["ctrl-cmd-r"]),
+    // Start or Stop Recording. ⌘R, and its older ⌃⌘R: free in the app and
+    // in Vim (⌃R alone is Vim's redo), not macOS keys.
+    shortcut!(crate::recording::ToggleRecording, "recording.toggle", ["cmd-r", "ctrl-cmd-r"]),
 ];
 
 /// A shortcut whose key is a symbol (`[`, `]`, `\\`, `.`): it's loaded
@@ -477,8 +482,8 @@ pub(crate) fn workspace_keys(cx: &App) -> Vec<KeyBinding> {
     // (the editor passes it on in Vim's Normal mode or with nothing to
     // close; a field's own Esc comes first).
     keys.push(KeyBinding::new("escape", StopAiOnEscape, Some("Workspace")));
-    // The key that was Back says where Back went (`moved_keys`).
-    keys.push(KeyBinding::new("cmd-o", BackKeyMoved, Some("Workspace")));
+    // Deeper than the window's ⌘N (a new note), so it wins in the panel.
+    keys.push(KeyBinding::new("cmd-n", NewChat, Some(focus_keys::AI_PANEL)));
     keys
 }
 
@@ -488,11 +493,11 @@ pub fn for_action(a: &dyn Action) -> Option<(&'static str, Value)> {
     Some((s.id, s.n.map_or(Value::Null, |n| json!({ "n": n }))))
 }
 
-/// A note argument's id: as `mcp::plan` found it (it checked the note
-/// is there and not locked, before anything ran).
-fn note_arg(lib: &Library, args: &Value) -> Option<DocId> {
-    let s = args["note"].as_str()?;
-    s.parse::<u64>().ok().map(DocId).filter(|&id| lib.contains(id)).or_else(|| lib.id_for_slug(s))
+/// A note argument's id (`key`), looked up as `mcp::plan` did (it checked
+/// the note is there and not locked, before anything ran): the same note.
+pub(crate) fn note_arg(lib: &Library, args: &Value, key: &str) -> Result<DocId, String> {
+    let access = crate::ai_lock::access()?;
+    crate::mcp::note_named(lib, &access, "note", args[key].as_str().ok_or("no such note")?)
 }
 
 fn block_arg(v: &Value) -> Option<learning_skills_core::BlockId> {
@@ -503,7 +508,7 @@ impl Workspace {
     /// Rename or move a note (`mcp::plan` found it, and the new parent,
     /// visible and not hands-off), then save it as any structural change.
     fn change_tree(&mut self, id: &str, args: &Value, cx: &mut Context<Self>) -> Result<String, String> {
-        let note = note_arg(self.lib(cx), args).ok_or("no such note")?;
+        let note = note_arg(self.lib(cx), args, "note")?;
         self.save_current(cx);
         let said = if id == "note.rename" {
             let title: String = args["title"].as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
@@ -512,6 +517,7 @@ impl Workspace {
             }
             self.shared.update(cx, |sh, cx| {
                 cx.notify();
+                sh.library.title_given(note);
                 sh.library.set_title(note, title.clone());
             });
             if self.current == Some(note)
@@ -521,10 +527,7 @@ impl Workspace {
             }
             format!("Renamed it \u{201C}{title}\u{201D}.")
         } else {
-            let parent = match args["parent"].as_str() {
-                Some(s) => Some(s.parse::<u64>().ok().map(DocId).filter(|&p| self.lib(cx).contains(p)).or_else(|| self.lib(cx).id_for_slug(s)).ok_or("no such note")?),
-                None => None,
-            };
+            let parent = args["parent"].is_string().then(|| note_arg(self.lib(cx), args, "parent")).transpose()?;
             let access = crate::ai_lock::access()?;
             let shown = args["index"].as_u64().map(|n| n as usize);
             let moved = self.shared.update(cx, |sh, cx| {
@@ -547,7 +550,7 @@ impl Workspace {
 
     /// Open a note, show it in the sidebar, or show you blocks of it.
     fn go_and_show(&mut self, id: &str, args: &Value, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
-        let note = note_arg(self.lib(cx), args).ok_or("no such note")?;
+        let note = note_arg(self.lib(cx), args, "note")?;
         let title = learning_skills_core::links::shown_title(&self.lib(cx).get(note).map(|d| d.title.text.clone()).unwrap_or_default());
         match id {
             "note.open" if args["where"] == "new_tab" => {
@@ -592,10 +595,7 @@ impl Workspace {
     /// stays as it is.
     pub(crate) fn reveal_in_sidebar(&mut self, id: DocId, cx: &mut Context<Self>) {
         use crate::sidebar::SidebarTab;
-        if !self.sidebar_open {
-            self.sidebar_open = true;
-            persistence::write_meta("sidebar.open", "1");
-        }
+        self.show_sidebar(cx);
         if self.sidebar_tab != SidebarTab::Notes {
             self.set_sidebar_tab(SidebarTab::Notes, cx);
         }
@@ -613,8 +613,9 @@ impl Workspace {
             self.persist_collapsed(cx);
         }
         self.sidebar_highlight = Some(id);
-        if let Some(i) = crate::sidebar::flat_rows(self, cx).iter().position(|r| r.0 == id) {
-            self.sidebar_list_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        let rows = crate::sidebar::flat_rows(self, cx);
+        if let Some(i) = rows.iter().position(|r| r.0 == id) {
+            self.reveal_tree_row(&rows, i);
         }
         cx.notify();
     }
@@ -626,15 +627,36 @@ impl Workspace {
             return Err("no note is open; nothing was changed".into());
         }
         let access = crate::ai_lock::access()?;
-        let blocks = crate::mcp::ai_blocks(self.lib(cx), &access, self.current, args["markdown"].as_str().unwrap_or_default())?;
+        let md = args["markdown"].as_str().unwrap_or_default();
+        // A code block takes only the words: a link put back there would
+        // lose its brackets, and the AI could read what it hid.
+        let core = &self.editor.read(cx).core;
+        let in_code = core.sel.is_some_and(|s| {
+            [s.anchor.block, s.caret.block].iter().any(|&b| core.doc.blocks.iter().any(|d| d.id == b && matches!(d.kind, learning_skills_core::BlockKind::Code { .. })))
+        });
+        if in_code && id != "edit.add_after" && md.contains("[[link not shown ") {
+            return Err("a [[link not shown N]] can't go in a code block; nothing was changed".into());
+        }
+        if id == "edit.replace_selection" && self.editor.read(cx).holds_unfinished() {
+            return Err(crate::mcp::RECORDING_STAYS.into());
+        }
+        let blocks = crate::mcp::ai_blocks(self.lib(cx), &access, self.current, md)?;
+        if !md.trim().is_empty() && crate::mcp::no_text(&blocks) {
+            return Err(crate::mcp::NOTHING_IN_IT.into());
+        }
         let after = args["block"].as_str().and_then(|s| s.parse::<u64>().ok()).map(learning_skills_core::BlockId);
+        // His own typing first; the AI's words aren't typing.
+        self.save_current(cx);
         self.editor.update(cx, |ed, cx| ed.edit_as_step(cx, |core| match (id, after) {
             ("edit.insert_at_cursor", _) => core.insert_at_cursor(blocks),
             ("edit.replace_selection", _) => core.replace_selection(blocks),
             (_, Some(b)) => core.add_after(b, blocks),
             _ => Err("block required".into()),
         }))?;
-        self.save_current(cx);
+        self.save_editor(cx);
+        if let Some(cur) = self.current {
+            self.ai_wrote(cur, cx);
+        }
         Ok(match id {
             "edit.insert_at_cursor" => "Inserted at the cursor.".into(),
             "edit.replace_selection" => "Replaced the selection.".into(),
@@ -663,20 +685,16 @@ impl Workspace {
         }
         let access = crate::ai_lock::access()?;
         let blocks = crate::mcp::reply_blocks(self.lib(cx), &access, self.current, &md);
-        let mut at_end = false;
-        self.editor.update(cx, |ed, cx| {
-            ed.edit_as_step(cx, |core| {
-                at_end = core.insert_at_cursor_or_end(blocks)?;
-                Ok(())
-            })
-        })?;
-        self.save_current(cx);
-        Ok(if at_end { AT_END } else { "Inserted at the cursor." }.into())
+        self.insert_from_reply(blocks, cx)
     }
 
     /// A gpui action from a key, a menu or a click: its command, run as
     /// the user.
     pub(crate) fn run_action(&mut self, a: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
+        // Nothing happens out of sight, behind the welcome screen.
+        if self.packs.welcome.is_some() && !(a.as_any().is::<crate::app::CloseWindow>() || a.as_any().is::<crate::app::NewWindow>()) {
+            return;
+        }
         if let Some((id, args)) = for_action(a)
             && let Err(e) = self.run_command(id, &args, By::User, window, cx)
         {
@@ -692,15 +710,19 @@ impl Workspace {
             // The AI's new note takes no focus: your caret stays.
             "note.new" if by == By::Ai => {
                 let id = self.make_doc(None, cx);
-                return Ok(format!("Made a new, empty note (id {}, slug {}); it's open, untitled. For a note with a title, use create_note instead.", id.0, self.lib(cx).slug(id).unwrap_or_default()));
+                return Ok(format!("Made a new, empty note (id {}, slug {}); it's open, untitled. {UNTITLED} For a note with a title, use create_note instead.", id.0, self.lib(cx).slug(id).unwrap_or_default()));
             }
             "note.new" => {
                 self.create_doc(None, window, cx);
             }
+            "note.new_child" => {
+                if self.current.is_some() {
+                    self.new_child_of_open(cx);
+                }
+            }
             "recording.toggle" => self.toggle_recording(window, cx),
             "panel.sidebar" => self.toggle_sidebar(window, cx),
             "panel.subtree" => self.toggle_subtree(window, cx),
-            "panel.study" => self.toggle_study(window, cx),
             "panel.agent" => self.toggle_agent(window, cx),
             "focus.agent" => self.agent_key(window, cx),
             "focus.note" => self.keys_to_note(window, cx),
@@ -720,6 +742,7 @@ impl Workspace {
                     _ => {}
                 }
             }
+            "note.print" => self.print_note(window, cx),
             "sidebar.reveal_open" | "pane.open_right" | "ai.ask_about" | "note.move_picker" | "note.delete" => {
                 let Some(id) = self.current else { return Err("no note is open".into()) };
                 match c.id {
@@ -736,7 +759,6 @@ impl Workspace {
                     _ => self.delete_doc(id, window, cx),
                 }
             }
-            "study.session" => self.toggle_session(window, cx),
             "live.toggle" => self.toggle_live(window, cx),
             "ai.provider" => self.toggle_provider(cx),
             "editor.vim" => {
@@ -763,7 +785,12 @@ impl Workspace {
             "tree.child" => self.tree_move(tree_moves::Move::Child, window, cx),
             "tree.next" => self.tree_move(tree_moves::Move::Next, window, cx),
             "tree.previous" => self.tree_move(tree_moves::Move::Previous, window, cx),
-            "tab.new" => self.new_tab(window, cx),
+            "tab.new" => {
+                self.open_new_tab(self.panes.focused, window, cx);
+                if by == By::Ai {
+                    return Ok("Opened an empty new tab. It has no note until something is typed in it; use create_note to make one.".into());
+                }
+            }
             "tab.close" => match crate::tabs::close_key(self.tabs.len()) {
                 crate::tabs::CloseKey::Tab => {
                     let i = self.tabs.active();
@@ -804,9 +831,10 @@ impl Workspace {
             "window.new" => self.open_in_new_window(None, window, cx),
             "packs.find" => self.open_find_packs(window, cx),
             "window.close" => self.close_window(window, cx),
-            "app.settings" => crate::settings_overlay::open_settings(self, None, window, cx),
-            "app.about" => crate::settings_overlay::open_settings(self, Some(crate::settings_overlay::Section::About), window, cx),
-            "app.shortcuts" => crate::settings_overlay::open_settings(self, Some(crate::settings_overlay::Section::Shortcuts), window, cx),
+            "app.settings" => self.show_settings(None, window, cx),
+            "app.about" => self.show_settings(Some(crate::settings_overlay::Section::About), window, cx),
+            "app.shortcuts" => self.show_settings(Some(crate::settings_overlay::Section::Shortcuts), window, cx),
+            "app.help" => self.show_settings(Some(crate::settings_overlay::Section::Help), window, cx),
             "app.feedback" => crate::feedback::send_feedback(window, cx),
             "chat.new" => {
                 if self.chat.read(cx).busy() {

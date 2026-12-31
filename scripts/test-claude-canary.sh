@@ -18,6 +18,8 @@ cat >"$T/claude" <<'FAKE'
 #!/bin/sh
 [ "$1" = --version ] && { echo "9.9.9 (Claude Code)"; exit 0; }
 [ -n "${CLAUDECODE:-}" ] && { echo "CLAUDECODE reached the run" >&2; exit 9; }
+# The prompt comes on stdin.
+grep -q "automated check" || { echo "no prompt" >&2; exit 8; }
 server=connected; result=false; tool=false; call=1
 answer=1; end=1
 case "$CANARY_FAKE" in
@@ -41,7 +43,7 @@ cat >"$T/app" <<STUB
 #!/bin/sh
 [ -n "\${STUB_REFUSE:-}" ] && { echo "refused" >&2; exit 2; }
 [ "\$1" = --print-claude-args ] || exit 3
-printf '%s\n' -u CLAUDECODE "$T/claude" -p "\$2"
+printf '%s\n' -u CLAUDECODE "$T/claude" -p
 STUB
 chmod +x "$T/app"
 

@@ -284,7 +284,7 @@ fn one_recording_at_a_time(cx: &mut TestAppContext) {
     crate::recording::tests::start(&ws, B, cx);
     assert!(runs(&ws, cx));
     let before = blocks(&ws, n, cx);
-    let refused = ws.update(cx, |ws, cx| ws.record_under(n, Some(LINK), None, cx));
+    let refused = ws.update(cx, |ws, cx| ws.record_under(n, Some(LINK), 0, &[], cx));
     assert!(refused.is_err());
     assert_eq!(blocks(&ws, n, cx), before, "nothing added");
     record(w, cx);
@@ -327,7 +327,7 @@ fn another_link_finishes_the_recording(cx: &mut TestAppContext) {
     close(w, cx);
 }
 
-/// ⌃⌘R with the video window in front, as the strip's button.
+/// ⌘R and ⌃⌘R with the video window in front, as the strip's button.
 #[gpui::test]
 fn the_record_key_works_in_it(cx: &mut TestAppContext) {
     let _g = fresh("key");
@@ -335,13 +335,15 @@ fn the_record_key_works_in_it(cx: &mut TestAppContext) {
     let n = note(&ws, "SYNC TEST video", cx);
     let w = clicked(n, cx);
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
-    vcx.simulate_keystrokes("ctrl-cmd-r");
-    pass(300, &mut vcx);
-    assert!(runs(&ws, &mut vcx));
-    vcx.dispatch_action(ToggleRecording);
-    pass(300, &mut vcx);
-    assert!(!runs(&ws, &mut vcx));
-    assert_eq!(blocks(&ws, n, &mut vcx)[1].1, Some(true));
+    for (start, takes) in [("ctrl-cmd-r", 1), ("cmd-r", 2)] {
+        vcx.simulate_keystrokes(start);
+        pass(300, &mut vcx);
+        assert!(runs(&ws, &mut vcx), "{start}");
+        vcx.dispatch_action(ToggleRecording);
+        pass(300, &mut vcx);
+        assert!(!runs(&ws, &mut vcx));
+        assert_eq!(blocks(&ws, n, &mut vcx).iter().filter(|b| b.1 == Some(true)).count(), takes);
+    }
 }
 
 #[gpui::test]
@@ -461,6 +463,40 @@ fn the_keys_go_round_the_loop(cx: &mut TestAppContext) {
     assert_eq!((kept, b.len()), (takes, takes + 2), "every take, in its own block");
 }
 
+/// Along the home row: A the line, S records and stops, D hears it, F the
+/// line and then it; and R, L and C, their first keys, do the same.
+#[gpui::test]
+fn the_home_row_and_the_first_keys_do_the_same(cx: &mut TestAppContext) {
+    let _g = fresh("home-row");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let w = clicked(n, cx);
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    let cx = &mut vcx;
+    let key = |k: &str, cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes(k);
+        pass(200, cx);
+        state(w, cx)
+    };
+    pass(2000, cx);
+    assert_eq!(key("space", cx), (false, false, false, false), "paused, a line behind it");
+    for (record, hear, compare) in [("s", "d", "f"), ("r", "l", "c"), ("s", "l", "f"), ("r", "d", "c")] {
+        assert_eq!(key(record, cx), (false, false, true, false), "{record} records");
+        assert_eq!(key(record, cx), (false, false, false, false), "{record} stops");
+        assert_eq!(key(hear, cx), (false, false, false, true), "{hear} hears it");
+        assert_eq!(key(hear, cx), (false, false, false, false), "{hear} pauses it");
+        assert_eq!(key("a", cx), (true, true, false, false), "the line");
+        pass(4000, cx);
+        assert_eq!(state(w, cx), (false, false, false, false));
+        assert_eq!(key(compare, cx), (true, true, false, false), "{compare}: the line first");
+        assert!(w.read_with(cx, |v, _| v.shown.compares).unwrap(), "{compare}");
+        pass(2500, cx);
+        assert!(state(w, cx).3, "{compare}: then the try");
+        assert_eq!(key(hear, cx), (false, false, false, false));
+    }
+    assert_eq!(blocks(&ws, n, cx).iter().filter(|b| b.1 == Some(true)).count(), 4, "every take kept");
+}
+
 /// Held keys, keys with ⌘, ⌃ or ⌥, and typing in the page do nothing; nor
 /// do the keys in a note.
 #[gpui::test]
@@ -470,24 +506,24 @@ fn the_keys_are_only_its_own_and_only_once(cx: &mut TestAppContext) {
     let n = note(&ws, "SYNC TEST video", cx);
     let w = clicked(n, cx);
     let mut vcx = VisualTestContext::from_window(w.into(), cx);
-    for k in ["cmd-r", "ctrl-r", "alt-r", "alt-space", "alt-2", "alt-5", "alt-8"] {
+    for k in ["ctrl-r", "alt-r", "alt-s", "ctrl-d", "ctrl-f", "alt-space", "alt-2", "alt-5", "alt-8"] {
         vcx.simulate_keystrokes(k);
         pass(200, &mut vcx);
         assert_eq!(state(w, &mut vcx), (true, false, false, false), "{k}");
     }
     HELD.set(true);
-    vcx.simulate_keystrokes("space r");
+    vcx.simulate_keystrokes("space r s d f");
     pass(200, &mut vcx);
     assert_eq!(state(w, &mut vcx), (true, false, false, false), "held");
     HELD.set(false);
     TYPING.set(true);
     pass(100, &mut vcx);
-    vcx.simulate_keystrokes("space r");
+    vcx.simulate_keystrokes("space r s d f a l c 2 5 8");
     pass(200, &mut vcx);
     assert_eq!(state(w, &mut vcx), (true, false, false, false), "typed in the page");
     TYPING.set(false);
     ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
-    cx.simulate_keystrokes("r l a 2 5 8 space");
+    cx.simulate_keystrokes("r l a s d f c 2 5 8 space");
     pass(200, cx);
     assert_eq!(state(w, cx), (true, false, false, false), "in the note they're letters");
 }
@@ -570,9 +606,8 @@ fn the_buttons_fit_at_every_width(cx: &mut TestAppContext) {
         vcx.simulate_keystrokes("r");
         pass(300, &mut vcx);
     }
-    let (_, line, tries) = shown_tries(w, &mut vcx);
-    assert_eq!((line, tries.len()), (Some(0), 12));
-    for all in [None, line] {
+    assert_eq!(shown_tries(w, &mut vcx).1.len(), 12);
+    for all in [false, true] {
     w.update(&mut vcx, |v, _, cx| { v.all = all; cx.notify() }).unwrap();
     for (width, height) in [super::LEAST, (super::VIDEO.0, super::VIDEO.1 + super::STRIP_H)] {
         let size = gpui::size(gpui::px(width), gpui::px(height));
@@ -671,10 +706,9 @@ fn no_other_step_goes_back(cx: &mut TestAppContext) {
     assert_eq!(AT.get(), at, "the line's own start");
 }
 
-/// What the window has for its line: the note's names of the recordings
-/// under the link, the line, and its tries' numbers.
-fn shown_tries(w: WindowHandle<VideoWindow>, cx: &mut VisualTestContext) -> (Option<BlockId>, Option<u32>, Vec<u32>) {
-    w.read_with(cx, |v, _| (v.shown.take, v.shown.line, v.shown.tries.iter().map(|t| t.1).collect())).unwrap()
+/// The try the window has chosen, and its session's numbers.
+fn shown_tries(w: WindowHandle<VideoWindow>, cx: &mut VisualTestContext) -> (Option<BlockId>, Vec<u32>) {
+    w.read_with(cx, |v, _| (v.shown.take, v.shown.tries.iter().map(|t| t.1).collect())).unwrap()
 }
 
 fn names(ws: &Entity<Workspace>, n: DocId, cx: &mut VisualTestContext) -> Vec<String> {
@@ -699,59 +733,95 @@ fn one_try(cx: &mut VisualTestContext) {
     pass(300, cx);
 }
 
-/// Each try is called after its line and goes after that line's others,
-/// also when the line is played again from a little earlier, and when the
-/// window is opened again.
+/// A number chosen: its own line is heard again and compared, wherever the
+/// video has got to, and the next try is made at it.
 #[gpui::test]
 fn a_try_goes_with_its_own_line(cx: &mut TestAppContext) {
     let _g = fresh("tries");
     let (ws, cx) = open(cx);
     let n = note(&ws, "SYNC TEST video", cx);
-    let w = clicked(n, cx);
-    let mut vcx = VisualTestContext::from_window(w.into(), cx);
-    let cx = &mut vcx;
-    cx.simulate_keystrokes("space");
+    let (w, mut v) = practice(n, cx);
+    let cx = &mut v;
+    let mut made = Vec::new();
+    for (from, to) in [(20.3, 24.3), (30.4, 34.)] {
+        play_line(from, to, cx);
+        one_try(cx);
+        made.push(shown_tries(w, cx).0.unwrap());
+    }
+    let near = |s: f32| assert!((AT.get() - s).abs() < 0.3, "{} isn't {s}", AT.get());
+    w.update(cx, |v, _, cx| v.hear_try(made[0], cx)).unwrap();
+    pass(300, cx);
+    for key in ["a", "c"] {
+        cx.simulate_keystrokes(key);
+        near(20.3);
+        pass(5000, cx);
+        near(24.3);
+        assert_eq!((shown_tries(w, cx).0, PLAYING.get()), (Some(made[0]), false), "{key}");
+    }
+    cx.simulate_keystrokes("l");
+    one_try(cx);
+    // Played again, and compared before it's over: the whole line.
+    AT.set(20.3);
     pass(700, cx);
-    play_line(42.3, 46.3, cx);
-    one_try(cx);
-    cx.simulate_keystrokes("a");
-    pass(5000, cx);
-    one_try(cx);
-    play_line(75.4, 79., cx);
-    one_try(cx);
-    assert_eq!(names(&ws, n, cx), ["Line at 0:42, try 1", "Line at 0:42, try 2", "Line at 1:15, try 1"]);
-    // Back to the first line, begun a little before.
-    play_line(41.3, 46.1, cx);
-    assert_eq!(shown_tries(w, cx).1, Some(42));
-    one_try(cx);
-    let all = ["Line at 0:42, try 1", "Line at 0:42, try 2", "Line at 0:42, try 3", "Line at 1:15, try 1"];
-    assert_eq!(names(&ws, n, cx), all);
-    // The next line, right after it, is its own.
-    play_line(46.2, 50., cx);
-    assert_eq!(shown_tries(w, cx).2, Vec::<u32>::new());
-    // On another day.
-    w.update(cx, |_, window, _| window.remove_window()).unwrap();
-    cx.cx.run_until_parked();
-    let (_, cx) = (0, &mut VisualTestContext::from_window(ws_window(&cx.cx), &cx.cx));
-    let w = clicked(n, cx);
-    let mut vcx = VisualTestContext::from_window(w.into(), cx);
-    let cx = &mut vcx;
     cx.simulate_keystrokes("space");
-    pass(700, cx);
-    play_line(75.1, 78., cx);
-    assert_eq!((shown_tries(w, cx).1, shown_tries(w, cx).2), (Some(75), vec![1]));
-    // One deleted: the numbers after it stay, and go on.
-    ws.update(cx, |ws, cx| ws.shared.update(cx, |sh, _| sh.library.get_mut(n).unwrap().blocks.retain(|b| b.text.text != all[1])));
-    play_line(42.3, 46.3, cx);
-    assert_eq!(shown_tries(w, cx).2, [1, 3]);
-    one_try(cx);
-    assert_eq!(names(&ws, n, cx), [all[0], all[2], "Line at 0:42, try 4", all[3]]);
-    let b = blocks(&ws, n, cx);
-    assert!(b[0].0 == LINK && b[5].0 == B && b[1..5].iter().all(|b| b.1 == Some(true)), "{b:?}");
+    pass(2600, cx);
+    cx.simulate_keystrokes("c");
+    pass(3900, cx);
+    assert!(PLAYING.get(), "not cut short");
+    pass(1000, cx);
+    cx.simulate_keystrokes("l");
+    // Another stretch played, nothing recorded there: Compare is the last
+    // try's own line still.
+    play_line(50., 54., cx);
+    cx.simulate_keystrokes("c");
+    near(20.3);
+    let ends: Vec<String> = names(&ws, n, cx).iter().map(|n| n.split_once(" \u{b7} ").unwrap().1.to_string()).collect();
+    assert_eq!(ends, ["0:20 \u{b7} try 1", "0:30 \u{b7} try 2", "0:20 \u{b7} try 3"]);
 }
 
-fn ws_window(cx: &TestAppContext) -> AnyWindowHandle {
-    cx.windows().into_iter().find(|w| w.downcast::<Workspace>().is_some()).unwrap()
+/// Recorded before anything was played: a try as any other.
+#[gpui::test]
+fn a_try_at_no_line_is_in_the_session(cx: &mut TestAppContext) {
+    let _g = fresh("no-line");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let w = clicked(n, cx);
+    w.update(cx, |v, _, _| { v.pause_video(); v.line = Default::default() }).unwrap();
+    AT.set(12.);
+    record(w, cx);
+    record(w, cx);
+    assert!(!w.read_with(cx, |v, _| v.can_compare()).unwrap(), "no line to compare it with");
+    record(w, cx);
+    record(w, cx);
+    assert_eq!(drawn(&ws, n, cx), [[1, 2]]);
+    assert!(names(&ws, n, cx)[0].ends_with(" \u{b7} 0:12 \u{b7} try 1"));
+}
+
+/// The block given another name in the note while the window is open: the
+/// session goes on in it, under that name. Its time stays each try's own.
+#[gpui::test]
+fn a_renamed_session_goes_on(cx: &mut TestAppContext) {
+    let _g = fresh("session-renamed");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let (_, mut v) = practice(n, cx);
+    play_line(20., 24., &mut v);
+    one_try(&mut v);
+    let rename = |name: &str, cx: &mut VisualTestContext| {
+        let id = blocks(&ws, n, cx)[1].0;
+        ws.update(cx, |ws, cx| ws.editor.update(cx, |ed, cx| assert!(ed.put_clip_name(id, name, cx))));
+        crate::recording::tests::flush(&ws, cx);
+    };
+    rename("Rivers", cx);
+    play_line(30., 34., &mut v);
+    v.simulate_keystrokes("r");
+    pass(300, &mut v);
+    // Also while a try runs.
+    rename("Lakes", cx);
+    v.simulate_keystrokes("r");
+    pass(300, &mut v);
+    assert_eq!(names(&ws, n, cx), ["Lakes \u{b7} 0:20 \u{b7} try 1", "Lakes \u{b7} 0:30 \u{b7} try 2"]);
+    assert_eq!(drawn(&ws, n, cx), [[1, 2]]);
 }
 
 /// The new try is the chosen one; a number chooses another, and L plays
@@ -772,7 +842,7 @@ fn the_chosen_try_is_the_one_heard(cx: &mut TestAppContext) {
         one_try(cx);
         made.push(shown_tries(w, cx).0.unwrap());
     }
-    assert_eq!(shown_tries(w, cx).2, [1, 2, 3]);
+    assert_eq!(shown_tries(w, cx).1, [1, 2, 3]);
     assert!(made[0] != made[1] && made[1] != made[2]);
     w.update(cx, |v, _, cx| v.hear_try(made[0], cx)).unwrap();
     pass(200, cx);
@@ -784,7 +854,7 @@ fn the_chosen_try_is_the_one_heard(cx: &mut TestAppContext) {
     let files = crate::clip::tests::PLAYED.with_borrow(|p| p[heard - 1..].to_vec());
     assert!(files.len() == 2 && files[0] == files[1], "the same one goes on: {files:?}");
     one_try(cx);
-    assert_eq!(shown_tries(w, cx).2, [1, 2, 3, 4]);
+    assert_eq!(shown_tries(w, cx).1, [1, 2, 3, 4]);
     assert_ne!(shown_tries(w, cx).0, Some(made[0]), "the new one");
 }
 
@@ -843,44 +913,13 @@ fn a_crash_keeps_the_trys_name(cx: &mut TestAppContext) {
     let _g = fresh("try-crash");
     let (ws, cx) = open(cx);
     let n = note(&ws, "SYNC TEST video", cx);
-    ws.update(cx, |ws, cx| ws.record_under(n, Some(LINK), Some(42), cx)).unwrap();
+    ws.update(cx, |ws, cx| ws.record_under(n, Some(LINK), 42, &[], cx)).unwrap();
     crate::recording::tests::crash(ws, b"SYNC TEST", cx);
     let mut lib = crate::persistence::open_library().unwrap();
     crate::recording::recover(&mut lib);
-    assert_eq!(lib.get(n).unwrap().blocks[1].clip_name(), Some("Line at 0:42, try 1"));
-}
-
-/// Words written between the link and its tries, or between those: the
-/// numbers go on. Another video's tries aren't this one's.
-#[gpui::test]
-fn words_between_tries_dont_start_them_over(cx: &mut TestAppContext) {
-    let _g = fresh("words-between");
-    let (ws, cx) = open(cx);
-    let n = note(&ws, "SYNC TEST video", cx);
-    let one = |cx: &mut VisualTestContext| {
-        ws.update(cx, |ws, cx| ws.record_under(n, Some(LINK), Some(42), cx)).unwrap();
-        ws.update(cx, |ws, cx| ws.end_recording(cx));
-        cx.run_until_parked();
-    };
-    let put = |at: usize, id: u64, words: &str, cx: &mut VisualTestContext| {
-        let b = Block { text: learning_skills_core::RichText::plain(words), ..Block::new(BlockId(id), BlockKind::Text) };
-        crate::recording::tests::edit(&ws, cx, |core| {
-            core.doc.blocks.insert(at, b);
-            core.touch();
-        });
-        crate::recording::tests::flush(&ws, cx);
-    };
-    one(cx);
-    one(cx);
-    put(1, 801, "a remark", cx);
-    put(3, 802, "another", cx);
-    one(cx);
-    let names = |cx: &mut VisualTestContext| names(&ws, n, cx).iter().map(|n| n.chars().last().unwrap()).collect::<String>();
-    assert_eq!(names(cx), "123");
-    // The next video's link, right under this one.
-    put(1, 803, "https://youtu.be/M7lc1UVf-VE", cx);
-    one(cx);
-    assert_eq!(names(cx), "1123");
+    let name = lib.get(n).unwrap().blocks[1].text.text.clone();
+    assert_eq!(lib.get(n).unwrap().blocks[1].clip_name(), Some(name.as_str()));
+    assert!(name.starts_with("Practice, ") && name.ends_with(" \u{b7} 0:42 \u{b7} try 1"), "{name}");
 }
 
 /// Record Again in the note, into a take made here: closing the window
@@ -1045,6 +1084,9 @@ fn it_rests(cx: &mut TestAppContext) {
     assert_eq!(drawn.get().1, 0, "the notes stay as they are");
     record(w, cx);
     pass(4000, cx);
+    // The frame it still asks for: tests draw none by themselves.
+    w.update(cx, |_, _, cx| cx.notify()).unwrap();
+    pass(100, cx);
     drawn.set((0, 0));
     pass(2000, cx);
     assert_eq!(drawn.get(), (0, 0));
@@ -1101,7 +1143,7 @@ fn a_saved_page_beside_it_is_left_alone(cx: &mut TestAppContext) {
     let p = page(cx);
     let at = AT.get();
     let mut pcx = VisualTestContext::from_window(p, cx);
-    pcx.simulate_keystrokes("space 8 5 2 a r l c cmd-shift-r");
+    pcx.simulate_keystrokes("space 8 5 2 a s d f r l c cmd-shift-r");
     pcx.run_until_parked();
     assert!(PLAYING.get() && AT.get() >= at, "it plays on");
     assert!(!runs(&ws, cx), "nothing records");
@@ -1127,4 +1169,327 @@ fn a_saved_page_beside_it_is_left_alone(cx: &mut TestAppContext) {
     cx.update(|window, _| window.remove_window());
     app.run_until_parked();
     assert_eq!(app.windows().len(), 0, "none left: the app quits");
+}
+
+/// The recordings of `n` as the note draws them: the numbers in each block.
+fn drawn(ws: &Entity<Workspace>, n: DocId, cx: &mut VisualTestContext) -> Vec<Vec<u32>> {
+    ws.read_with(cx, |ws, cx| {
+        let blocks = &ws.lib(cx).get(n).unwrap().blocks;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < blocks.len() {
+            let r = crate::tries::group_at(blocks, i, None).unwrap_or(i..i + 1);
+            if matches!(blocks[i].kind, BlockKind::Audio { .. }) {
+                out.push(blocks[r.clone()].iter().map(|b| crate::tries::Numbered::of(b).map_or(0, |t| t.n)).collect());
+            }
+            i = r.end;
+        }
+        out
+    })
+}
+
+/// The link clicked, and its window's keys: paused, long enough for the
+/// next step not to be taken for the pause.
+fn practice(n: DocId, cx: &mut VisualTestContext) -> (WindowHandle<VideoWindow>, VisualTestContext) {
+    let w = clicked(n, cx);
+    let mut vcx = VisualTestContext::from_window(w.into(), cx);
+    vcx.simulate_keystrokes("space");
+    pass(700, &mut vcx);
+    (w, vcx)
+}
+
+/// One block for all that's recorded while the window is open, wherever
+/// the video is; the link again, from the closed window or the open one,
+/// begins the next.
+#[gpui::test]
+fn a_session_is_one_block_and_the_next_another(cx: &mut TestAppContext) {
+    let _g = fresh("session");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let (w, mut v) = practice(n, cx);
+    for (from, to) in [(20., 24.), (30., 34.), (20., 24.)] {
+        play_line(from, to, &mut v);
+        one_try(&mut v);
+    }
+    assert_eq!(drawn(&ws, n, cx), [[1, 2, 3]], "0:20, 0:30 and 0:20 again");
+    close(w, cx);
+    let (_, mut v) = practice(n, cx);
+    assert_eq!(drawn(&ws, n, cx), [[1, 2, 3]], "opened, nothing recorded: nothing new");
+    play_line(20., 24., &mut v);
+    one_try(&mut v);
+    assert_eq!(drawn(&ws, n, cx), [vec![1, 2, 3], vec![1]], "the same link, a new block below");
+    let (_, mut v) = practice(n, cx);
+    play_line(30., 34., &mut v);
+    one_try(&mut v);
+    one_try(&mut v);
+    assert_eq!(drawn(&ws, n, cx), [vec![1, 2, 3], vec![1], vec![1, 2]], "clicked with the window open");
+    let stored = crate::persistence::open_library().unwrap().get(n).unwrap().blocks.clone();
+    assert!(stored[0].id == LINK && stored[7].id == B, "all under the link");
+}
+
+/// Opened and closed: the note is as it was.
+#[gpui::test]
+fn a_session_without_a_recording_leaves_nothing(cx: &mut TestAppContext) {
+    let _g = fresh("session-empty");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let was = ws.read_with(cx, |ws, cx| ws.lib(cx).get(n).unwrap().blocks.clone());
+    let (w, mut v) = practice(n, cx);
+    play_line(20., 24., &mut v);
+    close(w, cx);
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.lib(cx).get(n).unwrap().blocks.clone()), was);
+}
+
+/// Another note is opened meanwhile: the block stays in the link's note.
+#[gpui::test]
+fn a_session_stays_in_its_note(cx: &mut TestAppContext) {
+    let _g = fresh("session-switch");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let (_, mut v) = practice(n, cx);
+    play_line(20., 24., &mut v);
+    one_try(&mut v);
+    let other = note(&ws, "SYNC TEST another", cx);
+    play_line(30., 34., &mut v);
+    one_try(&mut v);
+    assert_eq!(drawn(&ws, n, cx), [[1, 2]]);
+    assert_eq!(blocks(&ws, other, cx).len(), 2, "the open note has none");
+}
+
+/// Its block deleted meanwhile: the next recording begins a new one, and
+/// what was there before the session is never joined.
+#[gpui::test]
+fn a_session_whose_block_is_deleted_begins_another(cx: &mut TestAppContext) {
+    let _g = fresh("session-deleted");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let (w, mut v) = practice(n, cx);
+    play_line(20., 24., &mut v);
+    one_try(&mut v);
+    close(w, cx);
+    let (_, mut v) = practice(n, cx);
+    play_line(20., 24., &mut v);
+    one_try(&mut v);
+    one_try(&mut v);
+    let delete = |gone: &[usize], cx: &mut VisualTestContext| {
+        let ids: Vec<BlockId> = gone.iter().map(|i| blocks(&ws, n, cx)[*i].0).collect();
+        crate::recording::tests::edit(&ws, cx, |core| {
+            for id in &ids {
+                assert!(core.remove_clip(*id));
+            }
+        });
+        crate::recording::tests::flush(&ws, cx);
+    };
+    // One of the two: the session goes on in what's left.
+    delete(&[2], cx);
+    play_line(30., 34., &mut v);
+    one_try(&mut v);
+    assert_eq!(drawn(&ws, n, cx), [vec![1], vec![2, 3]]);
+    delete(&[2, 3], cx);
+    one_try(&mut v);
+    one_try(&mut v);
+    assert_eq!(drawn(&ws, n, cx), [vec![1], vec![1, 2]]);
+}
+
+/// From before sessions: a block for each line. They load and are drawn as
+/// they were, and nothing is added to them.
+#[gpui::test]
+fn tries_from_before_sessions_stay_as_they_are(cx: &mut TestAppContext) {
+    let _g = fresh("session-old");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let old = [(42, 1), (42, 2), (75, 1)].map(|(line, n)| crate::tries::Try { line, n }.name());
+    let made: Vec<Block> = old.iter().zip(600..).map(|(name, id)| crate::tries::tests::clip(id, name)).collect();
+    crate::recording::tests::edit(&ws, cx, |core| {
+        core.doc.blocks.splice(1..1, made.clone());
+        core.touch();
+    });
+    crate::recording::tests::flush(&ws, cx);
+    assert_eq!(crate::persistence::open_library().unwrap().get(n).unwrap().blocks[1..4], made[..]);
+    let (_, mut v) = practice(n, cx);
+    play_line(42.3, 46.3, &mut v);
+    one_try(&mut v);
+    assert_eq!(drawn(&ws, n, cx), [vec![1, 2], vec![1], vec![1]]);
+    assert_eq!(names(&ws, n, cx)[..3], old);
+}
+
+/// The strip here and the block in the note, at the same moment: the same
+/// parts, in one order, on one line, and as high.
+#[gpui::test]
+fn the_notes_block_is_the_strip(cx: &mut TestAppContext) {
+    use crate::clip::tests::sel;
+    let _g = fresh("same-look");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let (_, mut v) = practice(n, cx);
+    let v = &mut v;
+    let on_one_line = |all: &[gpui::Bounds<gpui::Pixels>]| {
+        for w in all.windows(2) {
+            assert!(w[0].right() < w[1].left(), "{all:?}");
+            assert!((w[0].center().y - w[1].center().y).abs() <= gpui::px(1.), "{all:?}");
+        }
+    };
+    let mut made: Vec<BlockId> = Vec::new();
+    for _ in 0..3 {
+        v.simulate_keystrokes("s");
+        pass(500, v);
+        cx.run_until_parked();
+        let new = ws.read_with(cx, |ws, cx| ws.recording_in(Some(n), cx)).expect("it records");
+        // Recording: numbers, the red one, the live level, the time.
+        let here = ["video-tries", "video-coming", "video-wave"].map(|s| v.debug_bounds(s).unwrap());
+        let first = made.first().copied().unwrap_or(new);
+        let there = [sel("tries-numbers", first), sel("try-coming", new), sel("audio-live", new), sel("audio-time", new)].map(|s| cx.debug_bounds(s).unwrap_or_else(|| panic!("{s}")));
+        assert_eq!(there[1].size, here[1].size, "the red number");
+        assert_eq!(there[0].size, here[0].size, "all the numbers");
+        assert_eq!(there[2].size.height, here[2].size.height);
+        on_one_line(&[here[0], here[2]]);
+        on_one_line(&[there[0], there[2], there[3]]);
+        let (stop_here, stop_there) = (v.debug_bounds("video-record").unwrap(), cx.debug_bounds(sel("audio-stop", new)).unwrap());
+        assert_eq!(stop_here.size.height, stop_there.size.height, "Stop");
+        assert!(cx.debug_bounds(sel("try-at", new)).is_some(), "where the video is");
+        v.simulate_keystrokes("s");
+        pass(1500, v);
+        cx.run_until_parked();
+        made.push(new);
+        // Finished: play, before the waveform, is the note's own.
+        let here = ["video-tries", "video-wave"].map(|s| v.debug_bounds(s).unwrap());
+        let there = [sel("tries-numbers", made[0]), sel("audio-play", new), sel("audio-bar", new), sel("audio-time", new)].map(|s| cx.debug_bounds(s).unwrap_or_else(|| panic!("{s}")));
+        assert_eq!(there[0].size, here[0].size);
+        assert_eq!(there[2].size.height, here[1].size.height);
+        on_one_line(&here);
+        on_one_line(&there);
+    }
+}
+
+/// Many tries, in a narrow window: nothing over anything else, or out of
+/// the block.
+#[gpui::test]
+fn the_notes_block_fits_when_its_narrow(cx: &mut TestAppContext) {
+    use crate::clip::tests::sel;
+    let _g = fresh("narrow-note");
+    let (ws, cx) = open(cx);
+    let n = note(&ws, "SYNC TEST video", cx);
+    let (w, mut v) = practice(n, cx);
+    for _ in 0..12 {
+        one_try(&mut v);
+    }
+    let first = blocks(&ws, n, cx)[1].0;
+    for records in [false, true] {
+        if records {
+            record(w, cx);
+        }
+        let last = blocks(&ws, n, cx).into_iter().rev().find(|b| b.1.is_some()).unwrap().0;
+        for width in [500., 700., 1400.] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(900.)));
+            cx.run_until_parked();
+            let block = cx.debug_bounds(sel("tries", first)).unwrap();
+            let parts: Vec<_> = if records { vec![sel("tries-numbers", first), sel("audio-live", last), sel("audio-time", last), sel("audio-stop", last), sel("audio-said", last)] } else { vec![sel("tries-numbers", first), sel("audio-play", last), sel("audio-bar", last), sel("audio-time", last), sel("tries-both", first)] };
+            // The row on top too: the name, the time in the video, "⋯".
+            let named = blocks(&ws, n, cx).into_iter().rev().filter_map(|b| b.1.filter(|done| *done).map(|_| b.0)).next().unwrap();
+            let parts: Vec<_> = parts.into_iter().chain([sel("audio-name", named), sel("try-at", last), sel("audio-more", last)]).collect();
+            let parts: Vec<_> = parts.into_iter().map(|s| (s, cx.debug_bounds(s).unwrap_or_else(|| panic!("{s}")))).collect();
+            for (i, (s, b)) in parts.iter().enumerate() {
+                assert!(b.left() >= block.left() && b.right() <= block.right() && b.bottom() <= block.bottom(), "{s} at {width}: {b:?} in {block:?}");
+                for (o, other) in &parts[i + 1..] {
+                    assert!(!b.intersects(other), "{s} and {o} at {width}");
+                }
+            }
+        }
+    }
+}
+
+/// Pictures of both, at the same moments, to look at: `LSA_PICTURES` says
+/// where they go. Drawn off the screen; the sound is made up.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "draws pictures: LSA_PICTURES=<folder>"]
+fn strip_pictures() {
+    use crate::recording::tests::LEVEL;
+    use crate::settings_overlay::SettingsHost as _;
+    use gpui::{AppContext as _, HeadlessAppContext, px, size};
+    use std::sync::Arc;
+    let _g = fresh("pictures");
+    let to = std::path::PathBuf::from(std::env::var_os("LSA_PICTURES").expect("LSA_PICTURES"));
+    crate::persistence::write_meta(crate::update_check::CHECKED_KEY, &crate::persistence::now().to_string());
+    let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_platform_apple::AppleTextSystem::new()), Arc::new(crate::design::icons::Assets), || {
+        Ok(Some(Box::new(gpui_platform_apple::metal_renderer::MetalHeadlessRenderer::new()?)))
+    });
+    cx.update(|cx| {
+        crate::app::init(cx);
+        crate::editor::init(cx);
+    });
+    let open = |w: f32, cx: &mut HeadlessAppContext| cx.open_window(size(px(w), px(420.)), |window, cx| cx.new(|cx| Workspace::new_in(window, cx))).unwrap();
+    let (wide, narrow) = (open(1100., &mut cx), open(620., &mut cx));
+    cx.run_until_parked();
+    let n = wide
+        .update(&mut cx, |ws, window, cx| {
+            let id = ws.shared.update(cx, |sh, _| {
+                let id = sh.library.create_note("SYNC TEST look", None).unwrap();
+                let mut first = Block::new(LINK, BlockKind::Text);
+                first.text = learning_skills_core::RichText::plain("A link to a video");
+                let mut words = Block::new(B, BlockKind::Text);
+                words.text = learning_skills_core::RichText::plain("Words below it.");
+                sh.library.get_mut(id).unwrap().blocks = vec![first, words];
+                crate::persistence::save_changes(&mut sh.library);
+                id
+            });
+            ws.open(id, window, cx);
+            id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    narrow.update(&mut cx, |ws, window, cx| ws.open(n, window, cx)).unwrap();
+    cx.update(|cx| play(video("jNQXAC9IVRw"), Some(Place { note: n, link: Some(LINK) }), cx));
+    let pass = |ms: u64, cx: &mut HeadlessAppContext| {
+        for i in 0..ms / 50 {
+            LEVEL.set(Some(-34. + 20. * ((i as f32) * 0.7).sin()));
+            cx.advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+    };
+    pass(300, &mut cx);
+    PLAYING.set(false);
+    pass(500, &mut cx);
+    let w = cx.update(|cx| find(cx)).expect("the video window");
+    let mut made = 0;
+    let mut shoot = |what: &str, cx: &mut HeadlessAppContext| {
+        for dark in [false, true] {
+            let set = if dark { crate::settings::Appearance::Dark } else { crate::settings::Appearance::Light };
+            crate::persistence::write_meta("appearance", if dark { "dark" } else { "light" });
+            wide.update(cx, |ws, window, cx| ws.apply_setting(&crate::settings::Change::Appearance(set), window, cx)).unwrap();
+            // The video window isn't told, only notes' windows are; its
+            // colours pass over some frames.
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(25));
+                cx.update(|cx| cx.refresh_windows());
+                cx.advance_clock(Duration::from_millis(25));
+                cx.run_until_parked();
+            }
+            assert_eq!(crate::theme::dark(), dark);
+            for (which, window) in [("note", AnyWindowHandle::from(wide)), ("narrow", narrow.into()), ("window", w.into())] {
+                let look = if dark { "dark" } else { "light" };
+                cx.capture_screenshot(window).unwrap().save(to.join(format!("{what}-{look}-{which}.png"))).unwrap();
+                made += 1;
+            }
+        }
+    };
+    let press = |cx: &mut HeadlessAppContext| {
+        w.update(cx, |v, _, cx| v.record_or_stop(cx)).unwrap();
+        crate::recording::tests::RECORDED.set(4.);
+        pass(4000, cx);
+    };
+    for k in 1..=2 {
+        press(&mut cx);
+        shoot(&format!("{k}a-recording-try-{k}"), &mut cx);
+        press(&mut cx);
+        shoot(&format!("{k}b-finished-{k}"), &mut cx);
+    }
+    for _ in 0..10 {
+        press(&mut cx);
+        press(&mut cx);
+    }
+    press(&mut cx);
+    shoot("3-recording-try-13", &mut cx);
+    LEVEL.set(None);
+    assert_eq!(made, 30);
 }

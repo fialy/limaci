@@ -3,6 +3,8 @@
 //! accent, and a strip that turns red while recording. Only this window
 //! moves like this (`design::motion`); under Reduce Motion nothing in it
 //! does, and colours change at once. Nothing here is over the player.
+//! What a note's recordings share with it is in `tries_strip`; Stop there
+//! is this button too, but changes at once.
 
 use crate::design::{alpha, color, icon, mix, motion, shape, text};
 use gpui::prelude::FluentBuilder as _;
@@ -261,12 +263,12 @@ pub(crate) fn loudness(db: f32) -> f32 {
 }
 
 /// A button's words. `widest`: the longest it ever has, whose room it
-/// keeps, so its neighbours stay where they are.
-#[derive(Clone, Copy)]
+/// keeps, so its neighbours stay where they are. `key`: none when empty.
+#[derive(Clone)]
 pub(crate) struct Words {
     pub label: &'static str,
     pub widest: &'static str,
-    pub key: &'static str,
+    pub key: SharedString,
     pub mark: Mark,
 }
 
@@ -311,7 +313,7 @@ pub(crate) fn button(id: &'static str, w: Words, l: Look, ring: Option<f32>, ena
             div()
                 .relative()
                 .h(px(FACE))
-                .when(id == "video-record", |d| d.min_w(px(RECORD_W)))
+                .when(matches!(w.mark, Mark::Dot | Mark::Square), |d| d.min_w(px(RECORD_W)))
                 .px(px(10.))
                 .flex()
                 .items_center()
@@ -330,7 +332,7 @@ pub(crate) fn button(id: &'static str, w: Words, l: Look, ring: Option<f32>, ena
                         .child(div().invisible().child(w.widest))
                         .child(div().absolute().top_0().left_0().right_0().text_center().child(w.label)),
                 )
-                .child(
+                .when(!w.key.is_empty(), |d| d.child(
                     div()
                         .px(px(5.))
                         .rounded(px(4.))
@@ -339,7 +341,7 @@ pub(crate) fn button(id: &'static str, w: Words, l: Look, ring: Option<f32>, ena
                         .text_size(px(text::XS))
                         .text_color(mix(l.fill, l.text, 0.75))
                         .child(w.key),
-                ),
+                )),
         )
 }
 

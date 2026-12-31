@@ -108,6 +108,8 @@ pub(super) struct ContextMenu {
 
 #[derive(Clone)]
 pub(super) struct LinkUnder {
+    /// Where it is: a block, or a table's cell.
+    pub block: BlockId,
     pub hit: super::render::LinkHit,
     pub address: String,
     pub marked: bool,
@@ -491,7 +493,7 @@ impl Editor {
             let address = match &hit {
                 super::render::LinkHit::Wiki(t) | super::render::LinkHit::Url(t) => t.clone(),
             };
-            return Some((LinkUnder { hit, address, marked: false }, None));
+            return Some((LinkUnder { block: pos.block, hit, address, marked: false }, None));
         };
         // The run: every touching span with the same link.
         let spans: Vec<(Range<usize>, bool)> = text.spans().map(|(r, m)| (r, m.link.as_deref() == Some(url.as_str()))).collect();
@@ -504,13 +506,14 @@ impl Editor {
         while b + 1 < spans.len() && spans[b + 1].1 {
             b += 1;
         }
-        Some((LinkUnder { hit, address: url, marked: true }, Some(spans[a].0.start..spans[b].0.end)))
+        Some((LinkUnder { block: pos.block, hit, address: url, marked: true }, Some(spans[a].0.start..spans[b].0.end)))
     }
 
     /// The web address written out at `p`, and where it is.
     pub(super) fn web_address_under(&self, p: Point<Pixels>) -> Option<(LinkUnder, Option<Range<usize>>)> {
         let (address, r) = self.web_address_at(p)?;
-        Some((LinkUnder { hit: super::render::LinkHit::Url(address.clone()), address, marked: false }, Some(r)))
+        let (block, _) = self.char_at(p)?;
+        Some((LinkUnder { block, hit: super::render::LinkHit::Url(address.clone()), address, marked: false }, Some(r)))
     }
 
     /// A link row picked: open it here, in a new tab, or to the right.
@@ -530,6 +533,12 @@ impl Editor {
     }
 
     /// The right-click menu closes (a row the app gave it was picked).
+    /// Text is selected or a menu is open in it: it's drawn wherever it is
+    /// (`far_reply`).
+    pub(crate) fn in_use(&self) -> bool {
+        self.core.sel.is_some() || self.spell.menu.is_some()
+    }
+
     pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
         self.close_menu(cx);
     }
@@ -572,11 +581,18 @@ impl Editor {
         cx.notify();
     }
 
+    /// The caret is in a block to link to: not in an empty note, whose one
+    /// empty line may only be drawn (`first_line`).
+    pub(crate) fn can_link_block(&self) -> bool {
+        let empty = matches!(self.core.doc.blocks.as_slice(), [b] if matches!(b.kind, learning_skills_core::BlockKind::Text) && b.text.text.is_empty() && b.children.is_empty());
+        !empty && self.core.sel.is_some_and(|s| self.core.text_of(s.caret.block).is_some())
+    }
+
     /// "Copy Link to Block", greyed with no block under the caret to link
     /// to (a new, empty note).
     pub(crate) fn block_link_item(&self, cx: &mut Context<Self>) -> MenuItem {
-        let block = self.core.sel.is_some_and(|s| self.core.text_of(s.caret.block).is_some());
-        MenuItem::new("ctx-copy-block-link", "Copy Link to Block").disabled(!block).on_click(cx.listener(|ed, _, _, cx| {
+        let block = self.can_link_block();
+        MenuItem::new("ctx-copy-block-link", "Copy Link to Block").icon("link").disabled(!block).on_click(cx.listener(|ed, _, _, cx| {
             ed.close_menu(cx);
             ed.copy_block_link(cx);
         }))
@@ -593,14 +609,15 @@ impl Editor {
             .disabled(in_title || self.selection_for_ai().is_none())
             .on_click(cx.listener(|ed, _, _, cx| {
                 ed.close_menu(cx);
-                ed.ask_about_selection(cx);
+                ed.write_about_selection(cx);
             }))
     }
 
     pub(super) fn context_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.spell.menu.as_ref()?;
         if self.read_only {
-            return Some(self.message_menu(menu, cx));
+            let picture = menu.solid.and_then(|id| self.reply_picture_menu(id, menu.at, cx));
+            return Some(picture.unwrap_or_else(|| self.message_menu(menu, cx)));
         }
         if let Some(id) = menu.solid {
             return self.picture_menu(id, menu.at, cx).or_else(|| self.clip_menu(id, menu.at, cx));
@@ -640,7 +657,7 @@ impl Editor {
                 let hit = l.hit.clone();
                 MenuItem::new(key, label).on_click(cx.listener(move |ed, _, _, cx| ed.open_link_from_menu(&hit, how, cx)))
             };
-            pop = pop.child(open("ctx-link-open", "Open", LinkOpen::Here, cx)).children(super::link_open::browser_row("ctx-link-browser", &l.hit, cx));
+            pop = pop.child(open("ctx-link-open", "Open", LinkOpen::Here, cx)).children(self.shadowing_row("ctx-link-shadow", &l, cx));
             if note {
                 pop = pop
                     .child(open("ctx-link-open-tab", "Open in New Tab", LinkOpen::Background, cx))

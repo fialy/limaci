@@ -105,6 +105,9 @@ fn apply_batch_in(conn: &Connection, changes: &[Pulled], pushed: &Pushed, restat
     learning_skills_store::in_tx(conn, || {
         let before = ai_marks::locked_notes_in(conn)?;
         let created = never_known(conn, &sorted)?;
+        if !restating {
+            b.changed.extend(crate::clock::settle(conn, &mut b.events)?);
+        }
         for p in sorted {
             apply_one(conn, &p.change, p.seq as i64, &mut b)?;
         }
@@ -139,6 +142,8 @@ fn apply_batch_in(conn: &Connection, changes: &[Pulled], pushed: &Pushed, restat
 /// cuts nothing. The same batch again changes no level, so cuts nothing.
 /// A note the batch brought back under a locked one (deleted here, then
 /// edited or restored elsewhere) cuts; one this device never knew doesn't.
+/// A note locked and deleted elsewhere cuts as the lock alone would, in one
+/// batch or two, whichever came first: a chat may quote it.
 /// A library with no chats (a phone's, Neovim's) has nothing to cut.
 /// The notes the batch creates that this device has never known (no
 /// `note_sync` row, not even a tombstone): a `NoteCreated` for one it
@@ -311,6 +316,9 @@ fn apply_one(conn: &Connection, c: &Change, seq: i64, b: &mut Batch) -> rusqlite
     let ours = c.device == log::device_id(conn) || waits_here(conn, &c.id)?;
     if b.restating {
         crate::restate::seen(conn, c)?;
+        if !is_applied(conn, &c.id)? {
+            crate::restate::newer_body(conn, c)?;
+        }
         if is_applied(conn, &c.id)? || ours {
             crate::restate::hub_version(conn, c)?;
         } else {
@@ -568,6 +576,8 @@ fn apply_op(conn: &Connection, c: &Change, b: &mut Batch) -> rusqlite::Result<Ou
             if c.hlc.as_str() > hlc::as_stored(&ns.title_hlc) {
                 ns.title = title.clone();
                 ns.title_hlc = c.hlc.clone();
+            } else {
+                learning_skills_store::clock::passed_over_title(conn, &uid, title, &c.hlc)?;
             }
             if ns.deleted && !own_delete_pending(conn, &uid)? {
                 revive(conn, &mut ns, b)?;
@@ -702,6 +712,19 @@ pub fn unreadable(c: &Change) -> bool {
     }
 }
 
+/// A change that every device can take, and that can go back to a Mac: its
+/// ids in bounds, and readable. An account's server refuses any other
+/// (`400 bad_change`), and a push with one whole.
+pub fn takeable(c: &Change) -> bool {
+    crate::valid_change_id(&c.id) && c.uid.len() <= 256 && !unreadable(c)
+}
+
+/// Said of the note `title` when a change of it isn't `takeable`.
+pub fn cant_sync(title: &str) -> String {
+    let title = if title.trim().is_empty() { "Untitled" } else { title.trim() };
+    format!("\u{201C}{title}\u{201D} has a change that can\u{2019}t sync. It\u{2019}s kept on this device, and everything else synced.")
+}
+
 /// An unsent body change of ours (a body edit, or a creation the hub
 /// hasn't taken).
 fn has_unsent_body(conn: &Connection, uid: &str) -> rusqlite::Result<bool> {
@@ -715,20 +738,22 @@ fn has_unsent_body(conn: &Connection, uid: &str) -> rusqlite::Result<bool> {
 }
 
 /// Our version of a note with an unsent body change: its row's body, or
-/// (its row is gone: we deleted it) the change's.
+/// (its row is gone: we deleted it) the newest such change's that reads. A
+/// damaged one, kept back, would stop every pull: with no other, the
+/// agreed version.
 fn unsent_body(conn: &Connection, ns: &NoteSync, uid: &str) -> rusqlite::Result<String> {
     if has_row(conn, ns)? {
         return body_rows(conn, ns.local_id.unwrap());
     }
-    let payload: String = conn.query_row(
-        "SELECT payload FROM pending_changes WHERE uid = ? AND pushed = 0 AND kind = 'body' ORDER BY rowid DESC LIMIT 1",
-        params![uid],
-        |r| r.get(0),
-    )?;
-    Ok(match Change::from_json(&payload).map(|c| c.op) {
-        Some(Op::NoteBodySet { body, .. }) => body,
-        _ => ns.base_body.clone(),
-    })
+    let mut newest_first = conn.prepare("SELECT payload FROM pending_changes WHERE uid = ? AND pushed = 0 AND kind = 'body' ORDER BY rowid DESC")?;
+    for payload in newest_first.query_map(params![uid], |r| r.get::<_, String>(0))? {
+        if let Some(Op::NoteBodySet { body, .. }) = Change::from_json(&payload?).map(|c| c.op)
+            && serde_json::from_str::<Vec<BlockRow>>(&body).is_ok()
+        {
+            return Ok(body);
+        }
+    }
+    Ok(ns.base_body.clone())
 }
 
 fn has_row(conn: &Connection, ns: &NoteSync) -> rusqlite::Result<bool> {

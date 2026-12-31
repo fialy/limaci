@@ -8,7 +8,7 @@ use crate::design::tooltip::Tipped;
 
 /// What a block's grip carries: the editor it came from (a drop on
 /// another note's editor does nothing) and the blocks it moves.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct BlockDrag {
     pub editor: EntityId,
     pub ids: Vec<BlockId>,
@@ -59,6 +59,9 @@ pub(super) fn ghost(n: usize) -> impl Render {
 /// faster the closer it is: up to `SCROLL_SPEED` at the edge.
 pub(super) const EDGE: f32 = 48.;
 
+/// A grip's square.
+const GRIP: f32 = 18.;
+
 /// The grip's tooltip.
 pub(super) fn grip_tip(cx: &App) -> String {
     match (crate::shortcuts::key_of(&super::MoveBlockUp, cx), crate::shortcuts::key_of(&super::MoveBlockDown, cx)) {
@@ -84,21 +87,26 @@ impl Editor {
                 }
             }
         }
-        let tries = self.core.doc.blocks.iter().position(|b| b.id == id).and_then(|i| self.tries_at(i));
+        let tries = self.core.doc.blocks.iter().position(|b| b.id == id).and_then(|i| self.row_of(i));
         tries.map_or(vec![id], |r| self.core.doc.blocks[r].iter().map(|b| b.id).collect())
     }
 
     /// The grip of block `ix` (row `ix + 1`), drawn in the row's left
-    /// margin while the pointer is on the row.
+    /// margin while the pointer is on the row. Beside a code block it's
+    /// level with the tools, the block's first row.
     pub(super) fn block_grip(&self, ix: usize, id: BlockId, cx: &mut Context<Self>) -> AnyElement {
         let drag = BlockDrag { editor: cx.entity_id(), ids: self.drag_ids(id), picture: false };
+        let top = match self.core.doc.blocks.get(ix).map(|b| &b.kind) {
+            Some(BlockKind::Code { .. }) => render::CODE_TOOLS_MIDDLE - GRIP / 2.,
+            _ => 2.,
+        };
         div()
             .id(("block-grip", ix))
             .debug_selector(move || format!("block-grip-{ix}"))
             .absolute()
             .left(px(10.))
-            .top(px(2.))
-            .size(px(18.))
+            .top(px(top))
+            .size(px(GRIP))
             .flex()
             .items_center()
             .justify_center()

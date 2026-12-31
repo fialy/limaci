@@ -1,6 +1,6 @@
-//! The first-launch sign-in page (`docs/tasks/signin-first-run.md`): once,
-//! for a brand-new library, at launch; Skip or signing in ends it for
-//! good. In a whole `Workspace` on a temporary library, against a fake
+//! The first launch: the welcome screen (`welcome_screen`), once, for a
+//! brand-new library; and the sign-in page its link opens. Opening the
+//! example, Skip or signing in ends it for good. In a whole `Workspace` on a temporary library, against a fake
 //! server: never the network or the Keychain.
 
 use crate::account_client::{AccountState, MemoryTokens};
@@ -73,6 +73,28 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+/// `launch` on a brand-new library, then its sign-in page: by the welcome
+/// screen's link, or without a server (it has no link then) straight away.
+fn launch_page(cx: &mut TestAppContext, online: bool) -> (Entity<Workspace>, Arc<Fake>, Arc<MemoryTokens>, &mut VisualTestContext) {
+    let (ws, fake, tokens, cx) = launch(cx, Launch { online, at_launch: true });
+    assert!(welcome_shown(cx) && !page_shown(cx), "the welcome screen comes first");
+    if online {
+        click(cx, "welcome-sign-in");
+    } else {
+        ws.update_in(cx, |ws, window, cx| {
+            ws.packs.welcome = None;
+            ws.start_sign_in(true, window, cx)
+        });
+        cx.run_until_parked();
+    }
+    assert!(page_shown(cx) && !welcome_shown(cx));
+    (ws, fake, tokens, cx)
+}
+
+fn welcome_shown(cx: &mut VisualTestContext) -> bool {
+    cx.debug_bounds("welcome-screen").is_some()
+}
+
 fn page_shown(cx: &mut VisualTestContext) -> bool {
     cx.debug_bounds("first-run").is_some()
 }
@@ -85,7 +107,7 @@ fn mark() -> Option<String> {
 fn a_new_library_asks_once_and_skip_ends_it_for_good(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("first-run-skip");
-    let (ws, fake, _, cx) = launch(cx, Launch { online: true, at_launch: true });
+    let (ws, fake, _, cx) = launch_page(cx, true);
     assert!(page_shown(cx), "a brand-new library asks");
     assert!(cx.debug_bounds("first-run-skip").is_some(), "Skip is always there");
     assert_eq!(mark().as_deref(), Some("ask"));
@@ -106,7 +128,58 @@ fn after_skip_the_next_launch_doesnt_ask(cx: &mut TestAppContext) {
     crate::persistence::open_library().unwrap();
     crate::persistence::write_meta(FIRST_RUN_KEY, "done");
     let (_ws, _, _, cx) = launch(cx, Launch { online: true, at_launch: true });
-    assert!(!page_shown(cx));
+    assert!(!welcome_shown(cx) && !page_shown(cx));
+}
+
+/// The very first start: the AI panel is open beside the example, the
+/// welcome screen over all of it, and it's there when that ends. Closed,
+/// it stays closed at the next start.
+#[gpui::test]
+fn a_new_library_starts_with_the_ai_panel_open_and_closing_it_is_remembered(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new_library("first-run-panel");
+    let first = |cx: &mut TestAppContext| {
+        let (ws, _, _, cx) = launch(cx, Launch { online: true, at_launch: true });
+        let welcome = cx.debug_bounds("welcome-screen").expect("the welcome screen");
+        assert_eq!(welcome, gpui::Bounds::new(Default::default(), cx.update(|w, _| w.viewport_size())), "over the whole window");
+        click(cx, "welcome-open");
+        for _ in 0..40 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(100));
+            cx.update(|w, _| w.refresh());
+            cx.run_until_parked();
+        }
+        assert!(!welcome_shown(cx));
+        assert!(ws.read_with(cx, |ws, _| ws.agent_open) && cx.debug_bounds("agent-choose").is_some(), "there when it ends");
+        let title = ws.read_with(cx, |ws, cx| ws.lib(cx).get(ws.current.unwrap()).unwrap().title.text.clone());
+        assert_eq!(title, crate::welcome::skill().0, "beside the example");
+        ws.update_in(cx, |ws, window, cx| ws.toggle_agent(window, cx));
+        cx.executor().advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+    };
+    first(cx);
+    let (ws, cx) = cx.add_window_view(|window, cx| Workspace::new_in(window, cx));
+    cx.run_until_parked();
+    assert!(!ws.read_with(cx, |ws, _| ws.agent_open), "closed is remembered");
+}
+
+/// A library with notes keeps the panel as it was: closed, open, or never
+/// saved at all.
+#[gpui::test]
+fn a_library_from_before_keeps_its_ai_panel_as_it_was(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    for (saved, open) in [(None, false), (Some("0"), false), (Some("1"), true)] {
+        let _dir = crate::persistence::TestDir::new_library("first-run-old-panel");
+        let mut lib = learning_skills_core::Library::new();
+        lib.create_note("SYNC TEST mine", None);
+        crate::persistence::save_changes(&mut lib);
+        if let Some(v) = saved {
+            crate::persistence::write_meta(crate::session::AGENT_OPEN, v);
+        }
+        crate::persistence::open_library().unwrap();
+        assert_eq!(crate::persistence::read_meta(crate::session::AGENT_OPEN).as_deref(), saved, "nothing written");
+        let (ws, _, _, cx) = launch(cx, Launch { online: true, at_launch: true });
+        assert_eq!(ws.read_with(cx, |ws, _| ws.agent_open), open, "{saved:?}");
+    }
 }
 
 #[gpui::test]
@@ -119,7 +192,7 @@ fn a_library_opened_before_this_page_existed_isnt_asked(cx: &mut TestAppContext)
         c.execute("DELETE FROM meta WHERE key = ?", [FIRST_RUN_KEY]).unwrap();
     });
     let (_ws, _, _, cx) = launch(cx, Launch { online: true, at_launch: true });
-    assert!(!page_shown(cx));
+    assert!(!welcome_shown(cx) && !page_shown(cx));
     assert_eq!(mark(), None, "and nothing is written");
 }
 
@@ -127,7 +200,7 @@ fn a_library_opened_before_this_page_existed_isnt_asked(cx: &mut TestAppContext)
 fn signing_in_on_the_page_keeps_the_token_and_ends_it(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("first-run-sign-in");
-    let (ws, fake, tokens, cx) = launch(cx, Launch { online: true, at_launch: true });
+    let (ws, fake, tokens, cx) = launch_page(cx, true);
     assert!(page_shown(cx));
     cx.simulate_input("sam@example.org");
     click(cx, "sign-in-next");
@@ -144,7 +217,7 @@ fn signing_in_on_the_page_keeps_the_token_and_ends_it(cx: &mut TestAppContext) {
 fn a_wrong_code_keeps_the_page_and_skip_still_works(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("first-run-wrong");
-    let (_ws, _, tokens, cx) = launch(cx, Launch { online: true, at_launch: true });
+    let (_ws, _, tokens, cx) = launch_page(cx, true);
     cx.simulate_input("sam@example.org");
     click(cx, "sign-in-next");
     cx.simulate_input("00000000");
@@ -161,7 +234,7 @@ fn a_wrong_code_keeps_the_page_and_skip_still_works(cx: &mut TestAppContext) {
 fn not_online_offers_only_skip_and_sends_nothing(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("first-run-offline");
-    let (ws, fake, _, cx) = launch(cx, Launch { online: false, at_launch: true });
+    let (ws, fake, _, cx) = launch_page(cx, false);
     assert!(page_shown(cx));
     assert!(cx.debug_bounds("first-run-not-online").is_some(), "says why");
     assert!(cx.debug_bounds("sign-in-field").is_none() && cx.debug_bounds("sign-in-next").is_none(), "no way to send anything");
@@ -187,7 +260,7 @@ fn only_the_launch_window_asks(cx: &mut TestAppContext) {
     let _dir = crate::persistence::TestDir::new("first-run-windows");
     // Not at launch (tests, New Window): never asked, mark kept.
     let (_ws, _, _, cx) = launch(cx, Launch { online: true, at_launch: false });
-    assert!(!page_shown(cx));
+    assert!(!welcome_shown(cx) && !page_shown(cx));
     assert_eq!(mark().as_deref(), Some("ask"));
 }
 
@@ -204,7 +277,7 @@ fn inside(cx: &mut VisualTestContext, card: &'static str, selectors: &[&'static 
 fn the_page_has_the_icon_the_promise_the_card_and_the_footer(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("first-run-layout");
-    let (_ws, _, _, cx) = launch(cx, Launch { online: true, at_launch: true });
+    let (_ws, _, _, cx) = launch_page(cx, true);
     for s in ["first-run-icon", "first-run-tagline", "first-run-card", "first-run-footer"] {
         assert!(cx.debug_bounds(s).is_some(), "{s} isn't drawn");
     }
@@ -228,7 +301,7 @@ fn the_page_has_the_icon_the_promise_the_card_and_the_footer(cx: &mut TestAppCon
 fn not_online_the_card_says_so_with_skip_inside(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("first-run-layout-offline");
-    let (_ws, _, _, cx) = launch(cx, Launch { online: false, at_launch: true });
+    let (_ws, _, _, cx) = launch_page(cx, false);
     inside(cx, "first-run-card", &["first-run-not-online", "first-run-skip"]);
     assert!(cx.debug_bounds("first-run-footer").is_some());
 }
@@ -237,7 +310,7 @@ fn not_online_the_card_says_so_with_skip_inside(cx: &mut TestAppContext) {
 fn the_column_sits_in_the_middle_and_the_field_shows_its_focus(cx: &mut TestAppContext) {
     let _look = crate::design::theme_tests::hold_look();
     let _dir = crate::persistence::TestDir::new("first-run-middle");
-    let (_ws, _, _, cx) = launch(cx, Launch { online: true, at_launch: true });
+    let (_ws, _, _, cx) = launch_page(cx, true);
     let page = cx.debug_bounds("first-run").unwrap();
     let (icon, footer) = (cx.debug_bounds("first-run-icon").unwrap(), cx.debug_bounds("first-run-footer").unwrap());
     let (above, below) = (icon.top() - page.top(), page.bottom() - footer.bottom());

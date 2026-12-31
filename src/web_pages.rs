@@ -21,14 +21,16 @@ pub const TOOL: &str = "approve";
 
 /// The chat's line when a switch in Settings stops what runs.
 pub const TURNED_OFF: &str = "Stopped: web search was turned off.";
+pub const TOOL_TURNED_OFF: &str = "Stopped: one of the web tools was switched off. It counts from your next message.";
 pub const TURNED_ASK: &str = "Stopped: \u{201C}Ask before each web search\u{201D} was turned on. It counts from your next message.";
 
 const NOT_GIVEN: &str = "That address wasn't given by the user in this chat, or found by a web search in it, so it isn't opened. Use an address exactly as a search result has it, search for the page, or ask the user for its address.";
 const NOT_NOW: &str = "The web can't be used now.";
 pub const WENT_AROUND: &str = "Stopped: the assistant opened a web page the app hadn't allowed. Turn off web search in Settings \u{203A} AI, then use Send Feedback\u{2026} in the Help menu so it can be fixed.";
 
+/// On, with at least one of its two tools left on (`ai_tools`).
 pub fn on() -> bool {
-    crate::persistence::read_meta(KEY).as_deref() == Some("1")
+    crate::persistence::read_meta(KEY).as_deref() == Some("1") && crate::ai_tools::off().is_ok_and(|off| crate::ai_tools::any_web(&off))
 }
 
 /// What a Claude that's started now may do on the web.
@@ -64,7 +66,7 @@ const NO_ANSWER: &str = "The user didn't answer, so the search wasn't made. Go o
 
 /// A search's text as he's asked about it, and as it's then sent: on one
 /// line, without characters that can't be seen.
-fn visible(q: &str) -> String {
+pub(crate) fn visible(q: &str) -> String {
     let hidden = |c: char| {
         matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
@@ -104,6 +106,7 @@ pub fn on_in_file() -> bool {
     Connection::open_with_flags(crate::persistence::db_path(), flags)
         .and_then(|c| c.query_row("SELECT value FROM meta WHERE key = ?", [KEY], |r| r.get::<_, String>(0)))
         .is_ok_and(|v| v == "1")
+        && crate::ai_tools::off().is_ok_and(|off| crate::ai_tools::any_web(&off))
 }
 
 /// An address as it's compared: the host in lower case, without a default
@@ -162,9 +165,14 @@ fn bare(word: &str) -> Option<String> {
 /// The addresses in what he typed. One at the end of a sentence or in
 /// brackets counts with and without what follows it.
 fn typed_in(text: &str) -> Vec<String> {
+    typed_as(text, address)
+}
+
+/// The same, each as `read` has it.
+fn typed_as(text: &str, read: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let lower = text.to_ascii_lowercase();
     let mut out = Vec::new();
-    let mut both = |whole: &str| out.extend([whole, whole.trim_end_matches(AFTER)].into_iter().filter_map(address));
+    let mut both = |whole: &str| out.extend([whole, whole.trim_end_matches(AFTER)].into_iter().filter_map(&read));
     for (at, _) in lower.match_indices("http") {
         let rest = &text[at..];
         if !lower[at..].starts_with("http://") && !lower[at..].starts_with("https://") {
@@ -227,17 +235,82 @@ pub fn answer(line: &Value) -> Option<Answer> {
     (seen.is_some() || failed).then_some(Answer { id, ok: !failed && !moved, seen })
 }
 
+/// The addresses a web search found, or that he typed in a chat, since the
+/// app started: in memory only, and only for `given`. `Chat::web_found` is
+/// what the AI itself may open.
+static GIVEN: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+const GIVEN_MOST: usize = 20_000;
+
+/// Links he was asked about (`editor::link_ask`): one of them copied into a
+/// message of his doesn't count as his own.
+static DOUBTED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+fn doubted(url: &str) -> bool {
+    let all = DOUBTED.lock().unwrap_or_else(|e| e.into_inner());
+    all.contains(url) || address(url).is_some_and(|a| all.contains(&a))
+}
+
+/// He's asked about `url`. What he typed stays his, and an address the AI
+/// was given stays given: only this `#…` of it doesn't.
+pub(crate) fn doubt(url: &str) {
+    if typed_whole(url) {
+        return;
+    }
+    let page = address(url).filter(|_| !given(url));
+    let whole = page.is_some() || address(url).as_deref() != Some(url);
+    DOUBTED.lock().unwrap_or_else(|e| e.into_inner()).extend(page.into_iter().chain(whole.then(|| url.to_string())));
+}
+
+fn give(urls: impl IntoIterator<Item = String>) {
+    let mut all = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() > GIVEN_MOST {
+        all.clear();
+    }
+    all.extend(urls);
+}
+
+/// The addresses in a message of his, as he typed them.
+pub(crate) fn typed(line: &str) {
+    if let Some(t) = his(line) {
+        give(typed_in(t));
+        // And whole, whatever they go to: for `typed_whole`.
+        give(typed_as(t, |s| Url::parse(s).ok().map(String::from)));
+    }
+}
+
+/// He typed `url` himself, every sign of it.
+pub(crate) fn typed_whole(url: &str) -> bool {
+    !doubted(url) && Url::parse(url).is_ok_and(|u| GIVEN.lock().unwrap_or_else(|e| e.into_inner()).contains(u.as_str()))
+}
+
+/// Addresses the app itself got from Wikimedia Commons (`web_finds`).
+pub(crate) fn looked_up<'a>(urls: impl IntoIterator<Item = &'a str>) {
+    give(urls.into_iter().filter_map(address));
+}
+
+/// The AI didn't make `url` up: it's exactly one that a search found or
+/// that he typed (`GIVEN`), but for its `#…`. The AI may open those without
+/// asking him, so his own click on one tells a website nothing the AI
+/// couldn't have told it.
+pub(crate) fn given(url: &str) -> bool {
+    !doubted(url) && address(url).is_some_and(|a| GIVEN.lock().unwrap_or_else(|e| e.into_inner()).contains(&a))
+}
+
+/// What he typed of a user line. A quiz's first line holds the note's
+/// title, and so does a message about a note (`ask_about`): not his typing
+/// (the assistant can make and rename notes).
+fn his(line: &str) -> Option<&str> {
+    (!line.starts_with(crate::quiz::SHOWN)).then(|| learning_skills_store::chat::own_words(line))
+}
+
 /// `address(url)`, if he gave it or a search found it.
 fn allowed(url: &str, typed: &[Line], found: &HashSet<String>) -> Option<String> {
     let a = address(url)?;
-    // A quiz's first line holds the note's title, and so does a message
-    // about a note (`ask_about`): not his typing (the assistant can make
-    // and rename notes).
-    let his = typed.iter().filter_map(|l| match l {
-        Line::User(t) if !t.starts_with(crate::quiz::SHOWN) => Some(learning_skills_store::chat::own_words(t)),
+    let typed = typed.iter().filter_map(|l| match l {
+        Line::User(t) => his(t),
         _ => None,
     });
-    (found.contains(&a) || his.flat_map(typed_in).any(|t| t == a)).then_some(a)
+    (found.contains(&a) || typed.flat_map(typed_in).any(|t| t == a)).then_some(a)
 }
 
 /// The answer Claude Code reads.
@@ -260,6 +333,8 @@ impl Chat {
         let input = &args["input"];
         let answer = if !self.may_use_web() {
             no(NOT_NOW)
+        } else if let Some(Err(off)) = args["tool_name"].as_str().map(crate::ai_tools::check) {
+            no(&off)
         } else if args["tool_name"] == "WebSearch" {
             let q = visible(input["query"].as_str().unwrap_or_default());
             if q.is_empty() {
@@ -289,7 +364,11 @@ impl Chat {
     /// He said yes to the search `call` (`Verdict::Ask`): that text and
     /// nothing else (a list of sites, say, wasn't on the card).
     pub(crate) fn search_allowed(&self, call: &Value) -> Vec<Value> {
-        text(if self.may_use_web() { json!({ "behavior": "allow", "updatedInput": call }) } else { no(NOT_NOW) })
+        text(match crate::ai_tools::check("WebSearch") {
+            Err(off) => no(&off),
+            Ok(()) if self.may_use_web() => json!({ "behavior": "allow", "updatedInput": call }),
+            Ok(()) => no(NOT_NOW),
+        })
     }
 
     /// What Claude's web tools gave. True: a page was opened that the app
@@ -301,6 +380,7 @@ impl Chat {
         match a.seen {
             None => false,
             Some(Seen::Found(urls)) => {
+                give(urls.iter().cloned());
                 self.web_found.extend(urls);
                 false
             }
@@ -317,10 +397,18 @@ impl Chat {
 impl crate::app::Workspace {
     /// A web switch was changed in Settings. Claude Code keeps what it was
     /// started with, so a reply or a Live that has more than he allows now
-    /// stops. One that would get more has it from the next message (Live:
-    /// from its next start).
-    pub(crate) fn web_changed(&mut self, cx: &mut gpui::Context<Self>) {
-        let why = match (self.chat.read(cx).web_run, Web::now()) {
+    /// stops. One that would get more has it from the next message (in Live
+    /// too: `LiveSession::is_old`). `tool_off`: one of the two web tools was
+    /// switched off (`ai_tools`); what runs may have it, so it stops.
+    pub(crate) fn web_changed(&mut self, tool_off: bool, cx: &mut gpui::Context<Self>) {
+        // The last turn's web, and what each running Live was started with.
+        let mut held = vec![self.chat.read(cx).web_run];
+        held.extend(self.live_session.as_ref().map(|s| s.web));
+        let me = cx.entity_id();
+        crate::shared::for_other_windows(cx, me, |ws, _, _| held.extend(ws.live_session.as_ref().map(|s| s.web)));
+        let held = [Web::On, Web::Ask].into_iter().find(|w| held.contains(w)).unwrap_or(Web::Off);
+        let why = match (held, Web::now()) {
+            (Web::On | Web::Ask, _) if tool_off => TOOL_TURNED_OFF,
             (Web::On | Web::Ask, Web::Off) => TURNED_OFF,
             (Web::On, Web::Ask) => TURNED_ASK,
             _ => return,

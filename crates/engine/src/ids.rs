@@ -183,6 +183,36 @@ pub fn keep_ids(old: &[Block], new: &mut [Block]) {
     assign(new, &mut k, &matched, &o, &mut fresh);
 }
 
+/// Tables of `current` that only look changed since `base` was shown,
+/// because Markdown can't hold all of them (underline, spaces at a cell's
+/// ends, widths): as `base` has them, where `ours` changed or deleted
+/// them. A table is merged cell by cell, so its row would else come back
+/// when deleted, and its cell be kept twice, with nobody else's edit in
+/// it. One `ours` left alone stays as stored.
+pub fn tables_as_edited(base: &[Block], ours: &[Block], current: &mut [Block]) {
+    fn find(blocks: &[Block], id: BlockId) -> Option<&Block> {
+        blocks.iter().find_map(|b| if b.id == id { Some(b) } else { find(&b.children, id) })
+    }
+    for b in current {
+        tables_as_edited(base, ours, &mut b.children);
+        if !matches!(b.kind, BlockKind::Table(_)) {
+            continue;
+        }
+        let Some(was) = find(base, b.id) else { continue };
+        if find(ours, b.id).is_some_and(|o| shallow(o) == shallow(was)) {
+            continue;
+        }
+        let alone = Document { blocks: vec![Block { children: Vec::new(), depth: 0, ..b.clone() }], ..Default::default() };
+        let shown = learning_skills_core::format::markdown::from_markdown(&crate::body_markdown(&alone));
+        if let [shown] = &shown[..]
+            && let (BlockKind::Table(s), BlockKind::Table(w)) = (&shallow(shown).kind, &shallow(was).kind)
+            && s == w
+        {
+            b.kind = was.kind.clone();
+        }
+    }
+}
+
 /// Give every block of `new` (parsed from Markdown, to go after `old`) a
 /// fresh random id, its table cells too, none equal to one of `old`'s or
 /// to another in `new`: added blocks, never matched to blocks already

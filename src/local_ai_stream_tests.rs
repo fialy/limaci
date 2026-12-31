@@ -116,7 +116,7 @@ fn a_body_until_close_and_a_body_with_a_length() {
 #[test]
 fn a_long_line_or_a_long_answer_stops() {
     let words = |r: Result<(), LineError>| match r {
-        Err(LineError::Words(w)) => w,
+        Err(LineError::Words(w) | LineError::Long(w)) => w,
         Err(LineError::Read(e)) => panic!("{e}"),
         Ok(()) => panic!("it went on"),
     };
@@ -390,8 +390,8 @@ fn bad_tool_calls_end_the_turn_or_go_back_to_the_model() {
 
 #[test]
 fn the_programs_errors_in_plain_words() {
-    assert_eq!(error_words(401, ""), "This program asks for a key. Robora can\u{2019}t use one yet.");
-    assert_eq!(error_words(403, "{\"error\":\"x\"}"), "This program asks for a key. Robora can\u{2019}t use one yet.");
+    assert_eq!(error_words(401, ""), "This program asks for a key. Limaci can\u{2019}t use one yet.");
+    assert_eq!(error_words(403, "{\"error\":\"x\"}"), "This program asks for a key. Limaci can\u{2019}t use one yet.");
     for said in [
         r#"{"error":{"message":"This model's maximum context length is 4096 tokens"}}"#,
         r#"{"error":"the request exceeds the available context size, try increasing it"}"#,
@@ -665,18 +665,31 @@ fn a_bad_call_ends_the_turn_and_nothing_is_run() {
     }
 }
 
+/// Past the limit it stops; the words say the same number.
 #[test]
-fn eight_rounds_at_most() {
-    let scripts = (0..12).map(|i| vec![Send(sse(&[call(0, Some(&format!("c{i}")), Some("search"), "{\"query\":\"x\"}")]))]).collect();
+fn a_turn_stops_after_its_most_rounds() {
+    let scripts = (0..MAX_ROUNDS + 4).map(|i| vec![Send(sse(&[call(0, Some(&format!("c{i}")), Some("search"), "{\"query\":\"x\"}")]))]).collect();
     let (base, seen) = serve(scripts);
     let t = turn(&base);
     assert_eq!(error(&t.events), Some(TOO_MANY_ROUNDS));
-    assert_eq!(t.ran.len(), 8);
+    assert!(TOO_MANY_ROUNDS.contains(&format!("after {MAX_ROUNDS} rounds")));
+    assert_eq!(t.ran.len(), MAX_ROUNDS);
     let mut asked = 0;
     while seen.recv_timeout(Duration::from_millis(300)).is_ok() {
         asked += 1;
     }
-    assert_eq!(asked, 8);
+    assert_eq!(asked, MAX_ROUNDS);
+}
+
+/// A skill in pieces, one call a round (a look, a title, seven notes),
+/// gets to its answer.
+#[test]
+fn a_skill_in_pieces_fits_in_one_turn() {
+    let mut scripts: Vec<Vec<Step>> = (0..9).map(|i| vec![Send(sse(&[call(0, Some(&format!("c{i}")), Some("search"), "{\"query\":\"x\"}")]))]).collect();
+    scripts.push(vec![Send(sse(&[text("Seven pieces.")]))]);
+    let (base, _seen) = serve(scripts);
+    let t = turn(&base);
+    assert_eq!((error(&t.events), t.ran.len(), texts(&t.events).as_str()), (None, 9, "Seven pieces."));
 }
 
 #[test]
@@ -687,7 +700,7 @@ fn errors_in_plain_words() {
     assert_eq!(error(&t.events), Some(format!("Nothing is listening at http://127.0.0.1:{port}. Is the program running, with its server on?").as_str()));
     done(&t.events);
     for (answer, words) in [
-        ("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string(), "This program asks for a key. Robora can\u{2019}t use one yet."),
+        ("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n".to_string(), "This program asks for a key. Limaci can\u{2019}t use one yet."),
         (
             {
                 let b = r#"{"error":{"message":"No models loaded. Please load a model."}}"#;
@@ -879,4 +892,16 @@ fn nothing_of_the_text_goes_to_stderr() {
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
     assert!(!stderr.contains("SECRET") && !stdout.contains("SECRET"), "{stdout}\n{stderr}");
+}
+
+/// Every tool switched off (`ai_tools`): no `tools` at all, as some
+/// programs refuse an empty list.
+#[test]
+fn with_no_tools_the_question_names_none() {
+    let (base, seen) = serve(vec![vec![Send(sse(&[text("Hello.")]))]]);
+    let (tx, rx) = async_channel::unbounded();
+    run_turn("Hi", Asking { base: &base, model: "qwen-local", tools: &[], limits: fast() }, &mut Vec::new(), |_, _| unreachable!("no tools"), &tx);
+    assert!(rx.try_recv().is_ok());
+    let s = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(s.body.get("tools").is_none(), "{}", s.body);
 }

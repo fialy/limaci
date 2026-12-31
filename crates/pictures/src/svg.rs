@@ -57,6 +57,7 @@ fn parse(bytes: &[u8], with_fonts: bool) -> Result<usvg::Tree, String> {
     if bytes.len() as u64 > MAX_SVG_BYTES {
         return Err(format!("too big ({:.1} MB; at most 2 MB)", bytes.len() as f64 / 1_048_576.));
     }
+    stays_small(&text_of(bytes)?)?;
     let tree = usvg::Tree::from_data(bytes, &options(with_fonts)).map_err(|e| e.to_string())?;
     let s = tree.size();
     if !(s.width() >= 1. && s.height() >= 1.) {
@@ -138,7 +139,134 @@ fn text_of(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
     String::from_utf8(out).map(Into::into).map_err(|_| "not UTF-8 text".to_string())
 }
 
+// Changing what's refused here: raise `PICTURE_RULES` (the store's assets),
+// so devices try a refused picture again.
+
+/// The most entities a drawing may have: an editor's own come to a dozen.
+const MAX_NAMES: usize = 100;
+
+/// The most different `xmlns:` prefixes: an editor's own come to a dozen.
+const MAX_PREFIXES: usize = 40;
+
+/// The most attributes one element may have: a drawing's has a dozen or two.
+const MAX_ATTRIBUTES: usize = 500;
+
+/// Whether reading `text` as XML stays small, before it's read. Entities
+/// may add at most `MAX_SVG_BYTES` once each `&name;` is its text: a
+/// megabyte named a hundred thousand times is a small file, and the parser
+/// has no limit of its own for that. It also copies every prefix into each
+/// element inside that adds one, and compares an element's attributes each
+/// with each, so those are counted too. What's in a comment is counted as
+/// well: a drawing has none of them there. Attributes with one name are
+/// told apart by their prefixes' addresses, so those are short; and no
+/// entity ends inside a tag (its attributes would run on into the next's).
+fn stays_small(text: &str) -> Result<(), String> {
+    const TOO_MUCH: &str = "it repeats itself too much";
+    if text.split('<').skip(1).any(|tag| attributes(tag).0 > MAX_ATTRIBUTES) {
+        return Err(TOO_MUCH.into());
+    }
+    let mut prefixes = std::collections::HashSet::new();
+    let mut addresses = Vec::new();
+    for (i, x) in text.match_indices("xmlns:") {
+        let rest = &text[i + x.len()..];
+        let name = name_at(rest).ok_or(TOO_MUCH)?;
+        prefixes.insert(name);
+        if let Some(v) = rest[name.len()..].trim_start_matches(XML_SPACE).strip_prefix('=')
+            && let v = v.trim_start_matches(XML_SPACE)
+            && let Some(q) = v.bytes().next().filter(|b| matches!(b, b'"' | b'\''))
+        {
+            let end = v.as_bytes()[1..].iter().take(MAX_NAME + 1).position(|b| *b == q).ok_or(TOO_MUCH)?;
+            addresses.push(&v[1..=end]);
+        }
+        if prefixes.len() > MAX_PREFIXES {
+            return Err(TOO_MUCH.into());
+        }
+    }
+    let mut entities: Vec<(&str, &str)> = Vec::new();
+    for (i, x) in text.match_indices("<!ENTITY") {
+        // `<!ENTITY name "text">`. The parser puts a `%` one in the text
+        // too; one from outside (`SYSTEM`) it never reads.
+        let rest = text[i + x.len()..].trim_start_matches(XML_SPACE);
+        let rest = rest.strip_prefix('%').unwrap_or(rest).trim_start_matches(XML_SPACE);
+        let name = name_at(rest).ok_or(TOO_MUCH)?;
+        let rest = rest[name.len()..].trim_start_matches(XML_SPACE);
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) else { continue };
+        let Some((value, _)) = rest[1..].split_once(quote) else { continue };
+        let ends_in_a_tag = value.rsplit_once('<').is_some_and(|(_, tag)| !attributes(tag).1);
+        if entities.len() == MAX_NAMES || ends_in_a_tag {
+            return Err(TOO_MUCH.into());
+        }
+        entities.push((name, value));
+    }
+    if entities.is_empty() {
+        return Ok(());
+    }
+    // How many times `t` names each entity.
+    let named = |t: &str| {
+        let mut n = vec![0u64; entities.len()];
+        for (i, _) in t.match_indices('&') {
+            let rest = &t.as_bytes()[i + 1..];
+            let Some(end) = rest.iter().take(MAX_NAME + 1).position(|b| *b == b';') else { continue };
+            for (e, (name, _)) in entities.iter().enumerate() {
+                n[e] += u64::from(name.as_bytes() == &rest[..end]);
+            }
+        }
+        n
+    };
+    let inside: Vec<Vec<u64>> = entities.iter().map(|(_, v)| named(v)).collect();
+    let length = |sizes: &[u64], n: &[u64]| sizes.iter().zip(n).fold(0u64, |a, (s, n)| a.saturating_add(s.saturating_mul(*n)));
+    // Each one's text with those in it, as deep as the parser goes (10).
+    let own: Vec<u64> = entities.iter().map(|(_, v)| v.len() as u64).collect();
+    let mut sizes = own.clone();
+    for _ in 0..10 {
+        sizes = own.iter().zip(&inside).map(|(o, n)| o.saturating_add(length(&sizes, n))).collect();
+    }
+    if length(&sizes, &named(text)) > MAX_SVG_BYTES || addresses.iter().any(|a| length(&sizes, &named(a)) > MAX_NAME as u64) {
+        return Err(TOO_MUCH.into());
+    }
+    Ok(())
+}
+
+/// The attributes of the element `tag` starts with (what's after its `<`,
+/// up to the next one: a value has none): its `=` outside quotes. And
+/// whether the tag ends (its `>`). A comment, a CDATA piece or a
+/// declaration has none, however many `=` are drawn in it.
+fn attributes(tag: &str) -> (usize, bool) {
+    if tag.starts_with(['!', '?']) {
+        return (0, true);
+    }
+    let mut quote = None;
+    let mut n = 0;
+    for b in tag.bytes() {
+        match (b, quote) {
+            (b, Some(q)) if b == q => quote = None,
+            (_, Some(_)) => {}
+            (b'"' | b'\'', None) => quote = Some(b),
+            (b'=', None) => n += 1,
+            (b'>', None) => return (n, true),
+            _ => {}
+        }
+    }
+    (n, false)
+}
+
+/// The longest name `stays_small` reads, in bytes.
+const MAX_NAME: usize = 200;
+
+/// XML's own spaces. Rust's `is_whitespace` has more, and the parser takes
+/// some of those (U+1680) as letters of a name.
+const XML_SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+
+/// The name `s` starts with, up to a character no name has; `None` when it
+/// goes on past `MAX_NAME` (never read further, so many stay quick).
+fn name_at(s: &str) -> Option<&str> {
+    let ends = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'"' | b'\'' | b'<' | b'>' | b'&' | b';' | b'/');
+    let end = s.as_bytes().iter().take(MAX_NAME + 1).position(ends).or((s.len() <= MAX_NAME).then_some(s.len()))?;
+    Some(&s[..end])
+}
+
 fn parse_xml(text: &str) -> Result<roxmltree::Document<'_>, String> {
+    stays_small(text)?;
     let opt = roxmltree::ParsingOptions { allow_dtd: true, nodes_limit: MAX_NODES, ..Default::default() };
     roxmltree::Document::parse_with_options(text, opt).map_err(|e| e.to_string())
 }
@@ -197,11 +325,14 @@ const PRESENTATION: &[&str] = &[
 /// `<style>` or a `style` attribute, has only presentation properties,
 /// no escapes, `@` rules or functions other than colours and `url(#id)`.
 /// No processing instruction. Entities are read as their text first, so
-/// none hides a name or a link. Pictures and sync keep `check`.
+/// none hides a name or a link, and the start of the file (`prolog`) and
+/// the prefixes (`own_prefixes`) mean the same to XML and to a web page's
+/// HTML parser. Pictures and sync keep `check`.
 pub fn check_shared(bytes: &[u8]) -> Result<(), String> {
     check(bytes)?;
     let text = text_of(bytes)?;
     let doc = parse_xml(&text)?;
+    prolog(&text)?;
     for node in doc.descendants() {
         match node.node_type() {
             roxmltree::NodeType::PI => return Err("a processing instruction".into()),
@@ -224,7 +355,93 @@ pub fn check_shared(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// What comes before the drawing, which isn't in the tree `check_shared`
+/// walks: the XML line and the DOCTYPE. A web page's HTML parser ends each
+/// at its first `>`, even inside quotes, and reads the rest as markup. So
+/// neither holds a `<` or `>` of its own, and between a DOCTYPE's brackets
+/// there's only what Illustrator writes: `<!ENTITY ns_svg "http://…">`,
+/// names for addresses, each used as a whole `xmlns` value and nowhere
+/// else (HTML knows no such names, so anywhere else the two would read
+/// different things).
+fn prolog(text: &str) -> Result<(), String> {
+    let odd = || "a DOCTYPE or XML line a drawing in a pack can't have".to_string();
+    let mut s = text.trim_start_matches('\u{feff}');
+    loop {
+        s = s.trim_start();
+        // A comment is in the tree, and checked there.
+        if let Some(r) = s.strip_prefix("<!--") {
+            s = r.split_once("-->").ok_or_else(odd)?.1;
+        } else if let Some(r) = s.strip_prefix("<?") {
+            let (line, after) = r.split_once("?>").ok_or_else(odd)?;
+            if line.contains(['<', '>']) {
+                return Err(odd());
+            }
+            s = after;
+        } else {
+            break;
+        }
+    }
+    let Some(r) = s.strip_prefix("<!DOCTYPE") else { return Ok(()) };
+    let at = r.find(['[', '>']).ok_or_else(odd)?;
+    let (outside, r) = r.split_at(at);
+    // An odd quote: the bracket found is inside one.
+    if outside.contains(['<', '\'']) || outside.matches('"').count() % 2 == 1 {
+        return Err(odd());
+    }
+    let Some(mut r) = r.strip_prefix('[') else { return Ok(()) };
+    let body = loop {
+        r = r.trim_start();
+        if let Some(end) = r.strip_prefix(']') {
+            break end.trim_start().strip_prefix('>').ok_or_else(odd)?;
+        }
+        let (name, rest) = r.strip_prefix("<!ENTITY").and_then(|d| d.trim_start().split_once(char::is_whitespace)).ok_or_else(odd)?;
+        let (address, rest) = rest.trim_start().strip_prefix('"').and_then(|v| v.split_once('"')).ok_or_else(odd)?;
+        let plain_address = address.starts_with("http://") && address.chars().all(|c| c.is_ascii_alphanumeric() || ":/.#_-".contains(c));
+        if !is_entity_name(name) || !plain_address {
+            return Err(odd());
+        }
+        r = rest.trim_start().strip_prefix('>').ok_or_else(odd)?;
+    };
+    for (i, _) in body.match_indices("&ns_") {
+        let attribute = body[..i].strip_suffix("=\"").and_then(|b| b.rsplit(char::is_whitespace).next());
+        let of_xmlns = attribute.is_some_and(|a| a == "xmlns" || a.strip_prefix("xmlns:").is_some_and(|p| p.chars().all(|c| c.is_ascii_alphanumeric())));
+        let whole = body[i + 1..].split_once(';').is_some_and(|(name, after)| is_entity_name(name) && after.starts_with('"'));
+        if !of_xmlns || !whole {
+            return Err(odd());
+        }
+    }
+    Ok(())
+}
+
+/// `ns_…`: no name HTML knows has a `_`.
+fn is_entity_name(name: &str) -> bool {
+    name.starts_with("ns_") && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `xlink`, `xml` and `xmlns` stand for what they always do: an HTML
+/// parser takes `xlink:href` for a link by its prefix alone, in any case,
+/// whatever namespace the file gives that prefix.
+fn own_prefixes(node: &roxmltree::Node) -> Result<(), String> {
+    for n in node.namespaces() {
+        let Some(prefix) = n.name() else { continue };
+        // Asked for every element: nothing is copied.
+        let is = |own: &str| prefix.eq_ignore_ascii_case(own);
+        let own = if is("xlink") {
+            prefix == "xlink" && n.uri() == XLINK_NS
+        } else if is("xml") {
+            prefix == "xml" && n.uri() == XML_NS
+        } else {
+            !is("xmlns")
+        };
+        if !own {
+            return Err(format!("a prefix that isn't what it says ({prefix:?})"));
+        }
+    }
+    Ok(())
+}
+
 fn element(node: &roxmltree::Node) -> Result<(), String> {
+    own_prefixes(node)?;
     let tag = node.tag_name();
     // A web page's HTML parser ignores `xmlns`: under a default namespace
     // that isn't SVG's, an XML `<x:script>` is still `<script>` there.
@@ -234,7 +451,8 @@ fn element(node: &roxmltree::Node) -> Result<(), String> {
     match tag.namespace() {
         None | Some(SVG_NS) if ELEMENTS.contains(&tag.name()) => {}
         // Never drawn, but inside a web page any element in an SVG is an
-        // SVG element: no handler, and its style checked.
+        // SVG element, its attributes' names in any case: no handler, a
+        // link only inside the file, and its styling checked.
         // Only written with its prefix (`inkscape:page`), which an HTML
         // parser keeps as an odd name of its own. This backs up the
         // default-namespace refusal above: loosening that mustn't let an
@@ -243,17 +461,25 @@ fn element(node: &roxmltree::Node) -> Result<(), String> {
             if !written_with_prefix(node) {
                 return Err(format!("an element a drawing in a pack can't have ({:?})", tag.name()));
             }
-            for a in node.attributes().filter(|a| a.namespace().is_none()) {
-                if a.name().to_ascii_lowercase().starts_with("on") {
-                    return Err(format!("an attribute a drawing in a pack can't have ({:?})", a.name()));
-                }
-                if a.name() == "style" {
-                    declarations(a.value())?;
+            for a in node.attributes() {
+                let name = a.name().to_ascii_lowercase();
+                match a.namespace() {
+                    None if name.starts_with("on") || name == "src" => return Err(format!("an attribute a drawing in a pack can't have ({:?})", a.name())),
+                    None if name == "style" => declarations(a.value())?,
+                    None if PRESENTATION.contains(&name.as_str()) => css_value(a.value())?,
+                    None if name == "href" => local_href(a.value())?,
+                    Some(XLINK_NS) if name == "href" => local_href(a.value())?,
+                    _ => {}
                 }
             }
             return Ok(());
         }
         _ => return Err(format!("an element a drawing in a pack can't have ({:?})", tag.name())),
+    }
+    // Inside a web page these two hold HTML, where a `<style>` is read by
+    // other rules (`&#42;` stays as written): only text in them.
+    if matches!(tag.name(), "title" | "desc") && node.children().any(|c| c.is_element()) {
+        return Err(format!("an element inside its {:?}", tag.name()));
     }
     for a in node.attributes() {
         let (name, value) = (a.name(), a.value());
@@ -330,15 +556,40 @@ fn declarations(css: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// CSS with its comments taken out; one left open is refused.
+/// CSS with its comments taken out; one left open is refused. So is a
+/// `/*` between quotes or brackets, where it needn't start a comment
+/// (`url(/*)` is an address), quotes left open at the end of a line, and
+/// brackets left open.
 fn no_comments(css: &str) -> Result<String, String> {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
-    while let Some(i) = rest.find("/*") {
-        out.push_str(&rest[..i]);
-        out.push(' ');
-        let end = rest[i + 2..].find("*/").ok_or("a style comment that isn't closed")?;
-        rest = &rest[i + 2 + end + 2..];
+    let mut quote = None;
+    let mut open = 0usize;
+    while let Some(i) = rest.find(['"', '\'', '/', '(', ')', '\n', '\r', '\u{c}']) {
+        let c = rest[i..].chars().next().unwrap_or_default();
+        if c == '/' && rest[i..].starts_with("/*") {
+            if quote.is_some() || open > 0 {
+                return Err("a style comment between quotes or brackets".into());
+            }
+            out.push_str(&rest[..i]);
+            out.push(' ');
+            let end = rest[i + 2..].find("*/").ok_or("a style comment that isn't closed")?;
+            rest = &rest[i + 2 + end + 2..];
+            continue;
+        }
+        match (c, quote) {
+            ('"' | '\'', None) => quote = Some(c),
+            (c, Some(q)) if c == q => quote = None,
+            ('\n' | '\r' | '\u{c}', Some(_)) => return Err("a style with quotes left open".into()),
+            ('(', None) => open += 1,
+            (')', None) => open = open.saturating_sub(1),
+            _ => {}
+        }
+        out.push_str(&rest[..=i]);
+        rest = &rest[i + 1..];
+    }
+    if quote.is_some() || open > 0 {
+        return Err("a style with quotes or brackets left open".into());
     }
     out.push_str(rest);
     Ok(out)
@@ -355,7 +606,10 @@ fn css_value(v: &str) -> Result<(), String> {
     while let Some(i) = rest.find('(') {
         let name = rest[..i].rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).next().unwrap_or_default();
         let close = rest[i..].find(')').ok_or("a style value that isn't closed")? + i;
-        let inside = rest[i + 1..close].trim().trim_matches(['"', '\'']);
+        let inside = rest[i + 1..close].trim();
+        // Quotes only as a pair: `url(#a")` is a broken address, and the
+        // quote in it opens nothing.
+        let inside = ['"', '\''].iter().find_map(|&q| inside.strip_prefix(q)?.strip_suffix(q)).unwrap_or(inside);
         let fine = match name {
             "rgb" | "rgba" | "hsl" | "hsla" => !inside.contains('('),
             "url" => inside.strip_prefix('#').is_some_and(is_id),
@@ -558,6 +812,57 @@ mod tests {
         let wide = format!("<!DOCTYPE svg [<!ENTITY g \"<g/><g/><g/><g/>\">]><svg xmlns=\"http://www.w3.org/2000/svg\">{}</svg>", "&g;".repeat(MAX_NODES as usize / 4 + 10));
         assert!(wide.len() as u64 <= MAX_SVG_BYTES);
         assert!(check(wide.as_bytes()).is_err(), "past MAX_NODES: refused");
+    }
+
+    /// A small file that says a long text over and over, by an entity or
+    /// through others, is refused before it's read; so is one with prefixes
+    /// without end. The parser's own limits stop none of these.
+    #[test]
+    fn a_small_file_that_grows_when_read_is_refused() {
+        let svg = |dtd: &str, attrs: &str, body: &str| format!("<!DOCTYPE svg [{dtd}]><svg xmlns=\"http://www.w3.org/2000/svg\" {attrs}>{body}</svg>");
+        let long = "A".repeat(100_000);
+        let one = format!("<!ENTITY a \"{long}\">");
+        let through = format!("<!ENTITY a '{long}'><!ENTITY b \"{}\"><!ENTITY c '&b;&b;'>", "&a;".repeat(20));
+        let nested: String = (0..300).map(|i| format!("<g xmlns:p{i}=\"urn:x\">")).collect::<String>() + &"</g>".repeat(300);
+        let names: String = (0..300).map(|i| format!("<!ENTITY n{i} \"x\">")).collect();
+        for (name, f) in [
+            ("in an attribute", svg(&one, &format!("d=\"{}\"", "&a;".repeat(100)), "")),
+            ("in text", svg(&one, "", &format!("<text>{}</text>", "&a;".repeat(100)))),
+            ("through others", svg(&through, "", "<text>&c;</text>")),
+            ("prefixes", svg("", "", &nested)),
+            ("entities", svg(&names, "", "")),
+            // U+1680 is a space to Rust and a letter to the parser.
+            ("an odd letter in a name", svg(&format!("<!ENTITY a\u{1680}b \"{long}\">"), "", &format!("<text>{}</text>", "&a\u{1680}b;".repeat(100)))),
+            ("an odd first letter", svg(&format!("<!ENTITY \u{1680}a \"{long}\">"), "", &format!("<text>{}</text>", "&\u{1680}a;".repeat(100)))),
+            ("a % one", svg(&format!("<!ENTITY % a \"{long}\">"), "", &format!("<text>{}</text>", "&a;".repeat(100)))),
+            ("odd letters in prefixes", svg("", "", &nested.replace("xmlns:p", "xmlns:p\u{1680}"))),
+            ("attributes", svg("", &(0..600).map(|i| format!("a{i}='=>' ")).collect::<String>(), "")),
+            ("attributes after an odd quote", svg("", "", &format!("<!-- ' <x \" --><g {}/>", (0..600).map(|i| format!("a{i}=\"\" ")).collect::<String>()))),
+            ("open tags in entities", {
+                let open: String = (0..20).map(|e| format!("<!ENTITY e{e} \"<g {}\">", (0..400).map(|i| format!("a{e}x{i}='' ")).collect::<String>())).collect();
+                svg(&open, "", &(0..20).map(|e| format!("&e{e};")).collect::<String>())
+            }),
+            ("long addresses", svg("", &(0..30).map(|i| format!("xmlns:p{i}=\"{}{i}\" ", "u".repeat(1000))).collect::<String>(), "")),
+            ("long addresses by entity", svg(&format!("<!ENTITY u \"{}\">", "u".repeat(1000)), &(0..30).map(|i| format!("xmlns:p{i} = '&u;{i}' ")).collect::<String>(), "")),
+            ("a long prefix", svg("", &format!("xmlns:{}=\"urn:x\"", "p".repeat(300)), "")),
+        ] {
+            assert!((f.len() as u64) < MAX_SVG_BYTES);
+            let t = std::time::Instant::now();
+            assert_eq!(check(f.as_bytes()), Err("it repeats itself too much".into()), "{name}");
+            assert!(check_shared(f.as_bytes()).is_err(), "{name}");
+            assert!(t.elapsed() < std::time::Duration::from_millis(500), "{name}: {:?}", t.elapsed());
+        }
+        // A comment full of the word: harmless, and read as quickly.
+        for filler in ["<!ENTITY".repeat(200_000), "<!ENTITY a ".repeat(150_000), "xmlns:".repeat(300_000)] {
+            let t = std::time::Instant::now();
+            let _ = check(svg("", "", &format!("<!--{filler}-->")).as_bytes());
+            assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}: {:?}", &filler[..12], t.elapsed());
+        }
+        // A banner drawn with `=` is no attribute.
+        assert!(check(svg("", "", &format!("<!-- {} --><g/>", "=".repeat(2000))).as_bytes()).is_ok());
+        // As it is once unpacked: 2 MB may still be added, and used.
+        assert!(check(svg(&one, "", &format!("<text>{}</text>", "&a;".repeat(20))).as_bytes()).is_ok());
+        assert!(check(svg("<!ENTITY ns_svg \"http://www.w3.org/2000/svg\">", "xmlns:s=\"&ns_svg;\"", &"<g xmlns:s=\"&ns_svg;\"/>".repeat(1000)).as_bytes()).is_ok());
     }
 
     #[cfg(feature = "render")]

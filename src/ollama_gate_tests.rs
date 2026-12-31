@@ -13,9 +13,12 @@ fn the_apps_turn_sends_its_calls_to_the_gate() {
     let src = include_str!("ollama.rs");
     let start = src.find("pub fn run_turn(").unwrap();
     let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
-    assert!(body.contains("run_turn_with(user_msg, host, model, history, tx, &mcp::dispatch_pub)"), "{body}");
+    assert!(body.contains("run_turn_with(user_msg, host, model, room, history, tx, &mcp::dispatch_pub)"), "{body}");
     assert_eq!(body.matches("run_turn_with(").count(), 1, "{body}");
 }
+
+/// Room for all of it.
+const ROOM: crate::ollama_room::Room = crate::ollama_room::Room { ask: Some(16_384), tokens: 16_384, more: true, think: None };
 
 /// A fake Ollama: one answer per request, in order; the requests' bodies.
 fn fake(answers: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -101,7 +104,7 @@ fn its_tools_go_through_the_apps_gate(cx: &mut gpui::TestAppContext) {
         crate::ai_journal::set_caller_turn(Some(TURN));
         let (tx, rx) = async_channel::unbounded();
         let mut history = Vec::new();
-        run_turn_with("SYNC TEST do the things", &host, "m", &mut history, &tx, &|n, args| {
+        run_turn_with("SYNC TEST do the things", &host, "m", ROOM, &mut history, &tx, &|n, args| {
             let (reply, got) = std::sync::mpsc::channel();
             calls_tx.send(crate::mcp_bridge::Call::new(n, args.clone(), reply)).map_err(|_| "the test is over".to_string())?;
             let parts = got.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "the app didn't answer".to_string())??;
@@ -196,7 +199,7 @@ fn a_handed_file_reaches_ollama_fenced(cx: &mut gpui::TestAppContext) {
         crate::ai_journal::set_caller_turn(Some(TURN));
         let (tx, _rx) = async_channel::unbounded();
         let mut history = Vec::new();
-        run_turn_with("SYNC TEST what's in the file?", &host, "m", &mut history, &tx, &|n, args| {
+        run_turn_with("SYNC TEST what's in the file?", &host, "m", ROOM, &mut history, &tx, &|n, args| {
             let (reply, got) = std::sync::mpsc::channel();
             calls_tx.send(crate::mcp_bridge::Call::new(n, args.clone(), reply)).map_err(|_| "the test is over".to_string())?;
             let parts = got.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "the app didn't answer".to_string())??;
@@ -224,4 +227,107 @@ fn a_handed_file_reaches_ollama_fenced(cx: &mut gpui::TestAppContext) {
     assert!(crate::ai_ask::question().is_none(), "nothing asked");
     assert_eq!((md(target, cx), md(locked, cx)), before, "nothing changed");
     assert_eq!(crate::ai_journal::journal().entries.len(), journal, "nothing journalled");
+}
+
+/// A skill in pieces, one call a round: a look, a title, seven notes. The
+/// turn gets to its answer.
+#[test]
+fn a_skill_in_pieces_fits_in_one_turn() {
+    let mut answers = vec![tool_call("list_notes", json!({ "parent": "1" })), tool_call("run_command", json!({ "id": "note.rename", "args": { "note": "1", "title": "Bake bread" } }))];
+    answers.extend((1..=7).map(|n| tool_call("create_note", json!({ "title": format!("Piece {n}"), "parent": "1" }))));
+    answers.push(json!({ "message": { "role": "assistant", "content": "Seven pieces." }, "done": true }));
+    let (host, _) = fake(answers);
+    let (tx, rx) = async_channel::unbounded();
+    let made = std::cell::RefCell::new(Vec::new());
+    run_turn_with(crate::break_skill::ASK, &host, "m", ROOM, &mut Vec::new(), &tx, &|tool, args| {
+        if tool == "create_note" {
+            made.borrow_mut().push(args["title"].as_str().unwrap_or_default().to_string());
+        }
+        Ok(String::new())
+    });
+    drop(tx);
+    assert_eq!(made.into_inner(), (1..=7).map(|n| format!("Piece {n}")).collect::<Vec<_>>());
+    let mut said = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        match e {
+            OllamaEvent::AssistantText(t) => said.push(t),
+            OllamaEvent::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    assert_eq!(said, ["Seven pieces."]);
+}
+
+/// No picture ever goes to Ollama: a whole
+/// question about a note with a picture, by a model that also asks for
+/// the picture tool it was never offered.
+#[gpui::test]
+fn a_whole_question_sends_no_picture(cx: &mut gpui::TestAppContext) {
+    use learning_skills_core::format::markdown::from_markdown;
+    let _dir = crate::persistence::held_test_dir("ollama-picture");
+    crate::persistence::write_meta(crate::update_check::CHECKED_KEY, &crate::persistence::now().to_string());
+    cx.update(|cx| {
+        crate::app::init(cx);
+        crate::editor::init(cx);
+    });
+    let assets = crate::persistence::assets_dir();
+    std::fs::create_dir_all(&assets).unwrap();
+    ::image::RgbImage::from_pixel(4, 4, ::image::Rgb([0, 0, 255])).save(assets.join("sync-test-blue.png")).unwrap();
+    let (ws, cx) = cx.add_window_view(crate::app::Workspace::new_in);
+    cx.run_until_parked();
+    let note = ws.update(cx, |ws, cx| {
+        ws.shared.update(cx, |s, _| {
+            let id = s.library.create_note("SYNC TEST picture", None).unwrap();
+            s.library.get_mut(id).unwrap().blocks = from_markdown("SYNC TEST before it\n\n![](sync-test-blue.png)");
+            crate::persistence::save_changes(&mut s.library);
+            id
+        })
+    });
+    let id = json!({ "id_or_slug": note.0.to_string() });
+    let (host, got) = fake(vec![
+        tool_call("read_note", id.clone()),
+        tool_call("view_image", id),
+        json!({ "message": { "role": "assistant", "content": "Done." }, "done": true }),
+    ]);
+    let (calls_tx, calls_rx) = std::sync::mpsc::channel::<crate::mcp_bridge::Call>();
+    let pictures = Arc::new(Mutex::new(0));
+    let seen = pictures.clone();
+    let worker = std::thread::spawn(move || {
+        let (tx, rx) = async_channel::unbounded();
+        let mut history = Vec::new();
+        run_turn_with("SYNC TEST what is in the picture?", &host, "m", ROOM, &mut history, &tx, &|n, args| {
+            let (reply, answer) = std::sync::mpsc::channel();
+            calls_tx.send(crate::mcp_bridge::Call::new(n, args.clone(), reply)).map_err(|_| "the test is over".to_string())?;
+            let parts = answer.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "the app didn't answer".to_string())??;
+            *seen.lock().unwrap() += parts.iter().filter(|p| p["type"] == "image").count();
+            // What `dispatch_pub` does with the reply.
+            Ok(mcp::text_only(&parts))
+        });
+        drop(tx);
+        std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>()
+    });
+    loop {
+        match calls_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            Ok(call) => {
+                gpui::TestAppContext::update(cx, |cx| crate::mcp_bridge::route_call(call, cx));
+                cx.run_until_parked();
+            }
+            Err(_) if worker.is_finished() => break,
+            Err(_) => cx.run_until_parked(),
+        }
+    }
+    let events = worker.join().unwrap();
+    assert!(events.iter().any(|e| matches!(e, OllamaEvent::AssistantText(t) if t == "Done.")), "the turn ran to its end: {events:?}");
+    assert_eq!(*pictures.lock().unwrap(), 1, "the app had the picture to give, or this shows nothing");
+    let sent = got.lock().unwrap();
+    assert_eq!(sent.len(), 3, "every round asked");
+    assert!(sent[2].contains("SYNC TEST before it"), "the note's text goes");
+    assert!(sent[2].contains("A picture was here"), "the picture said in words");
+    // As base64 a PNG starts "iVBOR" and a JPEG "/9j/".
+    for body in sent.iter() {
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert!(v["messages"].as_array().unwrap().iter().all(|m| m.get("images").is_none()), "a message with pictures");
+        assert!(v["tools"].as_array().unwrap().iter().all(|t| t["function"]["name"] != "view_image"), "offered the picture tool");
+        assert!(!body.contains("iVBOR") && !body.contains("/9j/") && !body.contains("data:image"), "a picture's bytes were sent");
+    }
 }

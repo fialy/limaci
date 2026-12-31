@@ -7,7 +7,7 @@
 //! token: the engine hands it to its `TokenStore`.
 
 use learning_skills_requests::Fetch as _;
-use crate::client::{agent_with, base, json_of, map_err, segment, trusting};
+use crate::client::{agent_with, base, json_of, map_err, segment, status_error, trusting};
 use crate::oauth::Providers;
 use crate::{PROTOCOL, PROTOCOL_HEADER};
 use learning_skills_sync::TransportError;
@@ -44,6 +44,44 @@ pub struct DeviceInfo {
     pub last_seen: i64,
     /// The device asking.
     pub this: bool,
+}
+
+/// The account, as its page shows it.
+#[derive(Clone, Default, PartialEq)]
+pub struct About {
+    pub email: Option<String>,
+    /// Bytes used and allowed, where the server says it.
+    pub storage: Option<(u64, u64)>,
+}
+
+/// The address's domain only.
+impl std::fmt::Debug for About {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("About").field("email", &self.email.as_deref().map(EmailDomain)).field("storage", &self.storage).finish()
+    }
+}
+
+/// What came of asking to delete the account.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Deletion {
+    /// The account and everything the server kept for it are gone. The
+    /// sign-ins (`google`, `apple`) that couldn't be told yet.
+    Done { revoke_failed: Vec<String> },
+    /// Wrong or expired: nothing was deleted, and the token still works.
+    WrongCode,
+}
+
+/// What came of offering this library to an account (`offer_library`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offered {
+    /// The account has this library id now, and nothing else yet.
+    Taken,
+    /// It has changes or files.
+    NotEmpty,
+    /// Other devices are signed in to it.
+    OtherDevices,
+    /// Another account has this library, or another device is moving one in.
+    Refused,
 }
 
 /// The code from the email, for this device.
@@ -107,10 +145,15 @@ impl std::fmt::Debug for EmailDomain<'_> {
     }
 }
 
+/// The server's words when the account's notes didn't go back to this Mac
+/// (`/v1/import/code`): apart from its other refusals, which are for the
+/// person to read.
+pub const NOT_BACK_HERE: &str = "the notes didn't go back to this Mac";
+
 /// The server's sign-in endpoints. Errors as for sync: `Unauthorized`
-/// for a wrong code or an unknown token, `SignedOut`, `OverPlan` (no room
-/// for another device), `Permanent` with the server's words for a bad
-/// address or closed sign-up, `Offline`, `RetryLater`.
+/// for a wrong code or an unknown token, `SignedOut`, `Permanent` with
+/// `TOO_MANY_DEVICES` (no room for another device) or with the server's
+/// words for a bad address or closed sign-up, `Offline`, `RetryLater`.
 pub trait AccountApi: Send + Sync {
     /// Email a code to `email`.
     fn start(&self, email: &str) -> Result<(), TransportError>;
@@ -118,6 +161,34 @@ pub trait AccountApi: Send + Sync {
     fn devices(&self, token: &str) -> Result<Vec<DeviceInfo>, TransportError>;
     /// Sign out `device_id` (this device's own id, or another's).
     fn remove_device(&self, token: &str, device_id: &str) -> Result<(), TransportError>;
+    /// Whose account it is, and its storage.
+    fn about(&self, _token: &str) -> Result<About, TransportError> {
+        Ok(About::default())
+    }
+    /// Email a code for taking the notes back to this Mac.
+    fn back_code(&self, _token: &str) -> Result<(), TransportError> {
+        Err(TransportError::Permanent("going back isn't available here".into()))
+    }
+    /// Email a code for moving this Mac's notes to the account again, after
+    /// they went back here. `Permanent(NOT_BACK_HERE)`: this account's
+    /// never did, so it takes none.
+    fn again_code(&self, _token: &str) -> Result<(), TransportError> {
+        Err(TransportError::Permanent("moving there again isn't available here".into()))
+    }
+    /// Email a code for deleting the account. `Permanent` with the
+    /// server's words for an account without an address.
+    fn delete_start(&self, _token: &str) -> Result<(), TransportError> {
+        Err(TransportError::Permanent("deleting an account isn't available here".into()))
+    }
+    /// Delete the account, with that code.
+    fn delete(&self, _token: &str, _code: &str) -> Result<Deletion, TransportError> {
+        Err(TransportError::Permanent("deleting an account isn't available here".into()))
+    }
+    /// Give the account, if it's empty, this library's id: for a library
+    /// whose account was deleted. Again after a cut-off: it goes on.
+    fn offer_library(&self, _token: &str, _library_id: &str) -> Result<Offered, TransportError> {
+        Err(TransportError::Permanent("this server takes no library".into()))
+    }
     /// Which sign-ins besides email the server offers. A server without
     /// the endpoint offers none.
     fn providers(&self) -> Result<Providers, TransportError> {
@@ -246,6 +317,108 @@ impl AccountApi for HttpAccount {
             .fetch()
             .map_err(map_err)?;
         Ok(())
+    }
+
+    fn about(&self, token: &str) -> Result<About, TransportError> {
+        let r = self
+            .agent
+            .get(&self.url("/v1/account")?)
+            .set(PROTOCOL_HEADER, &PROTOCOL.to_string())
+            .set("Authorization", &format!("Bearer {token}"))
+            .fetch()
+            .map_err(map_err)?;
+        let v = json_of(r)?;
+        let bytes = |k: &str| v.get("storage").and_then(|s| s.get(k)).and_then(Value::as_u64);
+        Ok(About { email: Some(text(&v, "email")).filter(|e| !e.is_empty()), storage: bytes("used").zip(bytes("limit")) })
+    }
+
+    fn back_code(&self, token: &str) -> Result<(), TransportError> {
+        self.agent
+            .post(&self.url("/v1/back/code")?)
+            .set(PROTOCOL_HEADER, &PROTOCOL.to_string())
+            .set("Authorization", &format!("Bearer {token}"))
+            .fetch_json(json!({}))
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    fn again_code(&self, token: &str) -> Result<(), TransportError> {
+        self.agent
+            .post(&self.url("/v1/import/code")?)
+            .set(PROTOCOL_HEADER, &PROTOCOL.to_string())
+            .set("Authorization", &format!("Bearer {token}"))
+            .fetch_json(json!({}))
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    fn delete_start(&self, token: &str) -> Result<(), TransportError> {
+        self.agent
+            .post(&self.url("/v1/account/delete/start")?)
+            .set(PROTOCOL_HEADER, &PROTOCOL.to_string())
+            .set("Authorization", &format!("Bearer {token}"))
+            .fetch_json(json!({}))
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    fn delete(&self, token: &str, code: &str) -> Result<Deletion, TransportError> {
+        let r = self
+            .agent
+            .post(&self.url("/v1/account/delete")?)
+            .set(PROTOCOL_HEADER, &PROTOCOL.to_string())
+            .set("Authorization", &format!("Bearer {token}"))
+            .fetch_json(json!({ "code": code }));
+        let a = match r {
+            Ok(r) => json_of(r)?,
+            // The code, not the token: both are 401.
+            Err(ureq::Error::Status(401, r)) => {
+                let body = json_of(r).unwrap_or(Value::Null);
+                if body.get("error").and_then(Value::as_str) == Some("bad_code") {
+                    return Ok(Deletion::WrongCode);
+                }
+                return Err(status_error(401, &body, None));
+            }
+            Err(e) => return Err(map_err(e)),
+        };
+        if a.get("deleted").and_then(Value::as_bool) != Some(true) {
+            return Err(bad("word that the account is deleted"));
+        }
+        let failed = a.get("revoke_failed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        Ok(Deletion::Done { revoke_failed: failed })
+    }
+
+    /// `/v1/import` with an empty list, as a Mac's move with nothing in it:
+    /// a number of its own each time, as the server goes on with the newest.
+    fn offer_library(&self, token: &str, library_id: &str) -> Result<Offered, TransportError> {
+        let nothing: String = sha2::Digest::finalize(<sha2::Sha256 as sha2::Digest>::new()).iter().map(|b: &u8| format!("{b:02x}")).collect();
+        let mut number = [0u8; 16];
+        getrandom::getrandom(&mut number).map_err(|e| TransportError::Permanent(e.to_string()))?;
+        let number: String = number.iter().map(|b| format!("{b:02x}")).collect();
+        let steps = [json!({ "do": "start", "library_id": library_id, "try": number }), json!({ "do": "finish", "library_id": library_id, "count": 0, "rows": nothing, "revs": nothing })];
+        for step in steps {
+            let r = self
+                .agent
+                .post(&self.url("/v1/import")?)
+                .set(PROTOCOL_HEADER, &PROTOCOL.to_string())
+                .set("Authorization", &format!("Bearer {token}"))
+                .fetch_json(step);
+            match r {
+                Ok(r) => {
+                    json_of(r)?;
+                }
+                Err(ureq::Error::Status(409, r)) => {
+                    let body = json_of(r).unwrap_or(Value::Null);
+                    return Ok(match body.get("error").and_then(Value::as_str) {
+                        Some("not_empty") => Offered::NotEmpty,
+                        Some("other_devices") => Offered::OtherDevices,
+                        _ => Offered::Refused,
+                    });
+                }
+                Err(e) => return Err(map_err(e)),
+            }
+        }
+        Ok(Offered::Taken)
     }
 }
 

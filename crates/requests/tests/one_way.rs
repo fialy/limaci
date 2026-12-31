@@ -89,9 +89,9 @@ fn own_sockets_only_where_named() {
         // The hub's TLS front: it relays to the hub on this Mac, and wakes
         // its own accept loop to stop.
         "crates/net/src/tls.rs",
-        // Another AI on this Mac: Stop has to close the connection in
-        // every phase, also before the first header, which `ureq` can't.
-        // Loopback only, one method, one path (local-ai.md §2).
+        // Another AI on this Mac, and Ollama there: Stop has to close the
+        // connection in every phase, also before the first header, which
+        // `ureq` can't. Loopback only, one method (local-ai.md §2).
         "src/local_ai_stream.rs",
         // The Mac's address on the local network, for pairing: a UDP
         // socket is pointed outward and asked its own address; nothing is

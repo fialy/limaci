@@ -20,6 +20,9 @@ pub enum Pause {
     Secs3,
     /// Only a spoken "send" (then quiet) or Return sends.
     OnlyOnSend,
+    /// Everything he says, once he's done: after a longer quiet, or Return
+    /// (`live_paid`; not one of this setting's choices).
+    WhenDone,
 }
 
 pub const PAUSE_KEY: &str = "voice.live_pause";
@@ -31,6 +34,7 @@ impl Pause {
             Pause::Secs2 => "2",
             Pause::Secs3 => "3",
             Pause::OnlyOnSend => "send",
+            Pause::WhenDone => "done",
         }
     }
 
@@ -44,6 +48,8 @@ impl Pause {
             Pause::Secs2 => Some(Duration::from_secs(2)),
             Pause::Secs3 => Some(Duration::from_secs(3)),
             Pause::OnlyOnSend => None,
+            // Between sentences it's 2.5 s or more (above).
+            Pause::WhenDone => Some(Duration::from_secs(5)),
         }
     }
 }
@@ -69,6 +75,8 @@ const QUIET_AT_LEAST: f32 = -50.0;
 /// A floor above this is someone talking (the first words come about 4 s
 /// in, so "before any words" holds speech too), not the room.
 const FLOOR_AT_MOST: f32 = -35.0;
+/// As loud as a clear voice near the microphone.
+const CLEAR_VOICE: f32 = -15.0;
 /// Quiet after a spoken "send" that makes it the send.
 const AFTER_SEND: Duration = Duration::from_millis(500);
 /// With no level (the mic can't say), a gap between partials ends it only
@@ -91,6 +99,29 @@ impl Utterance {
     pub fn heard_words(&mut self, now: Instant, text: &str) {
         self.words = text.trim().to_string();
         self.words_at = Some(now);
+    }
+
+    /// Its recognizer ended by itself, `words` not sent: what the next one
+    /// starts with, in the same room, so that quiet still ends them.
+    pub fn goes_on(self, now: Instant, words: &str) -> Utterance {
+        Utterance { floor: self.floor, words: words.trim().to_string(), words_at: Some(now), ..Utterance::default() }
+    }
+
+    /// Without its words: only how loud the room is.
+    pub fn only_room(self) -> Utterance {
+        Utterance { floor: self.floor, ..Utterance::default() }
+    }
+
+    /// No words yet, and nobody is talking at `level`.
+    pub fn silent(&self, level: Option<f32>) -> bool {
+        self.words.is_empty() && level.is_none_or(|db| db < self.quiet_line())
+    }
+
+    /// How loud `level` is over the room's quiet: 0 at the quiet line, 1 for
+    /// a clear voice (`live_button`'s bars).
+    pub fn loudness(&self, level: f32) -> f32 {
+        let line = self.quiet_line();
+        ((level - line) / (CLEAR_VOICE - line)).clamp(0., 1.)
     }
 
     /// The line below which it's quiet, in dB.

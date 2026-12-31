@@ -50,9 +50,9 @@ wrap() {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Robora (test)</string>
+  <key>CFBundleName</key><string>Limaci (test)</string>
   <key>CFBundleExecutable</key><string>$name</string>
-  <key>CFBundleIdentifier</key><string>io.github.fialy.robora.sandbox</string>
+  <key>CFBundleIdentifier</key><string>com.limaci.mac.sandbox</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -95,7 +95,7 @@ fi
 # Robora itself is never a test copy.
 id=""
 case "$bin" in *.app) id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bin/Contents/Info.plist" 2>/dev/null || true) ;; esac
-if [ "$id" != "io.github.fialy.robora" ] && ! LC_ALL=C grep -qa "a test copy keeps to its own notes" "$exe"; then
+if [ "$id" != "com.limaci.mac" ] && ! LC_ALL=C grep -qa "a test copy keeps to its own notes" "$exe"; then
     echo "refusing $bin: opened again without this script, it would open the real library (built before test copies kept to their own notes); rebuild it" >&2
     exit 2
 fi

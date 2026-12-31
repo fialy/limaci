@@ -6,10 +6,12 @@
 
 use crate::app::Workspace;
 use crate::persistence;
-use crate::tries::{self, Group, Numbered, Tries, Try};
+use crate::tries::{self, Another, Group, Numbered};
+use crate::tries_strip::{Heard, Live};
 use gpui::{App, AppContext as _, Context};
 use learning_skills_core::{Block, BlockId, BlockKind, DocId, Library, editor::end_recording};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 gpui::actions!(
     recording,
@@ -31,6 +33,25 @@ const NOTICE_KEY: &str = "recording.notice";
 
 /// That line's words.
 pub const INTERRUPTED: &str = "A recording was interrupted; its new take is kept below the earlier one.";
+
+/// The recordings cut off on this Mac with nothing to play: their blocks'
+/// ids. Not their notes: one restored has another id here. Only these are
+/// said to be interrupted: any other block without a file may be recorded
+/// on the phone right now, and its Remove, which would stop that, asks.
+const CUT_OFF_KEY: &str = "recording.cut_off";
+
+/// The recordings cut off on this Mac, as kept.
+pub fn cut_off() -> Vec<BlockId> {
+    persistence::read_meta(CUT_OFF_KEY).unwrap_or_default().split_whitespace().filter_map(|b| Some(BlockId(b.parse().ok()?))).collect()
+}
+
+fn add_cut_off(block: BlockId) {
+    let mut all = cut_off();
+    if !all.contains(&block) {
+        all.push(block);
+        persistence::write_meta(CUT_OFF_KEY, &all.iter().map(|b| b.0.to_string()).collect::<Vec<_>>().join(" "));
+    }
+}
 
 /// How a take goes into its block (`write`).
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -125,11 +146,33 @@ pub struct Running {
     /// Record Again: that recording's name as shown when it started (for a
     /// take cut off once the recording is gone).
     old_name: String,
-    /// The try it is, and is called after: at a video's line, from its
-    /// window, or of an idea (Record Another Try).
+    /// The try it is, and is called after: of a practice session, from the
+    /// video window, or of an idea, from the note.
     tried: Option<Numbered>,
-    /// Record Another Try: the recording it was asked for at.
+    /// The try it comes after: the one Record Another Try was asked for
+    /// at, the one right above it, or the session's last.
     beside: Option<BlockId>,
+    /// How loud it has been, for whoever draws it. In memory only.
+    heard: Heard,
+    /// When its time is drawn again (`clip::run`).
+    due: Option<Instant>,
+}
+
+impl Running {
+    /// Its note has another id now (`unsaved`).
+    pub(crate) fn follow_note(&mut self, made: &std::collections::HashMap<DocId, DocId>) {
+        self.note = made.get(&self.note).copied().unwrap_or(self.note);
+    }
+}
+
+/// The recording that runs, as the notes that show its block draw it. The
+/// note itself has only the empty block: which try it is, it's told when
+/// the recording ends.
+#[derive(Clone, Debug)]
+pub struct Coming {
+    pub tried: Option<Numbered>,
+    pub beside: Option<BlockId>,
+    pub live: Live,
 }
 
 /// A recording from the microphone, running.
@@ -164,9 +207,27 @@ impl Running {
         self.take.level()
     }
 
-    /// Its number, at a video's line.
-    pub fn at_line(&self) -> Option<u32> {
-        self.tried.as_ref().filter(|t| matches!(t.group, Group::Line(_))).map(|t| t.n)
+    /// The microphone's level is taken, at `now`.
+    pub fn hear(&mut self, now: Instant) {
+        self.heard.hear(self.take.level(), now);
+    }
+
+    pub fn live(&self, now: Instant) -> Live {
+        self.heard.live(self.take.time(), now)
+    }
+
+    /// Whether its time is to be drawn again at `now`; then not for `wait`.
+    pub fn is_due(&mut self, now: Instant, wait: Duration) -> bool {
+        let due = self.due.is_none_or(|d| now >= d);
+        if due {
+            self.due = Some(now + wait);
+        }
+        due
+    }
+
+    /// Its number, if it's a try.
+    pub fn number(&self) -> Option<u32> {
+        self.tried.as_ref().map(|t| t.n)
     }
 }
 
@@ -185,27 +246,6 @@ fn link_at(blocks: &[Block], link: Option<BlockId>) -> Option<usize> {
         b.id == id || b.children.iter().any(|c| holds(c, id))
     }
     link.and_then(|id| blocks.iter().position(|b| holds(b, id)))
-}
-
-/// The tries under `link`, also after words written between them: up to
-/// the next video's link. Without its block, those at the note's end.
-pub(crate) fn tries_under(blocks: &[Block], link: Option<BlockId>) -> Tries {
-    let end = takes_under(blocks, link).end;
-    let r = match link_at(blocks, link) {
-        Some(i) => i + 1..blocks[i + 1..].iter().position(has_video).map_or(blocks.len(), |n| i + 1 + n),
-        None => blocks.len() - blocks.iter().rev().take_while(|b| matches!(b.kind, BlockKind::Audio { .. })).count()..blocks.len(),
-    };
-    Tries::new(blocks, r, end)
-}
-
-/// Whether a YouTube link is in `b`.
-fn has_video(b: &Block) -> bool {
-    let video = |url: &str| learning_skills_video::youtube(url).is_some();
-    let in_text = |t: &learning_skills_core::RichText| {
-        t.spans().any(|(_, m)| m.link.as_deref().is_some_and(video)) || learning_skills_core::links::web_addresses(t).into_iter().any(|r| video(&t.text[r]))
-    };
-    let in_cells = matches!(&b.kind, BlockKind::Table(t) if t.rows.iter().flatten().any(|c| in_text(&c.text)));
-    in_text(&b.text) || in_cells || b.children.iter().any(has_video)
 }
 
 /// Whether `b` is a recording that can be played (not one still running).
@@ -339,7 +379,7 @@ fn write(lib: &mut Library, note: DocId, block: BlockId, kind: &BlockKind, name:
 
 /// At launch: a recording the last run didn't end (it crashed) goes into
 /// its note, if its file can be played. If not, the file stays where it is
-/// and the block is drawn as interrupted.
+/// and the block is drawn as interrupted (`CUT_OFF_KEY`).
 pub fn recover(lib: &mut Library) {
     let Some(kept) = persistence::read_meta(KEY).filter(|s| !s.is_empty()) else { return };
     let found = parse(&kept).and_then(|(note, block, file, again)| {
@@ -364,7 +404,13 @@ pub fn recover(lib: &mut Library) {
             let name = tried.map_or(name, |t| t.name());
             write(lib, note, block, &kind, &name, Put::First);
         }
-        None => persistence::write_meta(KEY, ""),
+        None => {
+            // Before `KEY` goes: ended in between, it's found again.
+            if let Some((_, block, _, false)) = parse(&kept) {
+                add_cut_off(block);
+            }
+            persistence::write_meta(KEY, "");
+        }
     }
 }
 
@@ -402,6 +448,9 @@ impl Workspace {
         if !(in_note || in_right) {
             return;
         }
+        if in_note {
+            self.note_for_new_tab(cx);
+        }
         if self.current.is_none() {
             return;
         }
@@ -411,11 +460,13 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Record into `block` of the note shown, already an empty recording.
-    /// When that can't be, the block is a paragraph again, and a line says
-    /// why.
+    /// Record into `block` of the note shown, already an empty recording:
+    /// the next try of the tries right above it, else a first one
+    /// (`tries::started`). When that can't be, the block is a paragraph
+    /// again, and a line says why.
     pub(crate) fn start_recording(&mut self, block: BlockId, cx: &mut Context<Self>) {
         let Some(note) = self.current else { return };
+        let apart = self.editor.update(cx, |ed, _| std::mem::take(&mut ed.record_apart));
         if let Some(r) = &self.sh(cx).recording {
             let title = self.lib(cx).get(r.note).map(|d| d.title.text.clone()).unwrap_or_default();
             let title = learning_skills_core::links::shown_title(&title);
@@ -427,27 +478,43 @@ impl Workspace {
         let file = format!("{}.m4a", uuid::Uuid::new_v4());
         let path = audio_dir().join(&file);
         self.pause_clips(cx);
+        self.composer_mics_off(cx);
         crate::video_window::hush(cx);
         match record(&path) {
             Ok(take) => {
-                // So he can write notes at once.
-                self.editor.update(cx, |ed, cx| {
+                let (tried, beside) = self.editor.update(cx, |ed, cx| {
+                    let blocks = &mut ed.core.doc.blocks;
+                    let made = blocks.iter().position(|b| b.id == block).map(|i| {
+                        let (tried, above) = tries::started(blocks, i, &crate::clip_name::of_recording(), apart);
+                        // Drawn as one only at one depth.
+                        if let Some(a) = above {
+                            blocks[i].depth = blocks[a].depth;
+                        }
+                        (tried, above.map(|a| blocks[a].id))
+                    });
+                    ed.core.touch();
+                    // So he can write notes at once.
                     ed.core.caret_below(block);
                     cx.notify();
+                    made.unzip()
                 });
+                let beside = beside.flatten();
                 // In the library first: from here on, a block that isn't
                 // there was deleted (`end_recording_if_gone`).
                 self.flush_current(cx);
                 persistence::write_meta(KEY, &format!("{} {} {file}", note.0, block.0));
+                if let Some(t) = &tried {
+                    persistence::write_meta(NAME_KEY, &format!("{} {}", block.0, t.name()));
+                }
                 self.shared.update(cx, |sh, cx| {
-                    sh.recording = Some(Running { note, block, path, take, replaces: None, old_name: String::new(), tried: None, beside: None });
+                    sh.recording = Some(Running { note, block, path, take, replaces: None, old_name: String::new(), tried, beside, heard: Heard::default(), due: None });
                     cx.notify();
                 });
                 crate::clip::run(&self.shared.clone(), cx);
             }
             Err(e) => {
                 self.no_recording(block, cx);
-                let msg = "The recording couldn\u{2019}t start. Check that Robora may use the microphone, in System Settings \u{203A} Privacy & Security.";
+                let msg = "The recording couldn\u{2019}t start. Check that Limaci may use the microphone, in System Settings \u{203A} Privacy & Security.";
                 self.editor.update(cx, |ed, cx| ed.show_notice_with_details(msg.into(), e, cx));
             }
         }
@@ -455,10 +522,12 @@ impl Workspace {
 
     /// From the video window: record into a new recording under `link` in
     /// `note`, after the takes already there (`takes_under`), whatever
-    /// note is open. `line`: the line (`tries::Lines`) it's a try at: it's
-    /// the next one, right after that line's others. The new block; `Err`
-    /// says why it didn't start, and then nothing has changed.
-    pub(crate) fn record_under(&mut self, note: DocId, link: Option<BlockId>, line: Option<u32>, cx: &mut Context<Self>) -> Result<BlockId, String> {
+    /// note is open. `at`: the second the video is at. `session`: the
+    /// recordings made since its link was clicked. It's the next try after
+    /// those, wherever they are in the note now; the first, or with none of
+    /// them left, begins a group of its own. The new block; `Err` says why
+    /// it didn't start, and then nothing has changed.
+    pub(crate) fn record_under(&mut self, note: DocId, link: Option<BlockId>, at: u32, session: &[BlockId], cx: &mut Context<Self>) -> Result<BlockId, String> {
         if self.sh(cx).recording.is_some() {
             return Err("Already recording. Stop that recording first.".into());
         }
@@ -468,11 +537,12 @@ impl Workspace {
         match microphone() {
             Mic::Yes => {}
             Mic::Asking => return Err("Allow the microphone, then press Record again.".into()),
-            Mic::No => return Err("Robora may not use the microphone. Turn it on in System Settings \u{203A} Privacy & Security \u{203A} Microphone.".into()),
+            Mic::No => return Err("Limaci may not use the microphone. Turn it on in System Settings \u{203A} Privacy & Security \u{203A} Microphone.".into()),
         }
         let file = format!("{}.m4a", uuid::Uuid::new_v4());
         let path = audio_dir().join(&file);
         self.pause_clips(cx);
+        self.composer_mics_off(cx);
         let take = record(&path).map_err(|e| {
             eprintln!("learning-skills-app: a recording didn't start: {e}");
             "The recording couldn\u{2019}t start. Check the microphone in System Settings \u{203A} Sound.".to_string()
@@ -487,15 +557,23 @@ impl Workspace {
                 b.id = BlockId(learning_skills_core::block::random_block_id());
             }
             let id = b.id;
-            let tries = tries_under(&d.blocks, link);
-            let tried = line.map(|l| tries.next(l)).map(|Try { line, n }| Numbered { group: Group::Line(line), n });
-            let at = tries.place(line);
-            d.blocks.insert(at, b);
+            let beside = tries::last_made(&d.blocks, session);
+            let next = beside.and_then(|i| tries::another(&d.blocks, i, "").ok());
+            let (place, tried) = match next {
+                Some(Another { at: place, tried, .. }) => (place, Numbered { at: Some(at), ..tried }),
+                None => {
+                    let name = tries::free_name(&d.blocks, &crate::clip_name::of_practice(), &[], tries::IDEA_MAX);
+                    (takes_under(&d.blocks, link).end, Numbered { group: Group::Idea(name), n: 1, at: Some(at) })
+                }
+            };
+            b.depth = beside.map_or(b.depth, |i| d.blocks[i].depth);
+            let beside = beside.map(|i| d.blocks[i].id);
+            d.blocks.insert(place, b);
             d.modified_at = persistence::now();
             persistence::save_note(&mut sh.library, note);
             persistence::write_meta(KEY, &format!("{} {} {file}", note.0, id.0));
-            persistence::write_meta(NAME_KEY, &tried.as_ref().map_or_else(String::new, |t| format!("{} {}", id.0, t.name())));
-            sh.recording = Some(Running { note, block: id, path, take, replaces: None, old_name: String::new(), tried, beside: None });
+            persistence::write_meta(NAME_KEY, &format!("{} {}", id.0, tried.name()));
+            sh.recording = Some(Running { note, block: id, path, take, replaces: None, old_name: String::new(), tried: Some(tried), beside, heard: Heard::default(), due: None });
             cx.notify();
             Some(id)
         });
@@ -526,19 +604,20 @@ impl Workspace {
         let path = audio_dir().join(&file);
         // Its own playback too: it's off while it records.
         self.pause_clips(cx);
+        self.composer_mics_off(cx);
         crate::video_window::hush(cx);
         match record(&path) {
             Ok(take) => {
                 self.flush_current(cx);
                 persistence::write_meta(KEY, &format!("{} {} {file} again", note.0, block.0));
                 self.shared.update(cx, |sh, cx| {
-                    sh.recording = Some(Running { note, block, path, take, replaces: Some(old), old_name, tried: None, beside: None });
+                    sh.recording = Some(Running { note, block, path, take, replaces: Some(old), old_name, tried: None, beside: None, heard: Heard::default(), due: None });
                     cx.notify();
                 });
                 crate::clip::run(&self.shared.clone(), cx);
             }
             Err(e) => {
-                let msg = "The recording couldn\u{2019}t start. Check that Robora may use the microphone, in System Settings \u{203A} Privacy & Security.";
+                let msg = "The recording couldn\u{2019}t start. Check that Limaci may use the microphone, in System Settings \u{203A} Privacy & Security.";
                 self.editor.update(cx, |ed, cx| ed.show_notice_with_details(msg.into(), e, cx));
             }
         }
@@ -570,11 +649,12 @@ impl Workspace {
         match microphone() {
             Mic::Yes => {}
             Mic::Asking => return say(self, "Allow the microphone, then press Record Another Try again.".into(), cx),
-            Mic::No => return say(self, "Robora may not use the microphone. Turn it on in System Settings \u{203A} Privacy & Security \u{203A} Microphone.".into(), cx),
+            Mic::No => return say(self, "Limaci may not use the microphone. Turn it on in System Settings \u{203A} Privacy & Security \u{203A} Microphone.".into(), cx),
         }
         let file = format!("{}.m4a", uuid::Uuid::new_v4());
         let path = audio_dir().join(&file);
         self.pause_clips(cx);
+        self.composer_mics_off(cx);
         crate::video_window::hush(cx);
         let take = match record(&path) {
             Ok(take) => take,
@@ -602,7 +682,7 @@ impl Workspace {
         persistence::write_meta(KEY, &format!("{} {} {file}", note.0, id.0));
         persistence::write_meta(NAME_KEY, &format!("{} {}", id.0, plan.tried.name()));
         self.shared.update(cx, |sh, cx| {
-            sh.recording = Some(Running { note, block: id, path, take, replaces: None, old_name: String::new(), tried: Some(plan.tried), beside: Some(block) });
+            sh.recording = Some(Running { note, block: id, path, take, replaces: None, old_name: String::new(), tried: Some(plan.tried), beside: Some(block), heard: Heard::default(), due: None });
             cx.notify();
         });
         crate::clip::run(&self.shared.clone(), cx);
@@ -625,15 +705,19 @@ impl Workspace {
         for (note, editor) in panes.collect::<Vec<_>>() {
             let block = self.recording_in(note, cx);
             let clips = self.clip_views(note, cx);
-            let recorded_s = block.and_then(|_| self.sh(cx).recording.as_ref()).map_or(0., Running::time);
+            let now = cx.background_executor().now();
+            let coming = block.and_then(|_| self.sh(cx).recording.as_ref()).map(|r| Coming { tried: r.tried.clone(), beside: r.beside, live: r.live(now) });
             // Drawn right after this: no frame of its own.
             editor.update(cx, |ed, _| {
                 ed.follow_clips(clips);
-                ed.recorded_s = recorded_s;
+                ed.coming = coming;
+                ed.core.recording = block;
             });
-            if editor.read(cx).recording != block {
+            if editor.read(cx).recording != block || editor.read(cx).cut_off != self.sh(cx).cut_off {
+                let cut_off = self.sh(cx).cut_off.clone();
                 editor.update(cx, |ed, cx| {
                     ed.recording = block;
+                    ed.cut_off = cut_off;
                     cx.notify();
                 });
             }
@@ -662,15 +746,24 @@ impl Workspace {
             },
         );
         // The AI's undo has the note as it was, too.
-        for t in crate::ai_journal::journal().entries.iter_mut().flat_map(|e| &mut e.notes).filter(|t| t.id == note) {
+        for t in crate::ai_journal::journal().entries.iter_mut().flat_map(|e| e.copies_mut()).filter(|t| t.id == note) {
             for d in t.before.iter_mut().chain(&mut t.after) {
                 end_recording(&mut d.blocks, block, &kind, &name);
             }
         }
         crate::ai_journal::keep_touching(note);
         self.recording_ended_in(note, block, &kind, &name, cx);
+        // Recorded again now, where it was stopped, it's this one's next
+        // try. Not one from the video window: that's under its link.
+        if self.current == Some(note) && tried.is_some_and(|t| t.at.is_none()) {
+            self.editor.update(cx, |ed, _| ed.just_recorded = ed.core.doc.blocks.iter().any(|b| b.id == block).then(|| (block, ed.core.sel, ed.core.revision())));
+        }
+        self.take_given_title(note, cx);
         self.shared.update(cx, |sh, cx| {
             write(&mut sh.library, note, block, &kind, &name, Put::First);
+            if let Some(slug) = sh.library.slug(note) {
+                sh.kept_undo.end_recording(slug, block, &kind, &name);
+            }
             cx.notify();
         });
         // Other windows at the end of this update: one of them may be the
@@ -695,7 +788,7 @@ impl Workspace {
             return;
         }
         // An AI undo of an earlier edit keeps the new take.
-        for t in crate::ai_journal::journal().entries.iter_mut().flat_map(|e| &mut e.notes).filter(|t| t.id == note) {
+        for t in crate::ai_journal::journal().entries.iter_mut().flat_map(|e| e.copies_mut()).filter(|t| t.id == note) {
             for d in t.before.iter_mut().chain(&mut t.after) {
                 if let Some(b) = d.blocks.iter_mut().find(|b| b.id == block && b.kind == *old) {
                     b.kind = kind.clone();
@@ -706,6 +799,7 @@ impl Workspace {
         let me = self.me;
         let shown = kind.clone();
         self.retake_in(note, block, &kind, cx);
+        self.take_given_title(note, cx);
         self.shared.update(cx, |sh, cx| {
             write(&mut sh.library, note, block, &kind, "", Put::Replace);
             cx.notify();
@@ -810,6 +904,7 @@ impl Workspace {
         }
         // The library first, then the same block in every pane, so none
         // saves the note without it after.
+        self.take_given_title(note, cx);
         let (placed, below) = self.shared.update(cx, |sh, _| place_below(&mut sh.library, note, block, &path, &kind, Some(&old_name)));
         if placed == Placed::NoNote {
             persistence::write_meta(KEY, "");
@@ -818,7 +913,7 @@ impl Workspace {
         let Some(below) = below else { return };
         let at_end = placed == Placed::AtEnd;
         // The AI's undo keeps it too (the last window closed: the app runs on).
-        for t in crate::ai_journal::journal().entries.iter_mut().flat_map(|e| &mut e.notes).filter(|t| t.id == note) {
+        for t in crate::ai_journal::journal().entries.iter_mut().flat_map(|e| e.copies_mut()).filter(|t| t.id == note) {
             for d in t.before.iter_mut().chain(&mut t.after) {
                 if d.blocks.iter().any(|b| b.id == below.id) {
                     continue;

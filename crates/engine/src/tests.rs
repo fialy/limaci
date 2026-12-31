@@ -12,6 +12,22 @@ fn engine(name: &str) -> Engine {
     Engine::open(temp_db(name), "Test phone".into()).unwrap()
 }
 
+/// A newer version's library is refused, in the store's words alone, and
+/// not touched: `open` would otherwise write the device's name first.
+#[test]
+fn a_newer_versions_library_is_refused_in_plain_words() {
+    use learning_skills_store::format::{FORMAT, NEWER};
+    let db = temp_db("newer");
+    let dir = PathBuf::from(&db).parent().unwrap().to_path_buf();
+    Engine::open(db.clone(), "Test phone".into()).unwrap().create_note(None, "SYNC TEST".into()).unwrap();
+    Connection::open(&db).unwrap().pragma_update(None, "user_version", FORMAT + 1).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    let e = Engine::open(db.clone(), "Another name".into()).err().expect("refused");
+    assert!(matches!(&e, EngineError::Other { message } if message == NEWER), "{e:?}");
+    assert!(before == std::fs::read(&db).unwrap(), "not one byte changed");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn notes_are_created_edited_moved_and_deleted_in_tree_order() {
     let e = engine("tree");
@@ -457,9 +473,17 @@ fn an_svg_the_hub_refuses_doesnt_hold_up_the_phones_sync() {
     assert!(names.iter().any(|n| n.ends_with("IMG_8.png")) && !names.iter().any(|n| n.ends_with(".svg")), "{names:?}");
     // The next round: a new edit still goes up past the refused file.
     phone.set_markdown(uid.clone(), "after the refusal\n".into()).unwrap();
-    let r = phone.sync_once(host, server.port, p.token, false, 800).expect("not offline");
+    let r = phone.sync_once(host.clone(), server.port, p.token.clone(), false, 800).expect("not offline");
     assert!(r.pushed > 0, "{r:?}");
     assert_eq!(r.pictures_failed, 1);
+    // Given up on, it's still not on the Mac, and the check says so; the
+    // file and its place in the note stay here.
+    for _ in 0..5 {
+        phone.sync_once(host.clone(), server.port, p.token.clone(), false, 800).unwrap();
+    }
+    assert_eq!(phone.left_here().unwrap().pictures, 1, "refused isn't arrived");
+    let kept = phone.with(|s| Ok(learning_skills_store::assets::to_push(&s.conn)?.into_iter().map(|a| s.assets.join(a.name).is_file()).collect::<Vec<_>>())).unwrap();
+    assert_eq!(kept, [true]);
     assert!(RefusingSvg.size(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#).is_ok());
 }
 
@@ -529,6 +553,68 @@ fn an_editor_save_merges_with_a_change_made_since() {
     let base = e.editor_markdown(n.clone()).unwrap();
     assert!(e.set_markdown_since(n.clone(), "just this\n".into(), Some(base)).unwrap().is_empty());
     assert_eq!(e.markdown(n).unwrap().trim(), "just this");
+}
+
+/// Underline and a space at a cell's end aren't in Markdown, so the table
+/// shown isn't the one stored, with nothing synced. A row deleted stays
+/// deleted, a cell edited isn't kept twice; a real change made since is
+/// merged cell by cell, and a table left alone keeps its underline.
+#[test]
+fn a_table_markdown_can_t_hold_whole_is_saved_as_edited() {
+    let e = engine("since-table");
+    let table = "| h | n |\n| --- | --- |\n| x | 1 |\n| y | 2 |\n";
+    let cells = |e: &Engine, n: &str| -> Vec<Vec<(String, bool)>> {
+        let mut s = e.state.lock().unwrap();
+        let id = s.id(n).unwrap();
+        let d = s.lib.get_mut(id).unwrap();
+        let t = d.blocks.iter().find_map(|b| if let BlockKind::Table(t) = &b.kind { Some(t) } else { None }).unwrap();
+        t.rows.iter().map(|r| r.iter().map(|c| (c.text.text.clone(), c.text.runs.iter().any(|r| r.marks.underline))).collect()).collect()
+    };
+    let store = |e: &Engine, n: &str, f: &dyn Fn(&mut learning_skills_core::Table)| {
+        let mut s = e.state.lock().unwrap();
+        let id = s.id(n).unwrap();
+        for b in &mut s.lib.get_mut(id).unwrap().blocks {
+            if let BlockKind::Table(t) = &mut b.kind {
+                f(t);
+            }
+        }
+        s.lib.mark_dirty(id);
+        s.save().unwrap();
+    };
+    let fresh = || {
+        let n = e.create_note(None, "SYNC TEST table".into()).unwrap();
+        e.set_markdown(n.clone(), format!("one\n\n{table}")).unwrap();
+        store(&e, &n, &|t| {
+            t.rows[1][0].text.runs[0].marks.underline = true;
+            t.rows[2][1].text = RichText::plain("2 ");
+        });
+        let base = e.editor_markdown(n.clone()).unwrap();
+        (n, base)
+    };
+    let words = |c: Vec<Vec<(String, bool)>>| -> Vec<Vec<String>> { c.into_iter().map(|r| r.into_iter().map(|c| c.0).collect()).collect() };
+
+    let (n, base) = fresh();
+    let md = base.lines().filter(|l| !l.contains("| x")).collect::<Vec<_>>().join("\n");
+    assert_ne!(md, base.trim_end());
+    assert!(e.set_markdown_since(n.clone(), md, Some(base)).unwrap().is_empty());
+    assert_eq!(words(cells(&e, &n)), [["h", "n"], ["y", "2"]], "the row stays deleted");
+
+    let (n, base) = fresh();
+    let md = base.replace("| x", "| xy");
+    assert_ne!(md, base);
+    assert!(e.set_markdown_since(n.clone(), md, Some(base)).unwrap().is_empty());
+    assert_eq!(words(cells(&e, &n)), [["h", "n"], ["xy", "1"], ["y", "2"]]);
+
+    let (n, base) = fresh();
+    e.set_markdown_since(n.clone(), base.replace("one", "one more"), Some(base)).unwrap();
+    assert!(cells(&e, &n)[1][0].1, "a table left alone keeps its underline");
+
+    // A sync changed one cell while another was edited.
+    let (n, base) = fresh();
+    store(&e, &n, &|t| t.rows[1][1].text = RichText::plain("7"));
+    let md = base.replace("| h", "| head");
+    assert!(e.set_markdown_since(n.clone(), md, Some(base)).unwrap().is_empty());
+    assert_eq!(words(cells(&e, &n)), [["head", "n"], ["x", "7"], ["y", "2 "]]);
 }
 
 #[test]

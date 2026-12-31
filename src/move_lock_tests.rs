@@ -78,7 +78,6 @@ fn turn(ws: &Entity<Workspace>, provider: Provider, about: DocId, text: &str, an
                     // Held open: the history it was sent is read below.
                     std::mem::forget(tx);
                 }
-                #[cfg(feature = "openrouter")]
                 Provider::OpenRouter => {
                     let (tx, rx) = async_channel::unbounded();
                     tx.send_blocking(crate::openrouter::Event::Text(answer.into())).unwrap();
@@ -100,7 +99,6 @@ fn turn(ws: &Entity<Workspace>, provider: Provider, about: DocId, text: &str, an
             Provider::Claude => c.prompts.last().cloned().unwrap_or_default(),
             // The history, and the message that goes after it.
             Provider::Ollama => format!("{}\n{}", serde_json::to_string(&c.ollama_history).unwrap(), c.ollama_sent.last().cloned().unwrap_or_default()),
-            #[cfg(feature = "openrouter")]
             Provider::OpenRouter => serde_json::to_string(&c.openrouter_sent.last().cloned().unwrap_or_default()).unwrap(),
             _ => unreachable!(),
         }
@@ -126,10 +124,7 @@ fn is_cut(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> bool {
 /// of N's text and none of the first turn's words.
 #[gpui::test]
 fn a_move_under_a_lock_cuts_every_providers_next_turn(cx: &mut TestAppContext) {
-    #[cfg(feature = "openrouter")]
     let providers = [Provider::Claude, Provider::Ollama, Provider::OpenRouter];
-    #[cfg(not(feature = "openrouter"))]
-    let providers = [Provider::Claude, Provider::Ollama];
     for provider in providers {
         let _g = crate::persistence::held_test_dir(&format!("move-lock-{provider:?}"));
         let (ws, notes, cx) = open(cx);
@@ -332,7 +327,8 @@ fn a_move_under_a_lock_stops_live_in_every_window(cx: &mut TestAppContext) {
     assert_eq!(ws.read_with(vcx, |ws, _| ws.chat.entity_id()), other.read_with(vcx, |ws, _| ws.chat.entity_id()));
     assert!(other.read_with(vcx, |ws, cx| ws.chat.read(cx).is_cut()), "the other window's chat is cut");
     let lines = ws.read_with(vcx, |ws, cx| ws.chat.read(cx).agent_log.clone());
-    assert!(lines.iter().any(|l| matches!(l, Line::System(s) if s.contains("live session stopped"))), "{lines:?}");
+    let said = lines.iter().filter(|l| matches!(l, Line::System(s) if s == "Live is off, because a note was locked from AI.")).count();
+    assert_eq!(said, 1, "said once, for both windows: {lines:?}");
 }
 
 /// The cut can't be written: the move isn't saved either, so there's
@@ -467,10 +463,7 @@ fn lock_by_hand(ws: &Entity<Workspace>, id: DocId, cx: &mut VisualTestContext) {
 /// words; its words are never sent to any provider.
 #[gpui::test]
 fn the_line_at_the_cut_says_what_cut_it_and_is_never_sent(cx: &mut TestAppContext) {
-    #[cfg(feature = "openrouter")]
     let providers = [Provider::Claude, Provider::Ollama, Provider::OpenRouter];
-    #[cfg(not(feature = "openrouter"))]
-    let providers = [Provider::Claude, Provider::Ollama];
     for provider in providers {
         let _g = crate::persistence::held_test_dir(&format!("cut-line-{provider:?}"));
         let (ws, notes, cx) = open(cx);
@@ -633,7 +626,7 @@ fn move_to_is_in_the_note_menus(cx: &mut TestAppContext) {
         ws.update_in(cx, |ws, window, cx| ws.open(notes.n, window, cx));
         cx.run_until_parked();
         click_in_note_menu(&ws, item, cx);
-        let (picked, menu) = ws.read_with(cx, |ws, _| (ws.move_picker.as_ref().map(|p| p.id), ws.options_menu.is_some()));
+        let (picked, menu) = ws.read_with(cx, |ws, _| (ws.move_picker.as_ref().map(|p| p.ids[0]), ws.options_menu.is_some()));
         assert_eq!(picked, Some(notes.n), "{item}: the picker, for the open note");
         assert!(!menu, "{item}: the menu closed");
         // Its filter has the keys: Escape there closes the picker.
@@ -1512,7 +1505,7 @@ fn a_loss_behind_a_moves_undo_comes_before_the_failed_save(cx: &mut TestAppConte
 /// A round as the sync reports it: `opened` by a move there, the library
 /// changed.
 fn pulled_round(ws: &Entity<Workspace>, opened: Vec<(DocId, crate::ai_lock::Opened)>, cx: &mut VisualTestContext) {
-    let round = crate::phone::Round { changed: true, study: false, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened, disk_full: false };
+    let round = crate::phone::Round { no_room: false, changed: true, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened, disk_full: false, clock: None };
     ws.update(cx, |ws, cx| _ = ws.after_phone_sync(round, cx));
     cx.run_until_parked();
 }
@@ -1553,7 +1546,7 @@ fn a_pulled_parent_and_child_name_the_first_and_count_the_rest(cx: &mut TestAppC
     let (ws, notes, cx) = open(cx);
     let child = child_of(&ws, notes.n, "SYNC TEST child", cx);
     no_chat(&ws, cx);
-    let mut round = crate::phone::Round { changed: true, study: false, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false };
+    let mut round = crate::phone::Round { no_room: false, changed: true, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false, clock: None };
     let id_of = |u: &str| if u == "n" { Some(notes.n) } else if u == "c" { Some(child) } else { None };
     use learning_skills_store::ai_marks::AiLevel::{Locked, None as Open};
     let out = |u: &str| (u.to_string(), Locked, Open);
@@ -1599,7 +1592,7 @@ fn a_pulled_move_out_of_a_hands_off_note_says_it_can_be_changed_again(cx: &mut T
 fn a_pulled_batch_says_what_each_note_was_opened_to() {
     use crate::ai_lock::Opened::{Edit, Read};
     use learning_skills_store::ai_marks::AiLevel::{HandsOff, Locked, None as Open};
-    let mut round = crate::phone::Round { changed: true, study: false, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false };
+    let mut round = crate::phone::Round { no_room: false, changed: true, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false, clock: None };
     let ids = ["a", "b", "c"];
     let id_of = |u: &str| ids.iter().position(|x| *x == u).map(|i| DocId(i as u64 + 1));
     let notes = [("a".to_string(), HandsOff, Open), ("b".to_string(), Locked, HandsOff), ("c".to_string(), HandsOff, HandsOff)];
@@ -1618,7 +1611,7 @@ fn a_pulled_move_out_waits_its_turn_with_the_rounds_other_notices(cx: &mut TestA
     move_into(&ws, notes.n, DropAt::End, cx);
     no_chat(&ws, cx);
     let clash = vec![(notes.q, "SYNC TEST clash".to_string(), learning_skills_core::BlockId(1), "iPhone".to_string())];
-    let round = crate::phone::Round { changed: true, study: false, conflicts: clash, from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![(notes.n, crate::ai_lock::Opened::Read)], disk_full: false };
+    let round = crate::phone::Round { no_room: false, changed: true, conflicts: clash, from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![(notes.n, crate::ai_lock::Opened::Read)], disk_full: false, clock: None };
     ws.update(cx, |ws, cx| _ = ws.after_phone_sync(round, cx));
     cx.run_until_parked();
     let mut said = vec![editor_notice(&ws, cx)];
@@ -1649,7 +1642,7 @@ fn a_pulled_move_out_never_replaces_a_loss_said_before_it(cx: &mut TestAppContex
     let mut disk = crate::persistence::load().unwrap();
     disk.remove(notes.q);
     crate::persistence::save_changes(&mut disk);
-    let round = crate::phone::Round { changed: true, study: false, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![(notes.n, crate::ai_lock::Opened::Read)], disk_full: false };
+    let round = crate::phone::Round { no_room: false, changed: true, conflicts: vec![], from: vec![], titles: vec![], merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![(notes.n, crate::ai_lock::Opened::Read)], disk_full: false, clock: None };
     ws.update(cx, |ws, cx| _ = ws.after_phone_sync(round, cx));
     cx.run_until_parked();
     let kept = editor_notice(&ws, cx).unwrap_or_default();

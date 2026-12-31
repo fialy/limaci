@@ -14,6 +14,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use learning_skills_core::BlockKind;
 use learning_skills_net::packs::{Detail, Found, PackError, PacksApi, Search, Sort, Summary};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ actions!(packs_view, [ClosePacks]);
 const CONTEXT: &str = "PacksView";
 /// How long typing pauses before it searches.
 const PAUSE: Duration = Duration::from_millis(300);
+/// How many pages are read to find one pack whose author isn't hidden.
+const PAGES: u32 = 5;
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("escape", ClosePacks, Some(CONTEXT))]);
@@ -32,6 +35,10 @@ pub enum PacksEvent {
     Close,
     /// Download… on a pack's preview: the pack as previewed.
     Download(Box<Detail>),
+    /// Report this Pack: the pack's id, title and author.
+    Report { id: String, title: String, author: String },
+    /// Hide this Author: as the server knows them, and their name.
+    Hide { author_id: String, name: String },
 }
 
 impl EventEmitter<PacksEvent> for PacksView {}
@@ -59,10 +66,12 @@ pub struct PacksView {
     sort: Sort,
     results: Results,
     preview: Option<Preview>,
+    /// Whose packs aren't shown (`packs_hidden`).
+    hidden: HashSet<String>,
     /// Bumped by every question; an older answer is dropped.
     asked: u64,
     focus: FocusHandle,
-    _events: Subscription,
+    _events: [Subscription; 2],
 }
 
 impl Focusable for PacksView {
@@ -79,7 +88,19 @@ impl PacksView {
             TextFieldEvent::Submit { .. } => v.search(cx),
             TextFieldEvent::Cancel => cx.emit(PacksEvent::Close),
         });
-        let mut v = PacksView { api, query, subject: None, sort: Sort::Best, results: Results::default(), preview: None, asked: 0, focus: cx.focus_handle(), _events: events };
+        let hidden = crate::packs_hidden::observe(cx, |v, cx| v.hidden_changed(cx));
+        let mut v = PacksView {
+            api,
+            query,
+            subject: None,
+            sort: Sort::Best,
+            results: Results::default(),
+            preview: None,
+            hidden: hidden_ids(cx),
+            asked: 0,
+            focus: cx.focus_handle(),
+            _events: [events, hidden],
+        };
         v.search(cx);
         v
     }
@@ -97,7 +118,32 @@ impl PacksView {
     /// The results' titles, as listed.
     #[cfg(test)]
     pub fn result_titles(&self) -> Vec<String> {
-        self.results.found.as_ref().map(|f| f.packs.iter().map(|p| p.title.clone()).collect()).unwrap_or_default()
+        self.shown().map(|p| p.title.clone()).collect()
+    }
+
+    /// The results whose authors aren't hidden.
+    fn shown(&self) -> impl Iterator<Item = &Summary> {
+        self.results.found.iter().flat_map(|f| &f.packs).filter(|p| !self.is_hidden(p.author_id.as_deref()))
+    }
+
+    fn is_hidden(&self, author: Option<&str>) -> bool {
+        author.is_some_and(|a| self.hidden.contains(a))
+    }
+
+    /// Someone was hidden or unhidden, here, in another window, or on
+    /// another device.
+    fn hidden_changed(&mut self, cx: &mut Context<Self>) {
+        self.hidden = hidden_ids(cx);
+        // Nothing left of what was found, and there's more.
+        if self.preview.is_none() && !self.results.loading && self.shown().next().is_none() && self.results.found.as_ref().is_some_and(|f| f.more) {
+            self.search(cx);
+        }
+        cx.notify();
+    }
+
+    /// The open pack, if its author is hidden: opened by its link.
+    fn hidden_pack(&self) -> Option<&Detail> {
+        self.preview.as_ref()?.detail.as_ref().filter(|d| self.is_hidden(d.author_id.as_deref()))
     }
 
     /// What the view says in place of results or a pack, if anything.
@@ -112,7 +158,9 @@ impl PacksView {
             return Some(message(e));
         }
         match &self.results.found {
-            Some(f) if f.packs.is_empty() && !self.results.loading => Some("No packs match. Try fewer words, or another subject.".into()),
+            _ if self.results.loading => None,
+            Some(f) if f.packs.is_empty() => Some("No packs match. Try fewer words, or another subject.".into()),
+            Some(_) if self.shown().next().is_none() => Some("These packs are all by authors you\u{2019}ve hidden.".into()),
             _ => None,
         }
     }
@@ -150,10 +198,12 @@ impl PacksView {
         self.asked += 1;
         let asked = self.asked;
         let q = self.question(cx);
+        let hidden = self.hidden.clone();
         self.results.loading = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let r = cx.background_executor().spawn(async move { api.search(&q) }).await;
+            let without = hidden.clone();
+            let r = cx.background_executor().spawn(async move { find(api.as_ref(), q, &without) }).await;
             let _ = this.update(cx, |v, cx| {
                 if v.asked != asked {
                     return;
@@ -163,6 +213,10 @@ impl PacksView {
                     Ok(f) => {
                         v.results.found = Some(f);
                         v.results.error = None;
+                        // Someone was hidden while it searched.
+                        if v.hidden != hidden {
+                            v.hidden_changed(cx);
+                        }
                     }
                     Err(e) => {
                         v.results.found = None;
@@ -189,16 +243,16 @@ impl PacksView {
         self.search(cx);
     }
 
-    /// Open result `i`'s pack.
+    /// Open the pack at row `i`.
     fn open_pack(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(api), Some(summary)) = (self.api.clone(), self.results.found.as_ref().and_then(|f| f.packs.get(i)).cloned()) else { return };
+        let (Some(api), Some(summary)) = (self.api.clone(), self.shown().nth(i).cloned()) else { return };
         let id = summary.id.clone();
         self.preview = Some(Preview { summary, detail: None, error: None, note: 0 });
         window.focus(&self.focus, cx);
         self.load_detail(api, id, cx);
     }
 
-    /// Open pack `id` from its link ("Open in Robora"): its preview, its
+    /// Open pack `id` from its link ("Open in Limaci"): its preview, its
     /// title once it's loaded. `id` was checked by `pack_from_link`.
     pub fn open_pack_id(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
@@ -214,6 +268,7 @@ impl PacksView {
             version: 0,
             updated_at: 0,
             downloads: 0,
+            author_id: None,
         };
         self.preview = Some(Preview { summary, detail: None, error: None, note: 0 });
         window.focus(&self.focus, cx);
@@ -250,7 +305,7 @@ impl PacksView {
     }
 
     /// Back to the results, as they were.
-    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview = None;
         window.focus(&self.query.focus_handle(cx), cx);
         cx.notify();
@@ -270,12 +325,30 @@ impl PacksView {
     }
 }
 
+fn hidden_ids(cx: &App) -> HashSet<String> {
+    crate::packs_hidden::list(cx).into_iter().map(|h| h.author_id).collect()
+}
+
+/// `q`'s first page, and the next ones while every pack so far is by
+/// someone in `hidden`.
+fn find(api: &dyn PacksApi, mut q: Search, hidden: &HashSet<String>) -> Result<Found, PackError> {
+    let mut found = api.search(&q)?;
+    let all_hidden = |f: &Found| f.packs.iter().all(|p| p.author_id.as_ref().is_some_and(|a| hidden.contains(a)));
+    while found.more && all_hidden(&found) && q.page < PAGES {
+        q.page += 1;
+        let next = api.search(&q)?;
+        found.packs.extend(next.packs);
+        found.more = next.more;
+    }
+    Ok(found)
+}
+
 /// What a refusal or a failure says to the person reading.
 pub(crate) fn message(e: &PackError) -> String {
     match e {
-        PackError::Offline => "Can't reach the server. Your notes are fine; try again when you're online.".into(),
+        PackError::Offline | PackError::NoAnswer => "Can't reach the server. Your notes are fine; try again when you're online.".into(),
         PackError::Busy | PackError::RetryLater => "The server is busy. Try again in a minute.".into(),
-        PackError::Gone(_) => "This pack was removed by its author. Copies people downloaded are theirs to keep.".into(),
+        PackError::Gone(said) => learning_skills_engine::pack_server::gone(said).into(),
         PackError::NotFound => "This pack isn't there any more.".into(),
         PackError::BadAnswer(_) => "The server's answer didn't look right, so it isn't shown.".into(),
         PackError::NotYours(_) => "Only the pack's author can do that. Sign in with the account that published it.".into(),
@@ -304,7 +377,7 @@ fn technical(e: &PackError) -> bool {
 }
 
 fn can_retry(e: &PackError) -> bool {
-    matches!(e, PackError::Offline | PackError::Busy | PackError::RetryLater | PackError::BadAnswer(_))
+    matches!(e, PackError::Offline | PackError::NoAnswer | PackError::Busy | PackError::RetryLater | PackError::BadAnswer(_))
 }
 
 /// `n` as the pack pages show it: 999, 1.2k, 12.3k, 2M.
@@ -345,7 +418,18 @@ fn note_blocks(d: &Detail, i: usize) -> Option<Vec<learning_skills_core::Block>>
     for n in &d.notes {
         md = md.replace(&format!("[[{}]]", n.key), &n.title);
     }
-    Some(learning_skills_core::format::markdown::from_markdown(&md))
+    let mut blocks = learning_skills_core::format::markdown::from_markdown(&md);
+    only_own_pictures(&mut blocks);
+    Some(blocks)
+}
+
+/// No picture but the pack's own (`pictures/…`), whatever the server sent:
+/// one from the web would tell its website who looked at the pack.
+fn only_own_pictures(blocks: &mut Vec<learning_skills_core::Block>) {
+    blocks.retain(|b| !matches!(&b.kind, learning_skills_core::BlockKind::Image { src, .. } if !src.starts_with("pictures/")));
+    for b in blocks {
+        only_own_pictures(&mut b.children);
+    }
 }
 
 /// How deep note `i` sits in the pack's tree.
@@ -433,11 +517,9 @@ impl PacksView {
         let online = self.api.is_some();
         let subjects = learning_skills_engine::pack_subjects();
         let rows: Vec<AnyElement> = self
-            .results
-            .found
-            .as_ref()
-            .map(|f| f.packs.clone())
-            .unwrap_or_default()
+            .shown()
+            .cloned()
+            .collect::<Vec<_>>()
             .into_iter()
             .enumerate()
             .map(|(i, p)| {
@@ -523,6 +605,26 @@ impl PacksView {
             .into_any_element()
     }
 
+    /// A hidden author's pack, opened by its link.
+    fn render_hidden(&self, d: &Detail, back: Stateful<Div>, cx: &Context<Self>) -> AnyElement {
+        let author = d.author_id.clone().unwrap_or_default();
+        div()
+            .id("packs-hidden-pack")
+            .debug_selector(|| "packs-hidden-pack".into())
+            .p(px(24.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(12.))
+            .child(back)
+            .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child("You\u{2019}ve hidden this author."))
+            .child(div().text_size(px(shape::ui_text())).text_color(color::muted_foreground()).child(format!("This pack is by {}. Unhide them to see it.", crate::packs_hidden::named(&d.author))))
+            .child(crate::design::button::button("packs-unhide", "Unhide", crate::design::button::Kind::Secondary, true).on_click(cx.listener(move |_, _, _, cx| {
+                let _ = crate::packs_hidden::unhide(&author, cx);
+            })))
+            .into_any_element()
+    }
+
     fn render_preview(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let back = div()
             .id("packs-back")
@@ -537,6 +639,9 @@ impl PacksView {
         let Some(d) = p.detail.as_ref() else {
             return div().p(px(24.)).flex().flex_col().gap(px(12.)).child(back).child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(p.summary.title.clone())).children(self.notice_box(cx)).into_any_element();
         };
+        if let Some(d) = self.hidden_pack() {
+            return self.render_hidden(d, back, cx);
+        }
         let by = format!("by {} \u{b7} version {} \u{b7} updated {}", d.author, d.version, learning_skills_packs::long_date(d.updated_at));
         let mut facts = vec![format!("{} notes", d.notes.len()), format!("{} pictures", d.pictures), format!("{} downloads", downloads(d.downloads)), subject_name(&d.subject)];
         facts.extend(d.exam.clone());
@@ -558,7 +663,7 @@ impl PacksView {
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .cursor_control()
-                    .map(|x| if on { x.bg(color::sidebar_selected()).text_color(color::sidebar_text_on()) } else { x.hover(|s| s.bg(color::sidebar_hover())) })
+                    .map(|x| if on { x.bg(color::menu_selected()).text_color(color::sidebar_text_on()) } else { x.hover(|s| s.bg(color::sidebar_hover())) })
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if let Some(p) = v.preview.as_mut() {
                             p.note = i;
@@ -606,25 +711,70 @@ impl PacksView {
                             .child(div().text_size(px(shape::ui_text())).text_color(color::muted_foreground()).child(facts.join(" \u{b7} ")))
                             .child(
                                 div()
-                                    .id("packs-download")
-                                    .debug_selector(|| "packs-download".into())
                                     .mt(px(8.))
-                                    .px(px(14.))
-                                    .py(px(6.))
-                                    .w(px(120.))
                                     .flex()
-                                    .justify_center()
-                                    .rounded(px(shape::radius()))
-                                    .bg(color::button_primary())
-                                    .text_color(color::button_primary_foreground())
-                                    .text_size(px(shape::ui_text()))
-                                    .cursor_control()
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        if let Some(d) = v.preview.as_ref().and_then(|p| p.detail.clone()) {
-                                            cx.emit(PacksEvent::Download(Box::new(d)));
-                                        }
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(22.))
+                                    .child(
+                                        div()
+                                            .id("packs-download")
+                                            .debug_selector(|| "packs-download".into())
+                                            .px(px(14.))
+                                            .py(px(6.))
+                                            .w(px(120.))
+                                            .flex_none()
+                                            .flex()
+                                            .justify_center()
+                                            .rounded(px(shape::radius()))
+                                            .bg(color::button_primary())
+                                            .text_color(color::button_primary_foreground())
+                                            .text_size(px(shape::ui_text()))
+                                            .cursor_control()
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                if let Some(d) = v.preview.as_ref().and_then(|p| p.detail.clone()) {
+                                                    cx.emit(PacksEvent::Download(Box::new(d)));
+                                                }
+                                            }))
+                                            .child("Download\u{2026}"),
+                                    )
+                                    .children(d.author_id.clone().map(|author_id| {
+                                        let name = d.author.clone();
+                                        div()
+                                            .id("packs-hide-author")
+                                            .debug_selector(|| "packs-hide-author".into())
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .text_size(px(shape::ui_text()))
+                                            .text_color(color::primary())
+                                            .cursor_control()
+                                            .hover(|s| s.underline())
+                                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(PacksEvent::Hide { author_id: author_id.clone(), name: name.clone() })))
+                                            .child(icon("user", 14., color::primary()))
+                                            .child("Hide this Author")
                                     }))
-                                    .child("Download\u{2026}"),
+                                    .child(
+                                        div()
+                                            .id("packs-report")
+                                            .debug_selector(|| "packs-report".into())
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .text_size(px(shape::ui_text()))
+                                            .text_color(color::primary())
+                                            .cursor_control()
+                                            .hover(|s| s.underline())
+                                            .on_click(cx.listener(|v, _, _, cx| {
+                                                if let Some(d) = v.preview.as_ref().and_then(|p| p.detail.as_ref()) {
+                                                    cx.emit(PacksEvent::Report { id: d.id.clone(), title: d.title.clone(), author: d.author.clone() });
+                                                }
+                                            }))
+                                            .child(icon("alert-circle", 14., color::primary()))
+                                            .child("Report this Pack"),
+                                    ),
                             ),
                     )
                     .child(

@@ -29,8 +29,11 @@ const CHEVRON_BOX: f32 = 16.;
 const CHEVRON_ICON: f32 = 12.;
 
 pub struct MovePicker {
-    /// The note being moved.
-    pub id: DocId,
+    /// The notes being moved: one, or the picked rows (`row_select`), none
+    /// under another.
+    pub ids: Vec<DocId>,
+    /// Their slugs: what's moved is found by these.
+    slugs: Vec<String>,
     /// The panel it was opened from, which shows where the note lands.
     slot: Slot,
     field: Entity<TextField>,
@@ -81,7 +84,9 @@ fn title_of(ws: &Workspace, id: DocId, cx: &App) -> String {
 /// What the picker lists now. Walks the library, but only while it's open
 /// and only on its own renders and keys.
 fn rows(ws: &Workspace, p: &MovePicker, cx: &App) -> Vec<Row> {
-    let parent = ws.lib(cx).parent(p.id);
+    // Marked "current" only where they all are.
+    let from = ws.lib(cx).parent(p.ids[0]);
+    let together = p.ids.iter().all(|&id| ws.lib(cx).parent(id) == from);
     let q = p.field.read(cx).query().trim().to_lowercase();
     let mut out = Vec::new();
     if q.is_empty() {
@@ -92,20 +97,20 @@ fn rows(ws: &Workspace, p: &MovePicker, cx: &App) -> Vec<Row> {
             path: None,
             kids: false,
             open: false,
-            current: parent.is_none(),
+            current: together && from.is_none(),
         });
     }
     // Depth-first, skipping the moved note's subtree.
     let mut stack: Vec<(DocId, usize)> = ws.lib(cx).roots().iter().rev().map(|&r| (r, 0)).collect();
     while let Some((id, depth)) = stack.pop() {
-        if id == p.id {
+        if p.ids.contains(&id) {
             continue;
         }
-        let kids: Vec<DocId> = ws.lib(cx).children(id).iter().copied().filter(|&k| k != p.id).collect();
+        let kids: Vec<DocId> = ws.lib(cx).children(id).iter().copied().filter(|k| !p.ids.contains(k)).collect();
         let open = p.expanded.contains(&id);
         let title = title_of(ws, id, cx);
         if q.is_empty() {
-            out.push(Row { target: Some(id), depth, title, path: None, kids: !kids.is_empty(), open, current: parent == Some(id) });
+            out.push(Row { target: Some(id), depth, title, path: None, kids: !kids.is_empty(), open, current: together && from == Some(id) });
             if !open {
                 continue;
             }
@@ -124,7 +129,7 @@ fn rows(ws: &Workspace, p: &MovePicker, cx: &App) -> Vec<Row> {
                 path: (!path.is_empty()).then(|| path.join(" / ")),
                 kids: false,
                 open: false,
-                current: parent == Some(id),
+                current: together && from == Some(id),
             });
         }
         // Filtering: every note, open or folded.
@@ -143,18 +148,29 @@ pub(crate) fn menu_item(
     close: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
     cx: &mut Context<Workspace>,
 ) -> MenuItem {
-    MenuItem::new(elem, "Move to\u{2026}").icon("folder-input").on_click(cx.listener(move |ws, _, window, cx| {
+    MenuItem::new(elem, "Move to\u{2026}").icon("corner-down-right").on_click(cx.listener(move |ws, _, window, cx| {
         close(ws, window, cx);
         ws.open_move(id, Slot::Tree, window, cx);
     }))
 }
 
+impl MovePicker {
+    /// Where it takes the keys.
+    pub(crate) fn keys_at(&self, cx: &App) -> FocusHandle {
+        self.field.focus_handle(cx)
+    }
+}
+
 impl Workspace {
     /// Open "Move to…" for `id`, its filter focused.
     pub fn open_move(&mut self, id: DocId, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.lib(cx).contains(id) {
-            return;
-        }
+        self.open_move_many(&[id], slot, window, cx);
+    }
+
+    /// "Move to…" for several notes together.
+    pub(crate) fn open_move_many(&mut self, ids: &[DocId], slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = crate::row_select::tops(self.lib(cx), ids);
+        let Some(&id) = ids.first() else { return };
         let field = cx.new(|cx| TextField::new(cx).placeholder("Filter\u{2026}"));
         let events = cx.subscribe_in(&field, window, |ws, _, ev: &TextFieldEvent, window, cx| match ev {
             TextFieldEvent::Submit { .. } => ws.commit_move(window, cx),
@@ -176,15 +192,17 @@ impl Workspace {
             expanded.insert(x);
             a = self.lib(cx).parent(x);
         }
-        window.focus(&field.focus_handle(cx), cx);
+        let (front, mine) = (self.front_keys(window, cx), field.focus_handle(cx));
+        window.focus(&mine, cx);
         let keys = ListKeys::new(&field, cx);
         let events = Subscription::join(events, keys.watch(window, cx));
-        self.move_picker = Some(MovePicker { id, slot, field, keys, expanded, target: None, scroll: ScrollHandle::new(), _events: events });
+        self.move_picker = Some(MovePicker { slugs: crate::row_select::slugs_of(self.lib(cx), &ids), ids, slot, field, keys, expanded, target: None, scroll: ScrollHandle::new(), _events: events });
+        self.keep_front(front, &mine, window, cx);
         cx.notify();
     }
 
     pub fn close_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.move_picker.take().is_some() {
+        if self.move_picker.take().is_some() && !self.keys_to_picks(window, cx) {
             self.refocus_editor(window, cx);
         }
         cx.notify();
@@ -192,12 +210,14 @@ impl Workspace {
 
     /// Move the note to the picked row (last among its children), and close.
     pub fn commit_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, slot, Some(target))) = self.move_picker.as_ref().map(|p| (p.id, p.slot, p.target)) else { return };
+        let Some((slugs, slot, Some(target))) = self.move_picker.as_ref().map(|p| (p.slugs.clone(), p.slot, p.target)) else { return };
         let at = match target {
             Some(t) => DropAt::Into(t),
             None => DropAt::End,
         };
-        self.move_doc_to(id, at, slot, cx);
+        let ids = crate::row_select::from_slugs(self.lib(cx), &slugs);
+        self.move_docs_to(&ids, at, slot, cx);
+        self.unpick(cx);
         self.close_move(window, cx);
     }
 
@@ -222,7 +242,10 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
     let does = Does { step: Workspace::pick_step, take: Workspace::commit_move, close: Workspace::close_move };
     let card = p.keys.card(crate::design::dialog::surface("move-card"), vim, does, window, cx);
     let list = rows(ws, p, cx);
-    let title = title_of(ws, p.id, cx);
+    let what = match p.ids[..] {
+        [id] => format!("\u{201c}{}\u{201d}", title_of(ws, id, cx)),
+        _ => format!("{} notes", p.ids.len()),
+    };
     let filtering = !p.field.read(cx).query().trim().is_empty();
     let can_move = p.target.is_some();
 
@@ -241,7 +264,7 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
             .rounded(px(ROW_R))
             .text_size(px(TEXT))
             .cursor_control()
-            .when(picked, |d| d.bg(color::sidebar_selected()).text_color(color::sidebar_text_on()))
+            .when(picked, |d| d.bg(color::menu_selected()).text_color(color::sidebar_text_on()))
             .when(!picked, |d| d.text_color(color::sidebar_text()).hover(|s| s.bg(color::sidebar_hover())))
             .child({
                 let chevron = div().id(("move-chevron", i)).size(px(CHEVRON_BOX)).flex_none().flex().items_center().justify_center();
@@ -269,7 +292,7 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(if target.is_none() { "folder" } else { "file-text" }, ROW_ICON, color::sidebar_text())),
+                    .child(icon(if target.is_none() { "house" } else { "file-text" }, ROW_ICON, color::sidebar_text())),
             )
             .child(
                 div()
@@ -333,7 +356,7 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(format!("Move \u{201c}{title}\u{201d} to\u{2026}")),
+                            .child(format!("Move {what} to\u{2026}")),
                     )
                     .child(
                         div()

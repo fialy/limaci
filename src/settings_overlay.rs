@@ -1,7 +1,14 @@
 //! The ⌘, settings: a card over the window, like the search's
-//! (`design::dialog`), the sections listed on the left and the selected
-//! one's settings on the right; below 640pt the sections are tabs across
-//! the top. ↑ ↓ move between the sections, Esc or a click outside closes.
+//! (`design::dialog`): the eight pages listed on the left, on the window's
+//! colour, and the selected one on a sheet beside them (the owner, 2026-12-30,
+//! "Short list with side menu"); below 640pt the pages are tabs across the
+//! top. ↑ ↓ move between the pages, Tab between a page's controls, Esc or a
+//! click outside closes.
+//!
+//! A setting is one line: its name on the left, its value on the right as
+//! a quiet pop-up ([`choice`], [`popup`]) or a switch. A small second line
+//! only where someone needs it to choose safely; what else there is to say
+//! is behind an ⓘ ([`row_info`]). Nothing here is in the accent.
 //!
 //! A setting takes effect when it's changed: a switch or a choice at once,
 //! a typed value on Return, when its field loses the focus, or when the
@@ -12,17 +19,19 @@
 
 use crate::app::Provider;
 use crate::design::text_field::{TextField, TextFieldEvent};
+use crate::design::menu::{MenuItem, MenuSeparator, Popover};
 use crate::design::{color, dialog};
 use crate::settings::{
-    Accent, Appearance, BodyFont, Change, Theme, OLLAMA_TEST_TIMEOUT, OllamaEnv, Settings, Spacing, TextSize, check_device_name,
+    Appearance, BodyFont, Change, Colours, Layout, OLLAMA_TEST_TIMEOUT, OllamaEnv, Settings, Spacing, TextSize, check_device_name,
     check_ollama_host, check_port, ollama_models,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
-actions!(settings_overlay, [OpenSettings, OpenShortcuts, SettingsUp, SettingsDown, CloseSettings, SettingsPageUp, SettingsPageDown, SettingsTop, SettingsBottom, SettingsSearch, SettingsNextStop, SettingsPrevStop]);
+actions!(settings_overlay, [OpenSettings, OpenPrivacy, OpenShortcuts, OpenHelp, SettingsUp, SettingsDown, CloseSettings, SettingsPageUp, SettingsPageDown, SettingsTop, SettingsBottom, SettingsSearch, SettingsNextStop, SettingsPrevStop]);
 
 /// The key context around the card: ↑ ↓ and Esc there.
 const CONTEXT: &str = "SettingsOverlay";
@@ -39,7 +48,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("down", SettingsDown, Some(CONTEXT)),
         KeyBinding::new("escape", CloseSettings, Some(CONTEXT)),
         KeyBinding::new("cmd-f", SettingsSearch, Some(CONTEXT)),
-        // To each ⓘ on the page, and back.
+        // To each control on the page, and back.
         KeyBinding::new("tab", SettingsNextStop, Some(CONTEXT)),
         KeyBinding::new("shift-tab", SettingsPrevStop, Some(CONTEXT)),
         // The page scrolls by the keys too (a field's own Home and End
@@ -51,40 +60,68 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+/// A page. The names are the code's own; `title` is what's shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
+    /// "Look".
     Appearance,
+    /// "Writing".
     Editor,
-    Shortcuts,
-    /// AI › Assistant, the AI section's first sub-page.
+    /// The assistant, and what it may do. "Set up another AI…" in the AI
+    /// panel opens it.
     Ai,
-    /// AI › What it may do.
-    AiMayDo,
-    /// AI › Voice.
-    AiVoice,
-    /// AI › Look.
-    AiLook,
+    /// Under AI: "More AI settings".
+    AiMore,
+    /// Under AI: "Set up another AI".
+    AiSetup,
+    /// Under AI: "What the AI is told" (`ai_instructions`).
+    AiTold,
+    Shortcuts,
+    /// "iPhone and sync".
     Sync,
     Privacy,
+    /// Under Privacy: "What goes where".
+    PrivacyWhere,
     Account,
+    /// How to talk to the AI, and the keys (`help_page`).
+    Help,
     About,
 }
 
-/// The sections, in order. Another one is one entry here, and its arm in
-/// `title`, `selector` and `section_body`.
-pub const SECTIONS: [Section; 11] = [
+/// The pages, in order, each one opened from another after it. Another one
+/// is one entry here, and its arm in `title`, `selector` and
+/// `section_body`; one opened from a page names that page in `parent`.
+pub const SECTIONS: [Section; 13] = [
     Section::Appearance,
     Section::Editor,
-    Section::Shortcuts,
     Section::Ai,
-    Section::AiMayDo,
-    Section::AiVoice,
-    Section::AiLook,
+    Section::AiMore,
+    Section::AiSetup,
+    Section::AiTold,
+    Section::Shortcuts,
     Section::Sync,
     Section::Privacy,
+    Section::PrivacyWhere,
     Section::Account,
+    Section::Help,
     Section::About,
 ];
+
+/// One of the two settings about how the AI's work looks isn't at its
+/// default: only then they're shown, to change them back.
+fn look_changed(v: &Settings) -> bool {
+    let d = Settings::default();
+    v.rings_accent != d.rings_accent || v.steps_look != d.steps_look
+}
+
+/// The pages in the list, each with its place in `SECTIONS`.
+fn listed() -> impl Iterator<Item = (usize, Section)> {
+    SECTIONS.into_iter().enumerate().filter(|(_, s)| s.parent().is_none())
+}
+
+fn place(section: Section) -> usize {
+    SECTIONS.iter().position(|s| *s == section).unwrap_or(0)
+}
 
 /// Accounts don't exist yet: "Sign in" is shown, and does nothing. The
 /// server work turns this on (and gives `SettingsHost` a sign-in).
@@ -93,17 +130,28 @@ pub const ACCOUNTS: bool = false;
 impl Section {
     pub fn title(self) -> &'static str {
         match self {
+            Section::Appearance => "Look",
+            Section::Editor => "Writing",
+            Section::Ai => "AI",
+            Section::AiMore => "More AI settings",
+            Section::AiSetup => "Set up another AI",
+            Section::AiTold => "What the AI is told",
+            Section::Shortcuts => "Shortcuts",
+            Section::Sync => "iPhone and sync",
+            Section::Privacy => "Privacy",
+            Section::PrivacyWhere => "What goes where",
+            Section::Account => "Account",
+            Section::Help => "Help",
+            Section::About => "About",
+        }
+    }
+
+    /// What it was called before 2026-12-30: the search still finds it so.
+    fn old_title(self) -> &'static str {
+        match self {
             Section::Appearance => "Appearance",
             Section::Editor => "Editor",
-            Section::Shortcuts => "Shortcuts",
-            Section::Ai => "Assistant",
-            Section::AiMayDo => "What it may do",
-            Section::AiVoice => "Voice",
-            Section::AiLook => "Look",
-            Section::Sync => "Sync",
-            Section::Privacy => "Privacy",
-            Section::Account => "Account",
-            Section::About => "About",
+            _ => "",
         }
     }
 
@@ -112,29 +160,57 @@ impl Section {
         match self {
             Section::Appearance => "settings-section-Appearance",
             Section::Editor => "settings-section-Editor",
+            Section::Ai => "settings-section-AI",
+            Section::AiMore => "settings-section-AI-More",
+            Section::AiSetup => "settings-section-AI-Setup",
+            Section::AiTold => "settings-section-AI-Told",
             Section::Shortcuts => "settings-section-Shortcuts",
-            Section::Ai => "settings-section-AI-Assistant",
-            Section::AiMayDo => "settings-section-AI-MayDo",
-            Section::AiVoice => "settings-section-AI-Voice",
-            Section::AiLook => "settings-section-AI-Look",
             Section::Sync => "settings-section-Sync",
             Section::Privacy => "settings-section-Privacy",
+            Section::PrivacyWhere => "settings-section-Privacy-Where",
             Section::Account => "settings-section-Account",
+            Section::Help => "settings-section-Help",
             Section::About => "settings-section-About",
         }
     }
 
-    /// One of the AI section's sub-pages, listed under "AI".
-    pub fn in_ai(self) -> bool {
-        matches!(self, Section::Ai | Section::AiMayDo | Section::AiVoice | Section::AiLook)
+    /// The page this one is opened from, and goes back to.
+    pub fn parent(self) -> Option<Section> {
+        match self {
+            Section::AiMore | Section::AiSetup | Section::AiTold => Some(Section::Ai),
+            Section::PrivacyWhere => Some(Section::Privacy),
+            _ => None,
+        }
     }
 
-}
+    /// The page's row in the list: itself, or the page it's under.
+    fn in_list(self) -> Section {
+        self.parent().unwrap_or(self)
+    }
 
-/// The AI section's heading in the list: not a page itself; it opens
-/// Assistant.
-const AI_TITLE: &str = "AI";
-const AI_SELECTOR: &str = "settings-section-AI";
+    /// As the search's matches are headed: "AI › More AI settings".
+    fn path(self) -> String {
+        match self.parent() {
+            Some(p) => format!("{} \u{203a} {}", p.title(), self.title()),
+            None => self.title().to_string(),
+        }
+    }
+
+    /// Its icon in the list (for a page under another, that one's).
+    pub fn icon(self) -> &'static str {
+        match self.in_list() {
+            Section::Appearance => "palette",
+            Section::Editor => "type",
+            Section::Shortcuts => "keyboard",
+            Section::Sync => "smartphone",
+            Section::Privacy => "lock",
+            Section::Account => "user",
+            Section::Help => "circle-question-mark",
+            Section::About => "info",
+            _ => "snail",
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -152,6 +228,9 @@ thread_local! {
     /// The row a search's match was clicked for, and the page's scroll:
     /// the page scrolls to it when it's next drawn.
     static GO_TO: std::cell::RefCell<Option<(String, ScrollHandle)>> = const { std::cell::RefCell::new(None) };
+    /// Tab moved the keys: the page's scroll, for the control that has
+    /// them now to bring itself into view ([`follow`]).
+    static FOLLOW: std::cell::RefCell<Option<ScrollHandle>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -176,8 +255,8 @@ pub(crate) struct Hit {
     pub label_marks: Vec<std::ops::Range<usize>>,
 }
 
-/// The settings holding every word of `query` in their name, explanation
-/// or page's name (an AI page's includes "AI"), any case, in order.
+/// The settings holding every word of `query` in their name, what they say
+/// (or once said), or their page's name, now or before, any case, in order.
 pub(crate) fn find(all: &[Entry], query: &str) -> Vec<Hit> {
     use learning_skills_core::search::{match_ranges, query_words};
     let words = query_words(query);
@@ -187,8 +266,7 @@ pub(crate) fn find(all: &[Entry], query: &str) -> Vec<Hit> {
     all.iter()
         .enumerate()
         .filter(|(_, e)| {
-            let ai = if e.section.in_ai() { AI_TITLE } else { "" };
-            let hay = format!("{}\n{}\n{}\n{ai}", e.label, e.about.as_deref().unwrap_or(""), e.section.title()).to_lowercase();
+            let hay = format!("{}\n{}\n{}\n{}", e.label, e.about.as_deref().unwrap_or(""), e.section.path(), e.section.old_title()).to_lowercase();
             words.iter().all(|w| hay.contains(w.as_str()))
         })
         .map(|(entry, e)| Hit { entry, label_marks: match_ranges(&e.label, &words) })
@@ -200,7 +278,7 @@ fn entries<H: SettingsHost>(h: &H, window: &Window, cx: &mut Context<H>) -> Vec<
     #[cfg(test)]
     INDEXED.with(|n| n.set(n.get() + 1));
     let mut out = Vec::new();
-    for &section in SECTIONS.iter().filter(|s| **s != Section::Shortcuts) {
+    for section in SECTIONS.into_iter().filter(|s| *s != Section::Shortcuts) {
         INDEX.with(|i| *i.borrow_mut() = Some(Vec::new()));
         let _ = section_body(h, section, window, cx);
         let rows = INDEX.with(|i| i.borrow_mut().take()).unwrap_or_default();
@@ -237,9 +315,56 @@ fn as_setting(d: Div, label: &str, about: Option<&str>) -> Div {
                 |_, _, _, _| {},
             )
             .absolute()
+            // Its row's top, not its middle (a row centres its parts).
+            .top_0()
+            .left_0()
             .size_0(),
         )
     })
+}
+
+/// A control that `has` the keys: after Tab, the page scrolls so that it's
+/// in view. What isn't on the page (`on_page`: the search and its matches)
+/// moves nothing.
+fn follow<E: ParentElement>(d: E, has: bool, on_page: bool) -> E {
+    if has && !on_page {
+        FOLLOW.with(|f| f.borrow_mut().take());
+    }
+    if !has || FOLLOW.with(|f| f.borrow().is_none()) {
+        return d;
+    }
+    d.child(
+        canvas(
+            |bounds, window, _| {
+                let Some(scroll) = FOLLOW.with(|f| f.borrow_mut().take()) else { return };
+                let pane = scroll.bounds();
+                let over = (pane.top() + px(24.) - bounds.top()).max(px(0.));
+                let under = (bounds.bottom() - pane.bottom() + px(24.)).max(px(0.));
+                if over > px(0.) || under > px(0.) {
+                    let to = (scroll.offset().y + over - under).clamp(-scroll.max_offset().y, px(0.));
+                    scroll.set_offset(point(px(0.), to));
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
+}
+
+/// Tab and ⇧Tab: the next control, or the one before. While a menu is open
+/// the keys stay in it.
+fn next_stop<H: SettingsHost>(h: &mut H, back: bool, window: &mut Window, cx: &mut Context<H>) {
+    if h.settings().menu.is_some() {
+        return;
+    }
+    let scroll = h.settings().scroll.clone();
+    FOLLOW.with(|f| *f.borrow_mut() = Some(scroll));
+    if back { window.focus_prev(cx) } else { window.focus_next(cx) }
+    cx.notify();
 }
 
 /// A match clicked: its page, scrolled to its row.
@@ -250,14 +375,40 @@ fn go_to<H: SettingsHost>(h: &mut H, i: usize, label: String, cx: &mut Context<H
     cx.notify();
 }
 
+/// A link or a menu's row to `section`: that page, the keys on the card.
+/// With `row`, scrolled to it.
+fn open_page<H: SettingsHost>(h: &mut H, section: Section, row: Option<&str>, window: &mut Window, cx: &mut Context<H>) {
+    match row {
+        Some(row) => go_to(h, place(section), row.to_string(), cx),
+        None => select(h, place(section), cx),
+    }
+    let focus = h.settings().focus.clone();
+    window.focus(&focus, cx);
+}
+
 /// The Shortcuts match clicked: that page, searching for the same words.
 fn go_to_shortcuts<H: SettingsHost>(h: &mut H, query: &str, cx: &mut Context<H>) {
     let field = h.settings().shortcuts_field.clone();
     field.update(cx, |f, cx| f.set_text(query, cx));
-    if let Some(i) = SECTIONS.iter().position(|s| *s == Section::Shortcuts) {
-        select(h, i, cx);
-    }
+    select(h, place(Section::Shortcuts), cx);
     cx.notify();
+}
+
+/// Return in the search: the first match opened, as a click on it would.
+fn go_to_first<H: SettingsHost>(h: &mut H, cx: &mut Context<H>) {
+    let query = h.settings().search_field.read(cx).text().to_string();
+    let first = h.settings().search_index.borrow().as_ref().and_then(|(_, all)| {
+        let hits = find(all, &query);
+        // As they're listed: page by page.
+        let first = hits.iter().min_by_key(|hit| place(all[hit.entry].section))?;
+        let e = &all[first.entry];
+        Some((place(e.section), e.label.clone()))
+    });
+    match first {
+        Some((i, label)) => go_to(h, i, label, cx),
+        None if !query.trim().is_empty() && !crate::shortcuts::shown(&query, cx).is_empty() => go_to_shortcuts(h, &query, cx),
+        None => {}
+    }
 }
 
 /// What the search found, grouped by page, the words marked; a line into
@@ -280,30 +431,32 @@ fn results<H: SettingsHost>(h: &H, query: &str, window: &Window, cx: &mut Contex
         if mine.is_empty() {
             continue;
         }
-        let title = if section.in_ai() { format!("{AI_TITLE} \u{203a} {}", section.title()) } else { section.title().to_string() };
+        let title = section.path();
         let mut g = div()
             .debug_selector(move || format!("settings-results-{}", section.title()))
             .flex()
             .flex_col()
             .gap(px(2.))
-            .child(div().px(px(10.)).text_size(px(crate::design::shape::ui_small())).font_weight(FontWeight::MEDIUM).text_color(color::muted_foreground()).child(title));
+            .child(div().px(px(10.)).text_size(px(crate::design::shape::ui_small())).font_weight(FontWeight::MEDIUM).text_color(color::settings::quiet()).child(title));
         for hit in mine {
             let label = all[hit.entry].label.clone();
             let marks: Vec<_> = hit.label_marks.iter().map(|r| (r.clone(), mark)).collect();
             let sel = format!("settings-hit-{}-{label}", section.title());
             let go = label.clone();
             g = g.child(
-                div()
-                    .id(("settings-hit", n))
+                pressable(div().id(("settings-hit", n)), h.settings(), &format!("settings-hit-{n}"), window, cx, move |h, window, cx| {
+                    go_to(h, si, go.clone(), cx);
+                    // The keys stay in the search, for the next match.
+                    focus_search(h, window, cx);
+                })
                     .debug_selector(move || sel.clone())
                     .px(px(10.))
                     .py(px(4.))
                     .rounded(px(crate::design::shape::radius()))
                     .text_size(px(crate::design::shape::ui_text()))
-                    .text_color(color::muted_foreground())
+                    .text_color(color::settings::quiet())
                     .cursor_pointer()
-                    .hover(|d| d.bg(color::sidebar_hover()))
-                    .on_click(cx.listener(move |h, _, _, cx| go_to(h, si, go.clone(), cx)))
+                    .hover(|d| d.bg(color::settings::hover()).text_color(color::foreground()))
                     .child(StyledText::new(label).with_highlights(marks)),
             );
             n += 1;
@@ -313,17 +466,17 @@ fn results<H: SettingsHost>(h: &H, query: &str, window: &Window, cx: &mut Contex
     if keys > 0 {
         let q = query.to_string();
         list = list.child(
-            div()
-                .id("settings-hit-shortcuts")
+            pressable(div().id("settings-hit-shortcuts"), h.settings(), "settings-hit-shortcuts", window, cx, move |h, window, cx| {
+                go_to_shortcuts(h, &q, cx);
+                focus_search(h, window, cx);
+            })
                 .debug_selector(|| "settings-hit-shortcuts".into())
                 .px(px(10.))
                 .py(px(4.))
                 .rounded(px(crate::design::shape::radius()))
                 .text_size(px(crate::design::shape::ui_text()))
-                .text_color(color::link())
-                .cursor_pointer()
-                .hover(|d| d.bg(color::sidebar_hover()))
-                .on_click(cx.listener(move |h, _, _, cx| go_to_shortcuts(h, &q, cx)))
+                .map(as_link)
+                .hover(|d| d.bg(color::settings::hover()))
                 .child(format!("{keys} shortcut{} in Shortcuts", if keys == 1 { "" } else { "s" })),
         );
     }
@@ -333,16 +486,23 @@ fn results<H: SettingsHost>(h: &H, query: &str, window: &Window, cx: &mut Contex
                 .debug_selector(|| "settings-results-none".into())
                 .px(px(10.))
                 .text_size(px(crate::design::shape::ui_small()))
-                .text_color(color::muted_foreground())
+                .text_color(color::settings::quiet())
                 .child("No settings match."),
         );
     }
     list.into_any_element()
 }
 
-/// The search field, on top of the sections.
+/// A link's look on this card: the text's colour, underlined (never the
+/// accent, `color::settings`).
+pub(crate) fn as_link<E: Styled>(e: E) -> E {
+    e.text_color(color::foreground()).underline().cursor_pointer()
+}
+
+/// The search field, on top of the sections: in the boxes' colour, which
+/// steps from the side in every theme.
 fn search_box<H: SettingsHost>(h: &H, w: f32, window: &Window, cx: &mut Context<H>) -> Div {
-    input(&h.settings().search_field, w, window, cx).debug_selector(|| "settings-search".into())
+    field_box(&h.settings().search_field, w, false, window, cx).bg(color::settings::group()).debug_selector(|| "settings-search".into())
 }
 
 /// The fields typed into.
@@ -353,32 +513,43 @@ pub enum Field {
     LocalHost,
     Port,
     DeviceName,
-    #[cfg(feature = "openrouter")]
+    /// Claude Code's model, typed (`claude_model`).
+    ClaudeModel,
     OpenRouterKey,
-    #[cfg(feature = "openrouter")]
     OpenRouterModel,
-    #[cfg(feature = "openrouter")]
     OpenRouterLimit,
 }
 
-/// The providers to choose from.
 /// Every field the card watches.
 const FIELDS: &[Field] = &[
     Field::OllamaHost,
     Field::LocalHost,
     Field::Port,
     Field::DeviceName,
-    #[cfg(feature = "openrouter")]
+    Field::ClaudeModel,
     Field::OpenRouterKey,
-    #[cfg(feature = "openrouter")]
     Field::OpenRouterModel,
-    #[cfg(feature = "openrouter")]
     Field::OpenRouterLimit,
 ];
 
-#[cfg(feature = "openrouter")]
+/// Any OpenRouter model, by its id: the menu's row and the field's words.
+pub const OTHER_MODEL: &str = "Other model\u{2026}";
+pub const CLAUDE_MODEL_ABOUT: &str = "From your next question, in Live too. A short name is the newest of its kind your account has. The model menu in the AI panel has the same list.";
+pub const EFFORT_ABOUT: &str = "How long Claude thinks. Higher can answer better, but takes longer and uses more of your plan.";
+
+/// What the field shows: a model typed there, not one with a button.
+fn typed_model(model: &str) -> String {
+    if crate::claude_model::SHORT.iter().any(|m| m.0 == model) { String::new() } else { model.to_string() }
+}
+
 #[path = "openrouter_settings.rs"]
 pub mod openrouter_settings;
+
+#[path = "settings_ai.rs"]
+mod ai_page;
+
+#[path = "help_page.rs"]
+mod help_page;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OllamaTest {
@@ -403,8 +574,19 @@ pub enum LocalTest {
 /// server's newer default, its older one. Only on the click.
 pub const LOOK_PORTS: [u16; 3] = [1234, 9931, 8080];
 pub const LOOKED_IN_VAIN: &str = "Nothing answered on this Mac at 1234, 9931 or 8080. Start the program\u{2019}s server, or type its address.";
+/// How to start it, under its address. LM Studio 0.4.32 says Model Server,
+/// Status and Library (seen 2026-12-29); its help pages still say
+/// Developer, "Start server" and My Models (read 2026-12-31). So what to
+/// look for is said first, and the names only help.
+pub const LOCAL_START: &str = "In LM Studio, open the page for its server (Model Server, or Developer) and switch the server on (Status, or Start server).";
+/// Why the model needs more room, and how much: `LOCAL_TAKES` for the
+/// rules and the tools (a test counts them); the rest is for the note, what
+/// the tools bring, and the answer.
+pub const LOCAL_ROOM: &str = "Then give the model enough room. Limaci sends about 3,500 tokens (pieces of words) of instructions with each question, and your notes and the answer come on top. In LM Studio\u{2019}s list of your models (Library, or My Models), open the model\u{2019}s settings, set its context length to 16384 or more, and load the model again.";
+#[cfg(test)]
+pub const LOCAL_TAKES: usize = 3_500;
 /// Under the AI on this Mac.
-pub const LOCAL_ABOUT: &str = "Your questions, and the notes the assistant reads, go to this program. Robora can\u{2019}t see what it does with them.";
+pub const LOCAL_ABOUT: &str = "Your questions, and the notes the assistant reads, go to this program. Limaci can\u{2019}t see what it does with them.";
 
 #[cfg(test)]
 thread_local! {
@@ -470,6 +652,9 @@ pub struct SettingsState {
     pub open: bool,
     /// Into `SECTIONS`.
     pub section: usize,
+    /// The settings of how the AI's work looks are shown (`look_changed`):
+    /// settled as the card opens, so they stay while someone sets them back.
+    ai_look: bool,
     /// As saved, read when the card opens and kept up to date.
     pub values: Settings,
     pub env: OllamaEnv,
@@ -486,18 +671,37 @@ pub struct SettingsState {
     /// What it searches, made once for the settings as they are (making
     /// it draws every page; the Account page reads the library).
     search_index: std::cell::RefCell<Option<(Settings, Vec<Entry>)>>,
-    /// The ⓘ open (its key in `INFO_KEYS`), and each one's focus, so Tab
-    /// reaches it.
+    /// The ⓘ open, by its key.
     pub info: Option<&'static str>,
-    pub info_focus: HashMap<&'static str, FocusHandle>,
+    /// The pop-up open, by its key.
+    menu: Option<&'static str>,
+    /// The pop-up a press just closed, until that press is over: the same
+    /// press, on its own button, doesn't open it again.
+    menu_shut: Option<&'static str>,
+    menu_scroll: ScrollHandle,
+    /// Each control's focus, made as it's first drawn, so Tab reaches it.
+    stops: std::cell::RefCell<HashMap<String, FocusHandle>>,
+    /// OpenRouter has a key, as far as that's known without the Keychain
+    /// (`openrouter_settings::used`, which reads the library).
+    openrouter_used: bool,
     pub errors: HashMap<Field, String>,
+    /// The steps under "How to Add Whisper" are shown, and whether its
+    /// folder couldn't be opened.
+    pub(crate) whisper_steps: bool,
+    whisper_no_folder: bool,
     /// The last setting that couldn't be stored: its words, and what
     /// "Copy details" copies (`save_health`).
     not_saved: Option<(String, String)>,
     pub ollama: OllamaTest,
+    /// Counts the questions to Ollama for its models: an answer from an
+    /// address changed since doesn't count.
+    ollama_n: usize,
+    /// The Ollama model asked about (its address and name), and what
+    /// Ollama said of it, once it has.
+    ollama_model: Option<((String, String), Option<crate::ollama_room::Knows>)>,
     pub backup: Backup,
     pub usage: UsageState,
-    #[cfg(feature = "openrouter")]
+    claude_field: Entity<TextField>,
     pub openrouter: openrouter_settings::Row,
     scroll: ScrollHandle,
     /// The glide's smoothed end on the page (scroll-views-settle.md).
@@ -508,11 +712,12 @@ pub struct SettingsState {
 
 impl SettingsState {
     pub fn new(cx: &mut App) -> Self {
-        let field = |cx: &mut App, hint: &'static str| cx.new(|cx| TextField::new(cx).placeholder(hint));
+        let field = |cx: &mut App, hint: &'static str| cx.new(|cx| TextField::new(cx).plain_marks().tab_stop().placeholder(hint));
         let scroll = ScrollHandle::new();
         Self {
             open: false,
             section: 0,
+            ai_look: false,
             values: Settings::default(),
             env: OllamaEnv::default(),
             focus: cx.focus_handle(),
@@ -526,17 +731,30 @@ impl SettingsState {
             search_field: field(cx, "Search settings"),
             search_index: Default::default(),
             info: None,
-            info_focus: INFO_KEYS.iter().map(|&k| (k, cx.focus_handle().tab_stop(true))).collect(),
+            menu: None,
+            menu_shut: None,
+            menu_scroll: ScrollHandle::new(),
+            stops: Default::default(),
+            openrouter_used: false,
             errors: HashMap::new(),
+            whisper_steps: false,
+            whisper_no_folder: false,
             not_saved: None,
             ollama: OllamaTest::Idle,
+            ollama_n: 0,
+            ollama_model: None,
             backup: Backup::Idle,
             usage: UsageState::NotYet,
-            #[cfg(feature = "openrouter")]
+            claude_field: cx.new(|cx| TextField::new(cx).plain_marks().tab_stop().placeholder("claude-haiku-5-5")),
             openrouter: openrouter_settings::Row::new(cx),
             scroll: scroll.clone(),
             pace: crate::design::paced_scroll::PacedScroll::new(&scroll),
         }
+    }
+
+    /// The control `id`'s focus: a stop for Tab.
+    pub(crate) fn stop(&self, id: &str, cx: &App) -> FocusHandle {
+        self.stops.borrow_mut().entry(id.to_string()).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone()
     }
 
     fn field(&self, f: Field) -> &Entity<TextField> {
@@ -545,14 +763,22 @@ impl SettingsState {
             Field::LocalHost => &self.local_field,
             Field::Port => &self.port_field,
             Field::DeviceName => &self.name_field,
-            #[cfg(feature = "openrouter")]
+            Field::ClaudeModel => &self.claude_field,
             Field::OpenRouterKey => &self.openrouter.key_field,
-            #[cfg(feature = "openrouter")]
             Field::OpenRouterModel => &self.openrouter.model_field,
-            #[cfg(feature = "openrouter")]
             Field::OpenRouterLimit => &self.openrouter.limit_field,
         }
     }
+}
+
+/// Pictures of a page (`look_pixels_tests`): as if `provider` were chosen,
+/// with the pop-up `menu` open. Stores nothing.
+#[cfg(test)]
+pub(crate) fn show_for_test<H: SettingsHost>(h: &mut H, provider: Provider, menu: Option<&'static str>, cx: &mut Context<H>) {
+    let s = h.settings_mut();
+    s.values.provider = provider;
+    s.menu = menu;
+    cx.notify();
 }
 
 /// What the popup needs of the view that keeps it.
@@ -581,12 +807,40 @@ pub trait SettingsHost: Sized + 'static {
     /// Count the Account section's numbers off the main thread; they're
     /// put in `settings_mut().usage` when done.
     fn count_usage(&mut self, cx: &mut Context<Self>);
+    /// The Account section once there's a server (`account_page`); `None`:
+    /// as it was before.
+    fn account_page(&self, _window: &Window, _cx: &mut Context<Self>) -> Option<crate::account_page::Page> {
+        None
+    }
+    /// What the AI did that no chat here shows, with each one's Undo
+    /// (`ai_activity`); `None`: nothing.
+    fn other_ai_changes(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+    /// The instructions the AI chosen gets (`ai_instructions`); none while
+    /// none is chosen.
+    fn ai_told(&self) -> Vec<crate::ai_instructions::Part> {
+        Vec::new()
+    }
     /// A newer version to offer in About, if the daily check found one.
     fn update_offer(&self) -> Option<crate::update_check::Offer> {
         None
     }
+    /// The Welcome note, for Help's row to it; `None`: it's gone.
+    fn welcome_note(&self, _cx: &App) -> Option<learning_skills_core::DocId> {
+        None
+    }
+    /// Open a note, the card closed.
+    fn open_note(&mut self, _id: learning_skills_core::DocId, _window: &mut Window, _cx: &mut Context<Self>) {}
     /// The card closed: the focus goes back.
     fn settings_closed(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+    /// Settings is open and what had the keys is gone: to the card.
+    fn keys_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let card = self.settings().focus.clone();
+        if !card.contains_focused(window, cx) {
+            window.focus(&card, cx);
+        }
+    }
     /// One of Ollama's cloud models was chosen: say where the text goes.
     fn cloud_model_chosen(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
     /// The licences file in the app's bundle, if it's there.
@@ -629,12 +883,23 @@ pub fn watch<H: SettingsHost>(state: &SettingsState, window: &mut Window, cx: &m
     }
     // The Shortcuts page's search, and the one across every page: the
     // list follows each key typed.
-    for field in [state.shortcuts_field.clone(), state.search_field.clone()] {
-        subs.push(cx.subscribe_in(&field, window, |h: &mut H, _, ev: &TextFieldEvent, window, cx| match ev {
+    for (field, across) in [(state.shortcuts_field.clone(), false), (state.search_field.clone(), true)] {
+        subs.push(cx.subscribe_in(&field, window, move |h: &mut H, _, ev: &TextFieldEvent, window, cx| match ev {
             TextFieldEvent::Cancel => escape(h, window, cx),
+            TextFieldEvent::Submit { .. } if across => go_to_first(h, cx),
             TextFieldEvent::Changed | TextFieldEvent::Submit { .. } => cx.notify(),
         }));
     }
+    // A control that had the keys is gone (Remove, a link to another page):
+    // back to the card, or ↑ ↓ and Esc would do nothing. After a closed
+    // menu's own giving back, which comes with the same news.
+    subs.push(cx.on_focus_lost(window, |_: &mut H, window, cx| {
+        cx.defer_in(window, |h: &mut H, window, cx| {
+            if h.settings().open {
+                h.keys_lost(window, cx);
+            }
+        });
+    }));
     subs
 }
 
@@ -643,17 +908,26 @@ pub fn open_settings<H: SettingsHost>(h: &mut H, section: Option<Section>, windo
     let values = h.load_settings(cx);
     let env = h.ollama_env();
     let s = h.settings_mut();
-    if let Some(sec) = section {
-        s.section = SECTIONS.iter().position(|&x| x == sec).unwrap_or(0);
+    if let Some(i) = section.map(place) {
+        if s.section != i {
+            // As `select`: another page starts at its top.
+            s.scroll.set_offset(point(px(0.), px(0.)));
+            s.pace.stop();
+        }
+        s.section = i;
     }
+    // Opened again while it's open (⌘, on the page): as it was.
+    s.ai_look = (s.open && s.ai_look) || look_changed(&values);
     s.open = true;
     s.info = None;
+    s.menu = None;
     s.search_index.take();
     if !cfg!(test) {
         s.assistants_found = crate::assistants::found();
     }
     s.errors.clear();
     s.ollama = OllamaTest::Idle;
+    s.ollama_model = None;
     s.local = LocalTest::Idle;
     s.backup = Backup::Idle;
     s.usage = UsageState::NotYet;
@@ -662,6 +936,7 @@ pub fn open_settings<H: SettingsHost>(h: &mut H, section: Option<Section>, windo
         (s.local_field.clone(), values.local_host.clone()),
         (s.port_field.clone(), values.port.map(|p| p.to_string()).unwrap_or_default()),
         (s.name_field.clone(), values.device_name.clone()),
+        (s.claude_field.clone(), typed_model(&values.claude_model)),
     ];
     s.values = values;
     s.env = env;
@@ -670,8 +945,10 @@ pub fn open_settings<H: SettingsHost>(h: &mut H, section: Option<Section>, windo
         field.update(cx, |f, cx| f.set_text(&text, cx));
     }
     window.focus(&focus, cx);
-    #[cfg(feature = "openrouter")]
     openrouter_settings::opened(h, cx);
+    openrouter_settings::note_used(h);
+    openrouter_settings::look(h, window, cx);
+    look_at_ollamas_model(h, cx);
     count_if_shown(h, cx);
     cx.notify();
 }
@@ -688,11 +965,15 @@ fn count_if_shown<H: SettingsHost>(h: &mut H, cx: &mut Context<H>) {
 /// Esc: the search across pages cleared first, while it has words; then
 /// the card closed.
 fn escape<H: SettingsHost>(h: &mut H, window: &mut Window, cx: &mut Context<H>) {
+    if h.settings_mut().menu.take().is_some() {
+        // A pop-up open, the keys elsewhere (in it, Esc is its own).
+        cx.notify();
+        return;
+    }
     if let Some(key) = h.settings_mut().info.take() {
         // An ⓘ open: it closes, the keys back on it.
-        if let Some(f) = h.settings().info_focus.get(key) {
-            window.focus(f, cx);
-        }
+        let f = h.settings().stop(&format!("info-{key}"), cx);
+        window.focus(&f, cx);
         cx.notify();
         return;
     }
@@ -745,6 +1026,16 @@ fn change<H: SettingsHost>(h: &mut H, c: Change, window: &mut Window, cx: &mut C
     s.values = next;
     s.not_saved = None;
     h.apply_setting(&c, window, cx);
+    if matches!(c, Change::OllamaHost(_)) {
+        // The models were the other address's.
+        let s = h.settings_mut();
+        s.ollama = OllamaTest::Idle;
+        s.ollama_n += 1;
+    }
+    if matches!(c, Change::Provider(Provider::OpenRouter)) {
+        openrouter_settings::look(h, window, cx);
+    }
+    look_at_ollamas_model(h, cx);
     cx.notify();
     true
 }
@@ -775,7 +1066,14 @@ fn commit<H: SettingsHost>(h: &mut H, f: Field, window: &mut Window, cx: &mut Co
             check_port(&text).map(Change::Port)
         }
         Field::DeviceName => check_device_name(&text).map(Change::DeviceName),
-        #[cfg(feature = "openrouter")]
+        // An empty field leaves what the buttons chose.
+        Field::ClaudeModel => {
+            if text.trim().is_empty() && typed_model(&h.settings().values.claude_model).is_empty() {
+                h.settings_mut().errors.remove(&f);
+                return;
+            }
+            crate::claude_model::check(&text).map(Change::ClaudeModel)
+        }
         Field::OpenRouterKey | Field::OpenRouterModel | Field::OpenRouterLimit => return openrouter_settings::commit(h, f, window, cx),
     };
     match checked {
@@ -795,15 +1093,13 @@ fn commit<H: SettingsHost>(h: &mut H, f: Field, window: &mut Window, cx: &mut Co
     }
 }
 
-/// ↑ ↓: the section above or below.
+/// ↑ ↓: the page above or below in the list. From a page under another,
+/// its page's neighbours.
 fn step<H: SettingsHost>(h: &mut H, dir: isize, cx: &mut Context<H>) {
-    let s = h.settings_mut();
-    s.section = (s.section as isize + dir).clamp(0, SECTIONS.len() as isize - 1) as usize;
-    s.scroll.set_offset(point(px(0.), px(0.)));
-    // As `select`: a glide on the old page ends.
-    s.pace.stop();
-    count_if_shown(h, cx);
-    cx.notify();
+    let pages: Vec<usize> = listed().map(|(i, _)| i).collect();
+    let now = place(SECTIONS[h.settings().section].in_list());
+    let at = pages.iter().position(|&i| i == now).unwrap_or(0);
+    select(h, pages[(at as isize + dir).clamp(0, pages.len() as isize - 1) as usize], cx);
 }
 
 /// Page Up / Page Down (`pages` -1 or 1), Home and End (`None`: the top,
@@ -827,6 +1123,7 @@ fn select<H: SettingsHost>(h: &mut H, i: usize, cx: &mut Context<H>) {
     GO_TO.with(|g| g.borrow_mut().take());
     let s = h.settings_mut();
     s.info = None;
+    s.menu = None;
     if s.section != i {
         // Another page starts at its top, and a glide on the old one ends.
         s.scroll.set_offset(point(px(0.), px(0.)));
@@ -835,56 +1132,6 @@ fn select<H: SettingsHost>(h: &mut H, i: usize, cx: &mut Context<H>) {
     s.section = i;
     count_if_shown(h, cx);
     cx.notify();
-}
-
-/// "Another AI on this Mac": its address, Look on This Mac, its models.
-fn local_block<H: SettingsHost>(s: &SettingsState, v: &Settings, window: &Window, cx: &mut Context<H>) -> gpui::Stateful<Div> {
-    let mut b = block("Another AI on this Mac", Some("LM Studio, llama.cpp\u{2019}s server and the like, at an address on this Mac."))
-        .id("local-ai")
-        .debug_selector(|| "local-ai".into())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(input(&s.local_field, 280., window, cx))
-                .child(button("local-test", "Test", cx, |h, window, cx| test_local(h, window, cx)).debug_selector(|| "local-test".into()))
-                .child(button("local-look", "Look on This Mac", cx, |h, _, cx| look_on_this_mac(h, cx)).debug_selector(|| "local-look".into())),
-        )
-        .children(s.errors.get(&Field::LocalHost).map(|e| error("local-host-error", e)));
-    b = match &s.local {
-        LocalTest::Idle => b,
-        LocalTest::Looking => b.child(note("Asking\u{2026}")),
-        LocalTest::Failed(e) => b.child(error("local-error", e)),
-        LocalTest::Found(base, m) if m.is_empty() => b.child(note(format!("{} answered, but has no model loaded.", crate::local_ai::named(base)))),
-        LocalTest::Found(base, m) => b.child(note(format!("{} answered: {} model{}.", crate::local_ai::named(base), m.len(), if m.len() == 1 { "" } else { "s" }))),
-    };
-    if let LocalTest::Found(base, found) = &s.local {
-        let base = base.clone();
-        b = b.child(div().flex().flex_wrap().gap(px(6.)).children(found.iter().enumerate().map(|(i, m)| {
-            let (name, base) = (m.clone(), base.clone());
-            let on = *m == v.local_model;
-            div()
-                .id(("local-model", i))
-                .debug_selector(move || format!("local-model-{i}"))
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(crate::design::shape::radius()))
-                .border_1()
-                .border_color(if on { color::primary() } else { color::border() })
-                .text_size(px(crate::design::shape::ui_small()))
-                .cursor_pointer()
-                .hover(|d| d.bg(color::muted()))
-                .on_click(cx.listener(move |h, _, window, cx| {
-                    change(h, Change::LocalHost(base.clone()), window, cx);
-                    change(h, Change::LocalModel(name.clone()), window, cx);
-                }))
-                .child(m.clone())
-        })));
-    } else if !v.local_model.is_empty() {
-        b = b.child(note(format!("Using {}. Test the address to choose another.", v.local_model)));
-    }
-    b.child(div().id("local-about").debug_selector(|| "local-about".into()).child(info(s, "local", SHORT_LOCAL, LOCAL_ABOUT, window, cx)))
 }
 
 /// Under the address, for `http://` to another computer.
@@ -925,15 +1172,60 @@ fn test_ollama<H: SettingsHost>(h: &mut H, cx: &mut Context<H>) {
         }
     };
     s.ollama = OllamaTest::Testing;
+    s.ollama_n += 1;
+    let n = s.ollama_n;
     cx.notify();
     cx.spawn(async move |this, cx| {
         let got = cx.background_executor().spawn(async move { ollama_models(&host, OLLAMA_TEST_TIMEOUT) }).await;
         let _ = this.update(cx, |h: &mut H, cx| {
+            if h.settings().ollama_n != n {
+                return;
+            }
             h.settings_mut().ollama = match got {
                 Ok(models) => OllamaTest::Found(models),
                 Err(e) => OllamaTest::Failed(e),
             };
+            // It answers now: its model is asked about again, if it didn't.
+            let s = h.settings_mut();
+            if matches!(s.ollama, OllamaTest::Found(_)) && matches!(s.ollama_model, Some((_, None))) {
+                s.ollama_model = None;
+                look_at_ollamas_model(h, cx);
+            }
             cx.notify();
+        });
+    })
+    .detach();
+}
+
+/// With Ollama chosen, what its model can do, for the rows about it: asked
+/// once for each address and model, in the background.
+fn look_at_ollamas_model<H: SettingsHost>(h: &mut H, cx: &mut Context<H>) {
+    let s = h.settings_mut();
+    if s.values.provider != Provider::Ollama {
+        return;
+    }
+    let asked = (s.env.host(&s.values), s.env.model(&s.values));
+    if s.ollama_model.as_ref().is_some_and(|(of, _)| *of == asked) {
+        return;
+    }
+    s.ollama_model = Some((asked.clone(), None));
+    // Tests ask only their own stand-in, never an Ollama that's there.
+    if cfg!(test) && (asked.0 == crate::ollama::DEFAULT_HOST || !asked.0.starts_with("http://127.0.0.1:")) {
+        return;
+    }
+    cx.spawn(async move |this, cx| {
+        let (host, model) = asked.clone();
+        let got = cx.background_executor().spawn(async move { crate::ollama_room::about(&host, &model) }).await;
+        let _ = this.update(cx, |h: &mut H, cx| {
+            let s = h.settings_mut();
+            // Another was chosen since.
+            if let Some((of, knows)) = &mut s.ollama_model
+                && *of == asked
+            {
+                *knows = got;
+                s.search_index.take();
+                cx.notify();
+            }
         });
     })
     .detach();
@@ -1017,8 +1309,32 @@ pub fn render<H: SettingsHost>(h: &H, window: &Window, cx: &mut Context<H>) -> A
         .py(px(18.))
         .flex()
         .flex_col()
-        .gap(px(18.))
-        .child(div().text_size(px(crate::design::shape::dialog_title())).font_weight(FontWeight::SEMIBOLD).child(section.title()))
+        .gap(px(10.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(4.))
+                // Opened from another page: the way back to it.
+                .children(section.parent().map(|p| {
+                    pressable(div().id("settings-back"), s, "settings-back", window, cx, move |h, window, cx| open_page(h, p, None, window, cx))
+                        .debug_selector(|| "settings-back".into())
+                        .ml(px(-4.))
+                        .pr(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .rounded(px(crate::design::shape::radius()))
+                        .text_size(px(crate::design::shape::ui_text()))
+                        .text_color(color::muted_foreground())
+                        .cursor_pointer()
+                        .hover(|d| d.bg(color::settings::group_hover()).text_color(color::foreground()))
+                        .child(crate::design::icon("chevron-left", 16., color::muted_foreground()))
+                        .child(p.title())
+                }))
+                .child(div().debug_selector(|| "settings-title".into()).text_size(px(crate::design::shape::dialog_title())).font_weight(FontWeight::SEMIBOLD).child(section.title())),
+        )
         // A setting that couldn't be stored: said at the top of the page.
         .children(s.not_saved.clone().map(|(words, details)| {
             div()
@@ -1027,13 +1343,7 @@ pub fn render<H: SettingsHost>(h: &H, window: &Window, cx: &mut Context<H>) -> A
                 .gap(px(12.))
                 .child(error("setting-not-saved", &words))
                 .child(
-                    div()
-                        .id("setting-not-saved-copy")
-                        .text_size(px(crate::design::shape::ui_small()))
-                        .text_color(color::link())
-                        .cursor_pointer()
-                        .child("Copy details")
-                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(details.clone()))),
+                    link(s, "setting-not-saved-copy", "Copy details", window, cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(details.clone()))),
                 )
         }))
         .children(section_body(h, section, window, cx))
@@ -1058,14 +1368,16 @@ pub fn render<H: SettingsHost>(h: &H, window: &Window, cx: &mut Context<H>) -> A
         .child(
             dialog::card("settings-card", view)
                 .h(px(card_h))
+                .rounded(px(CARD_R))
+                .bg(color::settings::side())
                 .key_context(CONTEXT)
                 .track_focus(&s.focus)
                 .on_action(cx.listener(|h, _: &SettingsUp, _, cx| step(h, -1, cx)))
                 .on_action(cx.listener(|h, _: &SettingsDown, _, cx| step(h, 1, cx)))
                 .on_action(cx.listener(|h, _: &CloseSettings, window, cx| escape(h, window, cx)))
                 .on_action(cx.listener(|h, _: &SettingsSearch, window, cx| focus_search(h, window, cx)))
-                .on_action(cx.listener(|_, _: &SettingsNextStop, window, cx| window.focus_next(cx)))
-                .on_action(cx.listener(|_, _: &SettingsPrevStop, window, cx| window.focus_prev(cx)))
+                .on_action(cx.listener(|h, _: &SettingsNextStop, window, cx| next_stop(h, false, window, cx)))
+                .on_action(cx.listener(|h, _: &SettingsPrevStop, window, cx| next_stop(h, true, window, cx)))
                 .on_action(cx.listener(|h, _: &SettingsPageUp, _, cx| scroll_page(h, Some(-1.), cx)))
                 .on_action(cx.listener(|h, _: &SettingsPageDown, _, cx| scroll_page(h, Some(1.), cx)))
                 .on_action(cx.listener(|h, _: &SettingsTop, _, cx| scroll_page(h, None, cx)))
@@ -1074,10 +1386,15 @@ pub fn render<H: SettingsHost>(h: &H, window: &Window, cx: &mut Context<H>) -> A
                     let query = s.search_field.read(cx).text().to_string();
                     let searching = !query.trim().is_empty();
                     if narrow {
-                        card.child(div().px(px(10.)).pt(px(8.)).child(search_box(h, 240., window, cx)))
-                            .when(!searching, |c| c.child(tabs(s.section, cx)))
-                            .when(searching, |c| c.child(div().flex().flex_col().max_h(px(220.)).py(px(8.)).border_b_1().border_color(color::border()).child(results(h, &query, window, cx))))
-                            .child(div().flex().flex_1().min_h_0().child(body))
+                        // The pages at the top here, the sheet under them.
+                        let top = div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .child(div().px(px(10.)).pt(px(8.)).child(search_box(h, 240., window, cx)))
+                            .when(!searching, |c| c.child(tabs(place(section.in_list()), cx)))
+                            .when(searching, |c| c.child(div().flex().flex_col().max_h(px(220.)).py(px(8.)).child(results(h, &query, window, cx))));
+                        card.child(top).child(if crate::flat::on() { flat_page(body, true) } else { sheet(body).mx(px(SHEET_EDGE)) })
                     } else {
                         let side = div()
                             .w(px(SECTIONS_W))
@@ -1086,20 +1403,76 @@ pub fn render<H: SettingsHost>(h: &H, window: &Window, cx: &mut Context<H>) -> A
                             .flex_col()
                             .min_h_0()
                             .child(div().px(px(8.)).pt(px(8.)).child(search_box(h, SECTIONS_W - 16., window, cx)))
-                            .child(if searching { div().flex().flex_col().flex_1().min_h_0().py(px(8.)).child(results(h, &query, window, cx)).into_any_element() } else { section_list(s.section, cx) });
-                        card.child(
-                            div()
-                                .flex()
-                                .flex_1()
-                                .min_h_0()
-                                .child(side)
-                                .child(div().w(px(1.)).bg(color::border()))
-                                .child(body),
-                        )
+                            .child(if searching {
+                                div().flex().flex_col().flex_1().min_h_0().py(px(8.)).child(results(h, &query, window, cx)).into_any_element()
+                            } else {
+                                section_list(place(section.in_list()), cx)
+                            });
+                        card.child(div().flex().flex_1().min_h_0().child(side).child(if crate::flat::on() { flat_page(body, false) } else { sheet(body).mt(px(SHEET_EDGE)).mr(px(SHEET_EDGE)) }))
                     }
                 }),
         )
         .into_any_element()
+}
+
+/// Settings' own corners (other dialogs keep `shape::dialog_r`), the
+/// sheet's distance from its edges, and the sheet's corners: as much
+/// rounder outside as the gap between them, so both curves run along.
+const CARD_R: f32 = 18.;
+const SHEET_EDGE: f32 = 8.;
+const SHEET_R: f32 = CARD_R - SHEET_EDGE;
+
+/// The page in the flat layout: to the card's edges, one line between it
+/// and the list beside it, or the tabs above it.
+fn flat_page(body: Div, under_tabs: bool) -> Div {
+    // Inside the card's own line.
+    let r = px(CARD_R - 1.);
+    div()
+        .debug_selector(|| "settings-sheet".into())
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .bg(color::settings::page())
+        .border_color(color::flat_line())
+        .rounded_br(r)
+        .map(|d| if under_tabs { d.border_t_1().rounded_bl(r) } else { d.border_l_1().rounded_tr(r) })
+        .child(body)
+}
+
+/// The page's sheet, floating on the card's ground.
+fn sheet(body: Div) -> Div {
+    div()
+        .debug_selector(|| "settings-sheet".into())
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .mb(px(SHEET_EDGE))
+        .rounded(px(SHEET_R))
+        .bg(color::settings::page())
+        .shadow(crate::design::shadow::sheet())
+        .child(body)
+}
+
+/// A row of the list: its height, its corners, its icon, and the gap to
+/// its words.
+const SECTION_H: f32 = 32.;
+const SECTION_R: f32 = 8.;
+const SECTION_ICON: f32 = 16.;
+const SECTION_GAP: f32 = 8.;
+/// The hover group of a row: its icon follows its words' colour.
+const SECTION_ROW: &str = "settings-section-row";
+
+fn section_icon(name: &'static str, on: bool) -> Svg {
+    let c = if on { color::foreground() } else { color::settings::quiet() };
+    crate::design::icon(name, SECTION_ICON, c).group_hover(SECTION_ROW, |d| d.text_color(color::foreground()))
+}
+
+/// The page chosen, in the list or a tab: the selected colour and a small
+/// shadow.
+fn chosen_page<E: Styled>(d: E) -> E {
+    d.bg(color::settings::selected()).shadow(crate::design::shadow::rest()).font_weight(FontWeight::MEDIUM)
 }
 
 fn section_list<H: SettingsHost>(selected: usize, cx: &mut Context<H>) -> AnyElement {
@@ -1112,107 +1485,147 @@ fn section_list<H: SettingsHost>(selected: usize, cx: &mut Context<H>) -> AnyEle
         .flex_col()
         .gap(px(2.))
         .p(px(8.))
-        .children(SECTIONS.iter().enumerate().flat_map(|(i, sec)| {
+        .children(listed().map(|(i, sec)| {
             let on = i == selected;
-            // "AI" above its sub-pages; it opens the first.
-            let heading = (*sec == Section::Ai).then(|| {
-                let in_ai = SECTIONS.get(selected).is_some_and(|s| s.in_ai());
-                div()
-                    .id(AI_SELECTOR)
-                    .debug_selector(|| AI_SELECTOR.into())
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(crate::design::shape::radius()))
-                    .text_size(px(crate::design::shape::ui_text()))
-                    .cursor_pointer()
-                    .when(in_ai, |d| d.font_weight(FontWeight::MEDIUM))
-                    .when(!in_ai, |d| d.text_color(color::muted_foreground()).hover(|d| d.bg(color::sidebar_hover())))
-                    .on_click(cx.listener(move |h, _, _, cx| select(h, i, cx)))
-                    .child(AI_TITLE)
-                    .into_any_element()
-            });
-            let page = div()
+            div()
                 .id(sec.selector())
                 .debug_selector(|| sec.selector().into())
+                .group(SECTION_ROW)
+                .h(px(SECTION_H))
+                .flex()
+                .items_center()
+                .gap(px(SECTION_GAP))
                 .px(px(10.))
-                .when(sec.in_ai(), |d| d.ml(px(14.)))
-                .py(px(6.))
-                .rounded(px(crate::design::shape::radius()))
+                .rounded(px(SECTION_R))
                 .text_size(px(crate::design::shape::ui_text()))
                 .cursor_pointer()
-                .when(on, |d| d.bg(color::muted()).font_weight(FontWeight::MEDIUM))
-                // The hover is the sidebar rows' wash, not the selected colour.
-                .when(!on, |d| d.text_color(color::muted_foreground()).hover(|d| d.bg(color::sidebar_hover())))
+                .when(on, chosen_page)
+                // The hover is weaker than the selected colour.
+                .when(!on, |d| d.text_color(color::settings::quiet()).hover(|d| d.bg(color::settings::hover()).text_color(color::foreground())))
                 .on_click(cx.listener(move |h, _, _, cx| select(h, i, cx)))
-                .child(sec.title())
-                .into_any_element();
-            heading.into_iter().chain([page])
+                .child(section_icon(sec.icon(), on))
+                .child(div().debug_selector(move || format!("{}-words", sec.selector())).child(sec.title()))
         }))
         .into_any_element()
 }
 
+/// The list as tabs, on as many lines as they need: each is in view.
 fn tabs<H: SettingsHost>(selected: usize, cx: &mut Context<H>) -> AnyElement {
-    let in_ai = SECTIONS.get(selected).is_some_and(|s| s.in_ai());
-    let ai = SECTIONS.iter().position(|s| *s == Section::Ai).unwrap_or(0);
-    let tab = |id: &'static str, title: &'static str, on: bool, i: usize, cx: &mut Context<H>| {
-        div()
-            .id(id)
-            .debug_selector(move || id.into())
-            .flex_none()
-            .px(px(10.))
-            .py(px(4.))
-            .rounded(px(crate::design::shape::radius()))
-            .text_size(px(crate::design::shape::ui_text()))
-            .cursor_pointer()
-            .when(on, |d| d.bg(color::muted()).font_weight(FontWeight::MEDIUM))
-            // The hover is the sidebar rows' wash, not the selected colour.
-            .when(!on, |d| d.text_color(color::muted_foreground()).hover(|d| d.bg(color::sidebar_hover())))
-            .on_click(cx.listener(move |h, _, _, cx| select(h, i, cx)))
-            .child(title)
-    };
-    // One tab per section, "AI" as one; its pages a second row while
-    // it's open.
-    let top: Vec<_> = SECTIONS
-        .iter()
-        .enumerate()
-        .filter(|(_, sec)| !sec.in_ai() || **sec == Section::Ai)
-        .map(|(i, sec)| if *sec == Section::Ai { tab(AI_SELECTOR, AI_TITLE, in_ai, ai, cx) } else { tab(sec.selector(), sec.title(), i == selected, i, cx) })
-        .collect();
-    let pages: Vec<_> =
-        if in_ai { SECTIONS.iter().enumerate().filter(|(_, s)| s.in_ai()).map(|(i, sec)| tab(sec.selector(), sec.title(), i == selected, i, cx)).collect() } else { Vec::new() };
     div()
         .id("settings-tabs")
         .debug_selector(|| "settings-tabs".into())
         .flex()
-        .flex_col()
+        .flex_wrap()
         .flex_none()
-        .gap(px(4.))
+        .gap(px(2.))
         .px(px(10.))
         .py(px(8.))
-        .border_b_1()
-        .border_color(color::border())
-        .child(div().id("settings-tabs-top").flex().gap(px(2.)).overflow_x_scroll().children(top))
-        .when(in_ai, |d| d.child(div().id("settings-tabs-ai").flex().gap(px(2.)).overflow_x_scroll().children(pages)))
+        .children(listed().map(|(i, sec)| {
+            let on = i == selected;
+            div()
+                .id(sec.selector())
+                .debug_selector(move || sec.selector().into())
+                .flex_none()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(SECTION_R))
+                .text_size(px(crate::design::shape::ui_text()))
+                .cursor_pointer()
+                .when(on, chosen_page)
+                // The hover is weaker than the selected colour.
+                .when(!on, |d| d.text_color(color::settings::quiet()).hover(|d| d.bg(color::settings::hover()).text_color(color::foreground())))
+                .on_click(cx.listener(move |h, _, _, cx| select(h, i, cx)))
+                .child(sec.title())
+        }))
         .into_any_element()
 }
 
 // ---- the parts of a section ----
 
-/// A setting: its name and what it does on the left, its control on the
-/// right (or below, for a wide one).
-fn row(label: &str, about: Option<&str>, control: impl IntoElement) -> Div {
-    row_with(label, about, about.map(|a| small(a).into_any_element()), control)
+/// Around what has the keys: a line of the text's colour, a gap inside it
+/// so it shows on a switch that's on too. Drawn as shadows, which are full
+/// boxes behind the control, so the gap's covers the line's middle.
+fn focus_ring<E: Styled>(d: E) -> E {
+    use crate::design::shadow::ring;
+    d.shadow(vec![ring(color::settings::mark(), 3.5), ring(color::settings::page(), 2.)])
 }
 
-/// `row` with `about` drawn as given (a short line and its ⓘ), `words`
-/// what the search finds it by.
-fn row_with(label: &str, words: Option<&str>, about: Option<AnyElement>, control: impl IntoElement) -> Div {
+/// `d` as something to press: by a click, or by Return or Space while it
+/// has the keys (Tab reaches it; `id` names its stop). The ring shows for
+/// someone at the keyboard, not after a click.
+pub(crate) fn pressable<H: SettingsHost>(
+    d: Stateful<Div>,
+    s: &SettingsState,
+    id: &str,
+    window: &Window,
+    cx: &mut Context<H>,
+    f: impl Fn(&mut H, &mut Window, &mut Context<H>) + 'static,
+) -> Stateful<Div> {
+    let focus = s.stop(id, cx);
+    let f = Rc::new(f);
+    let by_key = f.clone();
+    follow(d.track_focus(&focus), focus.is_focused(window), !id.starts_with("settings-hit"))
+        .when(focus.is_focused(window) && window.last_input_was_keyboard(), focus_ring)
+        // A key's click comes when it's let go; here it's the press.
+        .on_click(cx.listener(move |h, ev: &ClickEvent, window, cx| {
+            if !matches!(ev, ClickEvent::Keyboard(_)) {
+                f(h, window, cx)
+            }
+        }))
+        .on_key_down(cx.listener(move |h, ev: &KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") && !ev.keystroke.modifiers.modified() {
+                if !ev.is_held {
+                    by_key(h, window, cx);
+                }
+                cx.stop_propagation();
+            }
+        }))
+}
+
+/// A setting on one line: its name on the left (`about` small under it,
+/// where someone needs it to choose), its control on the right.
+pub(crate) fn row(label: &str, about: Option<&str>, control: impl IntoElement) -> Div {
+    row_found(label, "", about, control)
+}
+
+/// `row`, found in the search by `words` too: its old names, and what was
+/// said about it before.
+pub(crate) fn row_found(label: &str, words: &str, about: Option<&str>, control: impl IntoElement) -> Div {
+    let found = format!("{}\n{words}", about.unwrap_or(""));
+    line(label, &found, about.map(|a| small(a).into_any_element()), None, control)
+}
+
+/// A row with an ⓘ beside its name, `key`'s, that shows `full`; `short` is
+/// its second line, or nothing.
+#[allow(clippy::too_many_arguments)]
+fn row_info<H: SettingsHost>(
+    s: &SettingsState,
+    key: &'static str,
+    label: &str,
+    words: &str,
+    short: &'static str,
+    full: impl Into<SharedString>,
+    control: impl IntoElement,
+    window: &Window,
+    cx: &mut Context<H>,
+) -> Div {
+    #[cfg(test)]
+    SHORTS.with(|v| v.borrow_mut().push((key, short)));
+    let full = full.into();
+    let found = format!("{short}\n{full}\n{words}");
+    let about = (!short.is_empty()).then(|| small(short).debug_selector(move || format!("info-short-{key}")).into_any_element());
+    line(label, &found, about, Some(info(s, key, full, window, cx)), control)
+}
+
+/// What every row is: `found` is all the search finds it by besides its
+/// name, `beside` goes after the name.
+fn line(label: &str, found: &str, about: Option<AnyElement>, beside: Option<AnyElement>, control: impl IntoElement) -> Div {
     #[cfg(test)]
     SHOWN.with(|s| s.borrow_mut().push(label.to_string()));
-    as_setting(div(), label, words)
+    as_setting(div(), label, Some(found))
         .relative()
         .flex()
-        .items_start()
+        .items_center()
         .justify_between()
         .gap(px(16.))
         .child(
@@ -1221,12 +1634,176 @@ fn row_with(label: &str, words: Option<&str>, about: Option<AnyElement>, control
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .gap(px(2.))
-                .child(div().text_size(px(crate::design::shape::ui_text())).child(label.to_string()))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(crate::design::shape::ui_text()))
+                        .child(div().min_w_0().child(label.to_string()))
+                        .children(beside),
+                )
                 .children(about),
         )
-        .child(div().flex_none().child(control))
+        .child(div().flex().flex_none().justify_end().max_w(relative(0.62)).child(control))
 }
+
+/// A row with more under it: an error, a note, a list.
+pub(crate) fn under(row: impl IntoElement, more: impl IntoIterator<Item = AnyElement>) -> Div {
+    div().flex().flex_col().gap(px(4.)).child(row).children(more)
+}
+
+/// A row that opens a page under this one (that page's `parent` gives it
+/// its way back): the whole row is pressed, an arrow at its end.
+#[allow(clippy::too_many_arguments)]
+fn row_to<H: SettingsHost>(s: &SettingsState, id: &'static str, label: &str, words: &str, about: Option<&str>, to: Section, window: &Window, cx: &mut Context<H>) -> AnyElement {
+    let arrow = crate::design::icon("chevron-right", 16., color::muted_foreground());
+    pressable(div().id(id), s, id, window, cx, move |h, window, cx| open_page(h, to, None, window, cx))
+        .debug_selector(move || id.into())
+        .rounded(px(crate::design::shape::radius()))
+        .cursor_pointer()
+        .hover(|d| d.bg(color::settings::group_hover()))
+        .child(row_found(label, words, about, arrow))
+        .into_any_element()
+}
+
+type Go<H> = Rc<dyn Fn(&mut H, &mut Window, &mut Context<H>)>;
+
+/// One entry of a pop-up: what it's called, and what choosing it does
+/// (nothing: it's only said, greyed).
+struct Pick<H> {
+    id: SharedString,
+    label: SharedString,
+    on: bool,
+    detail: Option<SharedString>,
+    hint: Option<&'static str>,
+    go: Option<Go<H>>,
+}
+
+impl<H> Pick<H> {
+    fn new(id: impl Into<SharedString>, label: impl Into<SharedString>, on: bool, go: impl Fn(&mut H, &mut Window, &mut Context<H>) + 'static) -> Self {
+        Pick { id: id.into(), label: label.into(), on, detail: None, hint: None, go: Some(Rc::new(go)) }
+    }
+    /// A line between two groups.
+    fn rule() -> Self {
+        Pick::said("", "")
+    }
+    /// Said in the menu, not to be chosen.
+    fn said(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
+        Pick { id: id.into(), label: label.into(), on: false, detail: None, hint: None, go: None }
+    }
+    fn detail(mut self, text: impl Into<SharedString>) -> Self {
+        self.detail = Some(text.into());
+        self
+    }
+}
+
+/// The value of a setting as a quiet pop-up: `value` and a small arrow; a
+/// press (or Return, Space) opens the menu of `picks`, the chosen one
+/// ticked. `opened` runs as it opens (asking a program for its models).
+#[allow(clippy::too_many_arguments)]
+fn popup<H: SettingsHost>(
+    s: &SettingsState,
+    key: &'static str,
+    value: impl Into<SharedString>,
+    picks: Vec<Pick<H>>,
+    opened: impl Fn(&mut H, &mut Window, &mut Context<H>) + 'static,
+    window: &Window,
+    cx: &mut Context<H>,
+) -> AnyElement {
+    let id = SharedString::from(format!("menu-{key}"));
+    let focus = s.stop(&id, cx);
+    let open = s.menu == Some(key);
+    let toggle = Rc::new(move |h: &mut H, window: &mut Window, cx: &mut Context<H>| {
+        let s = h.settings_mut();
+        // The press that closed it: that's all it does.
+        if s.menu_shut == Some(key) {
+            return;
+        }
+        if s.menu.take() != Some(key) {
+            s.menu = Some(key);
+            s.info = None;
+            s.menu_scroll = ScrollHandle::new();
+            opened(h, window, cx);
+        }
+        cx.notify();
+    });
+    let by_key = toggle.clone();
+    let sel = id.clone();
+    let button = div()
+        .id(id.clone())
+        .debug_selector(move || sel.to_string())
+        .track_focus(&focus)
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .pl(px(8.))
+        .pr(px(4.))
+        .py(px(3.))
+        .rounded(px(crate::design::shape::radius()))
+        .text_size(px(crate::design::shape::ui_text()))
+        .text_color(color::muted_foreground())
+        .cursor_pointer()
+        .hover(|d| d.bg(color::settings::group_hover()).text_color(color::foreground()))
+        .when(open, |d| d.bg(color::settings::group_hover()).text_color(color::foreground()))
+        .when(focus.is_focused(window) && window.last_input_was_keyboard(), focus_ring)
+        // On the press, as the Mac's own pop-ups; a menu open is closed by
+        // the same press first (`menu_shut`).
+        .on_mouse_down(MouseButton::Left, cx.listener(move |h, _, window, cx| toggle(h, window, cx)))
+        .on_key_down(cx.listener(move |h, ev: &KeyDownEvent, window, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") && !ev.keystroke.modifiers.modified() {
+                if !ev.is_held {
+                    by_key(h, window, cx);
+                }
+                cx.stop_propagation();
+            }
+        }))
+        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(value.into()))
+        .child(crate::design::icon("chevron-down", 14., color::muted_foreground()));
+    let button = follow(button, focus.is_focused(window), true);
+    let menu = open.then(|| {
+        let rows = picks.into_iter().map(|p| {
+            if p.id.is_empty() {
+                return MenuSeparator::new().into_any_element();
+            }
+            let item = MenuItem::new(p.id, p.label).checked(p.on).detail(p.detail.map(|d| (d, vec![]))).disabled(p.go.is_none()).when_some(p.hint, |i, hint| i.hint(hint));
+            match p.go {
+                Some(go) => item.on_click(cx.listener(move |h: &mut H, _: &ClickEvent, window, cx| {
+                    h.settings_mut().menu = None;
+                    go(h, window, cx);
+                    cx.notify();
+                })).into_any_element(),
+                None => item.into_any_element(),
+            }
+        });
+        let list = div().id("settings-menu-rows").flex().flex_col().min_h_0().max_h(px(MENU_H)).overflow_y_scroll().track_scroll(&s.menu_scroll).children(rows);
+        let sel = format!("{id}-list");
+        let popover = Popover::new(SharedString::from(sel.clone()))
+            .debug_selector(move || sel.clone())
+            .scrolls(&s.menu_scroll)
+            .keys_back(Some(focus))
+            .on_dismiss(cx.listener(move |h: &mut H, _: &(), window, cx| {
+                let s = h.settings_mut();
+                s.menu = None;
+                s.menu_shut = Some(key);
+                cx.defer_in(window, |h: &mut H, _, _| h.settings_mut().menu_shut = None);
+                cx.notify();
+            }))
+            .child(list);
+        // From the button's bottom right corner, inside the window.
+        div()
+            .absolute()
+            .right_0()
+            .bottom_0()
+            .size_0()
+            .child(deferred(anchored().anchor(Anchor::TopRight).snap_to_window_with_margin(px(crate::design::menu::EDGE)).child(div().pt(px(crate::design::menu::SIDE_OFFSET)).child(popover))).with_priority(3))
+    });
+    div().relative().min_w_0().max_w_full().child(button).children(menu).into_any_element()
+}
+
+/// The tallest a pop-up's menu gets; past it, it scrolls.
+const MENU_H: f32 = 340.;
 
 /// The Vim row's words: its key only while one is bound.
 fn vim_about(cx: &App) -> String {
@@ -1234,43 +1811,48 @@ fn vim_about(cx: &App) -> String {
     format!("Normal, insert and visual modes in notes{also}.")
 }
 
-/// A wide setting: name, then its control and its notes under it.
-fn block(label: &str, about: Option<&str>) -> Div {
-    block_with(label, about, about.map(|a| small(a).into_any_element()))
+/// Something with its words or its list under its name.
+pub(crate) fn block(label: &str, about: Option<&str>) -> Div {
+    block_found(label, "", about)
 }
 
-/// `block` with `about` drawn as given, as `row_with`.
-fn block_with(label: &str, words: Option<&str>, about: Option<AnyElement>) -> Div {
+/// `block`, found in the search by `words` too.
+fn block_found(label: &str, words: &str, about: Option<&str>) -> Div {
     #[cfg(test)]
     SHOWN.with(|s| s.borrow_mut().push(label.to_string()));
-    as_setting(div(), label, words)
+    as_setting(div(), label, Some(&format!("{}\n{words}", about.unwrap_or(""))))
         .relative()
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(4.))
         .child(div().text_size(px(crate::design::shape::ui_text())).child(label.to_string()))
-        .children(about)
+        .children(about.map(small))
 }
 
 /// A setting's line of explanation.
 fn small(text: &str) -> Div {
-    div().text_size(px(crate::design::shape::ui_small())).text_color(color::muted_foreground()).child(text.to_string())
+    div().min_w_0().text_size(px(crate::design::shape::ui_small())).text_color(color::muted_foreground()).child(text.to_string())
 }
 
-/// The settings drawn with a short line, their whole text behind ⓘ.
-pub const INFO_KEYS: [&str; 7] = ["web", "iphone", "speak", "live-pause", "local", "openrouter-limit", "openrouter-works"];
-
-pub const SHORT_WEB: &str = "Searches go to Anthropic and can contain words from your notes; pages open from this Mac.";
-pub const SHORT_WEB_OLLAMA: &str = "Works with Claude only. With Claude, searches go to Anthropic and can contain words from your notes.";
+pub const SHORT_WEB: &str = "Searches go to Anthropic, and for pictures to Wikimedia Commons. They can contain words from your notes; pages open from this Mac.";
+/// With another assistant than Claude Code.
+pub const SHORT_WEB_OTHERS: &str = "With this AI, it finds pictures for your notes on Wikimedia Commons; a search can contain words from your notes. Web pages work with Claude Code only.";
 pub const SHORT_IPHONE: &str = "Your iPhone asks this Mac\u{2019}s AI with your notes and locks; keeps the Mac awake up to 5 minutes per answer.";
 pub const IPHONE_ABOUT: &str =
     "Your paired iPhone can ask this Mac\u{2019}s AI, with your notes, your locks and your questions as here. It keeps the Mac awake for at most 5 minutes per answer.";
-pub const SHORT_LIVE_PAUSE: &str = "How long a quiet moment is before Live sends.";
-pub const LIVE_PAUSE_ABOUT: &str =
-    "In Live, what you've said goes to the assistant when you've been quiet this long. Or only when you end with \u{201C}send\u{201D} or press Return.";
-pub const SHORT_SPEAK: &str = "Reads the start of the answer out loud.";
-pub const SPEAK_ABOUT: &str = "When you ask with the mic, the start of the answer is read out, in the Mac's own voice. The whole answer is in the panel.";
-pub const SHORT_LOCAL: &str = "Your questions and notes go to this program; Robora can\u{2019}t see what it does with them.";
+pub const SENDS_BY_ITSELF: &str = "Your words go to the AI when you stop talking.";
+pub const SENDS_BY_HAND: &str = "Press Send or Return, or say \u{201C}send\u{201D}.";
+pub const SHORT_ENGINE: &str = "The Mac\u{2019}s is quicker. Whisper knows Dutch and keeps your mistakes; its words come 1 to 3 seconds later.";
+pub const ENGINE_ABOUT: &str = "Who turns what you say into text: the dictation button, push-to-talk, Live and the spoken quiz. \
+     Whisper runs on this Mac only and sends nothing anywhere. While you talk, its words come in steps, and the last ones may still change. \
+     It uses about 2 GB of memory while it listens, and for 2 minutes after.";
+/// Without its files Whisper can't be chosen.
+pub const NO_WHISPER: &str = "The Mac\u{2019}s works right away. Whisper needs two files that you download yourself, 1.6 GB together.";
+/// It was chosen, and they're gone (`mic::listen_without_whisper`).
+pub const WHISPER_GONE: &str = "Whisper\u{2019}s files aren\u{2019}t on this Mac, so the Mac\u{2019}s speech recognition is used for now.";
+pub const WHISPER_BROKEN: &str = "One of Whisper\u{2019}s files can\u{2019}t be used, so the Mac\u{2019}s speech recognition is used for now.";
+pub const SHORT_THINK: &str = "Turn this off for faster answers.";
+pub const THINK_ABOUT: &str = "Turn this off for faster answers. The AI may then fail to change your notes, and still say it did.";
 /// Kept as they were: they warn (settings-page-a.md, step 4).
 pub const PICTURES_ABOUT: &str = "Opening a note with a web picture tells that website your IP address. Pictures downloaded before still show.";
 pub const DICTATION_ABOUT: &str = "Speech is turned into text on this Mac. Off: macOS may send the audio to Apple to recognise it.";
@@ -1279,20 +1861,21 @@ pub const DICTATION_ABOUT: &str = "Speech is turned into text on this Mac. Off: 
 // rests on; change that code, and the sentence with it.
 /// `openrouter::body`: every request carries `"zdr": true` and
 /// `"data_collection": "deny"`. Asked of the providers, not checked.
-#[cfg(feature = "openrouter")]
 pub const GOES_WHERE_OPENROUTER: &str = "Requests to OpenRouter ask every provider to keep nothing and use nothing for training.";
 /// `Settings::default`: `web_search` off, `web_ask` on (`web_pages::Web::now`,
 /// `claude_bin::WEB_SETTINGS_ASK`). The model writes the search's words.
 pub const GOES_WHERE_WEB: &str =
     "A web search can carry words from your notes to the search provider. Web search is off until you turn it on, and then asks before each search unless you turn that off.";
-/// `video_window`: only a clicked link opens it. The web view keeps
+/// `web_finds`: only with `web_search` on (`web_finds::web`).
+pub const GOES_WHERE_PICTURES: &str = "Picture searches by the AI go to Wikimedia Commons, only when Search the web is on.";
+/// `video_window`: only a link's Open in Shadowing Window opens it. The web view keeps
 /// nothing (`learning_skills_video::Player`, a non-persistent store), and
 /// takes stay with the note (`Workspace::record_under`).
-pub const GOES_WHERE_YOUTUBE: &str = "A YouTube video played in Robora comes from YouTube, which sees your IP address and what you play. It gets none of your notes or recordings.";
+pub const GOES_WHERE_YOUTUBE: &str = "A YouTube video played in the shadowing window comes from YouTube, which sees your IP address and what you play. It gets none of your notes or recordings.";
 /// `page_window`: the sheet before a page's first question, and
-/// `learning_skills_lesson::rules`, the only two hosts a page reaches. The
-/// website's privacy page says the same.
-pub const GOES_WHERE_PAGES: &str = "An interactive page can\u{2019}t read your notes; what you write in it goes to Anthropic only if you say yes when the page wants to ask Claude, but it loads fonts from Google without asking, which shows Google your IP address, and a badly made page could put other text in that request.";
+/// `learning_skills_lesson::rules`: a page reaches no website, and its
+/// fonts are the app's own.
+pub const GOES_WHERE_PAGES: &str = "An interactive page can\u{2019}t read your notes; what you write in it goes to Anthropic only if you say yes when the page wants to ask the AI helper. It loads nothing from the internet: its fonts are inside the app. A link you press in it opens in your browser.";
 /// `chat::claude_command`, `live::live_command`, `chat_name::command`: each
 /// passes `--no-session-persistence`, none resumes a session (`no_copy_tests`).
 pub const GOES_WHERE_CLAUDE: &str = "Claude Code on this Mac keeps no copy of the app\u{2019}s chats.";
@@ -1317,56 +1900,36 @@ thread_local! {
     pub(crate) static INFO_SHOWN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The words the search finds a setting with a short line by: both.
-fn info_words(short: &str, full: &str) -> String {
-    format!("{short}\n{full}")
-}
-
-/// A short line, and its ⓘ: a click, or Return or Space while it has the
-/// keys (Tab reaches it), shows `full` beside it; Esc or another click
-/// closes it.
-fn info<H: SettingsHost>(s: &SettingsState, key: &'static str, short: &'static str, full: &'static str, window: &Window, cx: &mut Context<H>) -> AnyElement {
-    #[cfg(test)]
-    SHORTS.with(|v| v.borrow_mut().push((key, short)));
+/// An ⓘ: a click, or Return or Space while it has the keys (Tab reaches
+/// it), shows `full` under it; Esc or another click closes it.
+fn info<H: SettingsHost>(s: &SettingsState, key: &'static str, full: impl Into<SharedString>, window: &Window, cx: &mut Context<H>) -> AnyElement {
+    let full: SharedString = full.into();
     let open = s.info == Some(key);
-    let focus = s.info_focus.get(key).cloned();
-    let focused = focus.as_ref().is_some_and(|f| f.is_focused(window));
-    let toggle = move |h: &mut H, window: &mut Window, cx: &mut Context<H>| {
+    let stop = format!("info-{key}");
+    let button = pressable(div().id(SharedString::from(stop.clone())), s, &stop, window, cx, move |h, window, cx| {
         let s = h.settings_mut();
         s.info = if s.info == Some(key) { None } else { Some(key) };
-        if let Some(f) = s.info_focus.get(key).cloned() {
-            window.focus(&f, cx);
-        }
+        let f = s.stop(&format!("info-{key}"), cx);
+        window.focus(&f, cx);
         cx.notify();
-    };
-    let button = div()
-        .id(SharedString::from(format!("info-{key}")))
-        .debug_selector(move || format!("info-{key}"))
-        .when_some(focus, |d, f| d.track_focus(&f))
-        .flex_none()
-        .size(px(16.))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(crate::design::shape::ui_small()))
-        .text_color(color::muted_foreground())
-        .cursor_pointer()
-        .hover(|d| d.bg(color::muted()))
-        .when(focused, |d| d.border_1().border_color(color::primary()))
-        .on_click(cx.listener(move |h, _, window, cx| toggle(h, window, cx)))
-        .on_key_down(cx.listener(move |h, ev: &KeyDownEvent, window, cx| {
-            if matches!(ev.keystroke.key.as_str(), "enter" | "space") && !ev.keystroke.modifiers.modified() {
-                toggle(h, window, cx);
-                cx.stop_propagation();
-            }
-        }))
-        .child("\u{24d8}");
+    })
+    .debug_selector(move || format!("info-{key}"))
+    .flex_none()
+    .size(px(16.))
+    .rounded_full()
+    .flex()
+    .items_center()
+    .justify_center()
+    .text_size(px(crate::design::shape::ui_small()))
+    .text_color(color::muted_foreground())
+    .cursor_pointer()
+    .hover(|d| d.bg(color::settings::group_hover()))
+    .child("\u{24d8}");
     let pop = open.then(|| {
         #[cfg(test)]
         INFO_SHOWN.with(|v| *v.borrow_mut() = Some(full.to_string()));
         deferred(
-            anchored().anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(
+            anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(
                 div()
                     .id(SharedString::from(format!("info-text-{key}")))
                     .debug_selector(move || format!("info-text-{key}"))
@@ -1386,45 +1949,49 @@ fn info<H: SettingsHost>(s: &SettingsState, key: &'static str, short: &'static s
         )
         .with_priority(3)
     });
-    div()
-        .flex()
-        .items_start()
-        .gap(px(4.))
-        .child(div().flex_1().min_w_0().debug_selector(move || format!("info-short-{key}")).text_size(px(crate::design::shape::ui_small())).text_color(color::muted_foreground()).child(short))
-        .child(div().relative().flex_none().child(button).children(pop))
-        .into_any_element()
+    div().relative().flex_none().child(button).children(pop).into_any_element()
 }
 
-/// A group of settings (design A, like macOS's): its heading, then its
-/// rows in a rounded box, a line between them. `n`: its place on the page,
-/// for tests. Rows that aren't shown (`None`) leave no gap.
+/// A row's least height, and the space over and under its words: 44 with
+/// a name alone, 52 with a second line.
+const ROW_H: f32 = 44.;
+const ROW_PY: f32 = 5.;
+
+/// Rows of the page, a thin line between them, and over them a quiet
+/// heading on the long pages (none: ""). `n`: its place on the page, for
+/// tests. Rows that aren't shown (`None`) leave no gap.
 fn group(n: usize, heading: &'static str, rows: impl IntoIterator<Item = Option<AnyElement>>) -> AnyElement {
     let rows: Vec<AnyElement> = rows.into_iter().flatten().collect();
     let last = rows.len().saturating_sub(1);
     div()
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .px(px(4.))
-                .text_size(px(crate::design::shape::ui_small()))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(color::muted_foreground())
-                .child(heading),
-        )
+        .when(!heading.is_empty(), |d| {
+            d.pt(px(12.)).child(
+                div()
+                    .pb(px(2.))
+                    .text_size(px(crate::design::shape::ui_small()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color::muted_foreground())
+                    .child(heading),
+            )
+        })
         .child(
             div()
                 .debug_selector(move || format!("settings-group-{n}"))
                 .flex()
                 .flex_col()
                 .min_w_0()
-                .rounded(px(crate::design::shape::radius() * 2.))
-                .border_1()
-                .border_color(color::border())
-                .bg(color::card())
                 .children(rows.into_iter().enumerate().map(|(i, r)| {
-                    div().px(px(14.)).py(px(10.)).min_w_0().when(i < last, |d| d.border_b_1().border_color(color::border())).child(r)
+                    div()
+                        .min_h(px(ROW_H))
+                        .py(px(ROW_PY))
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .when(i < last, |d| d.border_b_1().border_color(color::border()))
+                        .child(r)
                 })),
         )
         .into_any_element()
@@ -1445,7 +2012,7 @@ fn backup_said(text: String) -> String {
 }
 
 /// A page's rows, in order, into groups of the given sizes.
-fn regroup(rows: Vec<Option<AnyElement>>, groups: &[(&'static str, usize)]) -> Vec<AnyElement> {
+pub(crate) fn regroup(rows: Vec<Option<AnyElement>>, groups: &[(&'static str, usize)]) -> Vec<AnyElement> {
     #[cfg(test)]
     HEADINGS.with(|h| h.borrow_mut().extend(groups.iter().map(|g| g.0)));
     debug_assert_eq!(rows.len(), groups.iter().map(|g| g.1).sum::<usize>(), "every row is in a group");
@@ -1453,122 +2020,110 @@ fn regroup(rows: Vec<Option<AnyElement>>, groups: &[(&'static str, usize)]) -> V
     groups.iter().enumerate().map(|(n, &(heading, k))| group(n, heading, rows.by_ref().take(k).collect::<Vec<_>>())).collect()
 }
 
-/// The assistants as cards (design A, step 5): its name and where the text
-/// goes on each; a click makes it the default (`ai.provider`), as the
-/// chips did. They wrap on a narrow card.
-fn assistant_cards<H: SettingsHost>(rows: &[crate::assistants::Row], provider: Provider, cx: &mut Context<H>) -> AnyElement {
-    div()
+/// A switch, `on` or not: its look.
+fn switch_look(d: Stateful<Div>, on: bool) -> Stateful<Div> {
+    d.w(px(32.))
+        .h(px(18.))
+        .flex_none()
+        .rounded(px(9.))
+        .p(px(2.))
         .flex()
-        .flex_wrap()
-        .gap(px(8.))
-        .children(rows.iter().map(|r| {
-            let on = r.provider == provider;
-            let key = crate::assistants::key(r.provider);
-            let p = r.provider;
-            div()
-                .id(SharedString::from(format!("provider-{key}")))
-                .debug_selector(move || format!("provider-{key}"))
-                .w(px(140.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .p(px(10.))
-                .rounded(px(crate::design::shape::radius() * 2.))
-                .border_1()
-                .border_color(if on { color::primary() } else { color::border() })
-                .when(on, |d| d.bg(color::muted()))
-                .cursor_pointer()
-                .hover(|d| d.bg(color::muted()))
-                .on_click(cx.listener(move |h, _, window, cx| { change(h, Change::Provider(p), window, cx); }))
-                .child(div().text_size(px(crate::design::shape::ui_text())).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(r.name))
-                .child(
-                    div()
-                        .debug_selector(move || format!("provider-goes-{key}"))
-                        .text_size(px(crate::design::shape::ui_small()))
-                        .text_color(color::muted_foreground())
-                        .child(r.goes),
-                )
-        }))
-        .into_any_element()
+        .bg(if on { color::settings::mark() } else { color::settings::track_off() })
+        .when(on, |d| d.justify_end())
+        .child(div().size(px(14.)).rounded(px(7.)).bg(if on { color::settings::on_mark() } else { color::settings::knob_off() }))
 }
 
 /// A switch that can't be used now: `on` as it will be, greyed.
-fn switch_greyed(id: &'static str, on: bool) -> AnyElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .w(px(32.))
-        .h(px(18.))
-        .flex_none()
-        .rounded(px(9.))
-        .p(px(2.))
-        .flex()
-        .bg(if on { color::primary() } else { color::input() })
-        .when(on, |d| d.justify_end())
-        .opacity(0.35)
-        .child(div().size(px(14.)).rounded(px(7.)).bg(gpui::white()))
-        .into_any_element()
+fn switch_greyed(id: impl Into<SharedString>, on: bool) -> AnyElement {
+    let id = id.into();
+    switch_look(div().id(id.clone()), on).debug_selector(move || id.to_string()).opacity(0.35).into_any_element()
 }
 
 /// What goes where when the assistant searches the web (Settings, AI).
-pub const WEB_ABOUT: &str = "Searches go to Anthropic, and words from your notes can end up in one. Pages are opened from this Mac, so the website sees your internet address, and only if you typed the address yourself or a search found it. Works with Claude, not with Ollama.";
-pub const WEB_ABOUT_OLLAMA: &str = "Works with Claude only, and you've chosen Ollama. With Claude: searches go to Anthropic, and words from your notes can end up in one. Pages are opened from this Mac, so the website sees your internet address, and only if you typed the address yourself or a search found it.";
+pub const WEB_ABOUT: &str = "Searches go to Anthropic, and words from your notes can end up in one. Pages are opened from this Mac, so the website sees your internet address, and only if you typed the address yourself or a search found it. Pictures for your notes are looked up on Wikimedia Commons, which gets the search words and sees your internet address. Pictures work with every AI, web searches and pages with Claude Code only.";
+pub const WEB_ABOUT_OTHERS: &str = "With this AI, only the search for pictures works. Wikimedia Commons gets the search words, and words from your notes can end up in them. The pictures are loaded from this Mac, so Wikimedia sees your internet address. Web searches and pages work with Claude Code only; those searches go to Anthropic.";
+/// Over the tools' switches. The open note goes in the prompt
+/// (`compose_prompt`), not through a tool: a lock keeps it out.
+pub const TOOLS_NOTE: &str = "A switch turns off that one tool, in open chats too. It doesn\u{2019}t change what goes along with your message, such as the open note; to keep a note from the assistant, lock it.";
+pub const TOOLS_WEB_OFF: &str = "First turn on \u{201C}Search the web\u{201D} on the AI page.";
 pub const WEB_ASK_ABOUT: &str = "You see the exact words of a search first. Only what you see is sent, and only if you click Search.";
 
 fn switch<H: SettingsHost>(
-    id: &'static str,
+    s: &SettingsState,
+    id: impl Into<SharedString>,
     on: bool,
+    window: &Window,
     cx: &mut Context<H>,
     f: impl Fn(bool) -> Change + 'static,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .w(px(32.))
-        .h(px(18.))
-        .flex_none()
-        .rounded(px(9.))
-        .p(px(2.))
-        .flex()
-        .cursor_pointer()
-        .bg(if on { color::primary() } else { color::input() })
-        .when(on, |d| d.justify_end())
-        .on_click(cx.listener(move |h, _, window, cx| { change(h, f(!on), window, cx); }))
-        .child(div().size(px(14.)).rounded(px(7.)).bg(gpui::white()))
-        .into_any_element()
+    let id = id.into();
+    let d = pressable(div().id(id.clone()), s, &id, window, cx, move |h, window, cx| {
+        change(h, f(!on), window, cx);
+    });
+    switch_look(d, on).cursor_pointer().debug_selector(move || id.to_string()).into_any_element()
 }
 
-/// Options side by side, the chosen one marked.
+/// Whose packs aren't shown, with Unhide; nothing while there's no server
+/// for packs and nobody is hidden, or Find packs is off.
+fn hidden_authors<H: SettingsHost>(s: &SettingsState, window: &Window, cx: &mut Context<H>) -> Option<AnyElement> {
+    let online = crate::packs_ui::backend(cx)?.server.is_some();
+    let all = crate::packs_hidden::list(cx);
+    if all.is_empty() && !online || !crate::packs_ui::find_packs_on(cx) {
+        return None;
+    }
+    let lines: Vec<AnyElement> = all
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let id = h.author_id.clone();
+            div()
+                .id(("hidden-author", i))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(div().text_size(px(crate::design::shape::ui_text())).child(crate::packs_hidden::named(&h.name).to_string()))
+                        .child(small(&format!("Hidden {}", learning_skills_engine::pack_hidden::since(h)))),
+                )
+                .child(button(s, SharedString::from(format!("unhide-author-{i}")), "Unhide", window, cx, move |_, _, cx| {
+                    let _ = crate::packs_hidden::unhide(&id, cx);
+                    cx.notify();
+                }))
+                .into_any_element()
+        })
+        .collect();
+    Some(
+        block("Hidden authors", Some("You don\u{2019}t see their packs in Find packs. They aren\u{2019}t told."))
+            .debug_selector(|| "privacy-hidden-authors".into())
+            .when(lines.is_empty(), |d| d.child(note("You haven\u{2019}t hidden anyone.")))
+            .children(lines)
+            .into_any_element(),
+    )
+}
+
+/// A setting with a few values, each (value, name, id): the pop-up.
 fn choice<H: SettingsHost, T: Copy + PartialEq + 'static>(
+    s: &SettingsState,
+    key: &'static str,
     options: &[(T, &'static str, &'static str)],
     chosen: T,
+    window: &Window,
     cx: &mut Context<H>,
     f: impl Fn(T) -> Change + Copy + 'static,
 ) -> AnyElement {
-    div()
-        .flex()
-        .p(px(2.))
-        .gap(px(2.))
-        .rounded(px(7.))
-        .when_some(crate::design::shape::control_h(), |d, h| d.h(px(h)))
-        .bg(color::muted())
-        .children(options.iter().map(|&(v, label, id)| {
-            let on = v == chosen;
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .px(px(10.))
-                .py(px(3.))
-                .rounded(px(5.))
-                .when_some(crate::design::shape::control_h_small(), |d, h| d.h(px(h)).flex().items_center())
-                .text_size(px(crate::design::shape::ui_small()))
-                .cursor_pointer()
-                .when(on, |d| d.bg(color::popover()).font_weight(FontWeight::MEDIUM))
-                .when(!on, |d| d.text_color(color::muted_foreground()))
-                .on_click(cx.listener(move |h, _, window, cx| { change(h, f(v), window, cx); }))
-                .child(label)
-        }))
-        .into_any_element()
+    let value = options.iter().find(|o| o.0 == chosen).map_or("", |o| o.1);
+    let picks = options
+        .iter()
+        .map(|&(v, label, id)| {
+            Pick::new(id, label, v == chosen, move |h: &mut H, window: &mut Window, cx: &mut Context<H>| {
+                change(h, f(v), window, cx);
+            })
+        })
+        .collect();
+    popup(s, key, value, picks, |_, _, _| {}, window, cx)
 }
 
 /// The question before a paired iPhone is removed: Cancel, then Remove,
@@ -1607,32 +2162,61 @@ pub(crate) fn ask_remove_phone<H: SettingsHost>(_host: &mut H, id: String, name:
 }
 
 fn button<H: SettingsHost>(
-    id: impl Into<ElementId>,
+    s: &SettingsState,
+    id: impl Into<SharedString>,
     label: &str,
+    window: &Window,
     cx: &mut Context<H>,
     f: impl Fn(&mut H, &mut Window, &mut Context<H>) + 'static,
 ) -> Stateful<Div> {
-    crate::design::button::button(id, label.to_string(), crate::design::button::Kind::Secondary, true)
-        .on_click(cx.listener(move |h, _, window, cx| f(h, window, cx)))
+    let id = id.into();
+    let look = crate::design::button::button(ElementId::Name(id.clone()), label.to_string(), crate::design::button::Kind::Secondary, true);
+    pressable(look, s, &id, window, cx, f)
 }
 
-fn input(field: &Entity<TextField>, w: f32, window: &Window, cx: &App) -> Div {
+/// Words to press: a link's look, `id` its name for tests too.
+fn link<H: SettingsHost>(
+    s: &SettingsState,
+    id: &'static str,
+    label: &'static str,
+    window: &Window,
+    cx: &mut Context<H>,
+    f: impl Fn(&mut H, &mut Window, &mut Context<H>) + 'static,
+) -> Stateful<Div> {
+    as_link(pressable(div().id(id), s, id, window, cx, f))
+        .debug_selector(move || id.into())
+        .flex_none()
+        .rounded(px(2.))
+        .text_size(px(crate::design::shape::ui_small()))
+        .child(label)
+}
+
+pub(crate) fn input(field: &Entity<TextField>, w: f32, window: &Window, cx: &App) -> Div {
+    field_box(field, w, true, window, cx)
+}
+
+/// `input`, on the page or (the search) beside it: see [`follow`].
+fn field_box(field: &Entity<TextField>, w: f32, on_page: bool, window: &Window, cx: &App) -> Div {
     let focused = crate::design::text_field::has_keys(field, window, cx);
-    crate::design::text_field::ring(div(), focused)
+    crate::design::text_field::ring_in(div(), focused, color::settings::mark())
         .w(px(w))
-        .when_some(crate::design::shape::control_h(), |d, h| d.h(px(h)).flex().items_center())
+        .max_w_full()
+        .min_w_0()
         .px(px(8.))
         .py(px(3.))
         .rounded(px(crate::design::shape::radius()))
         .border_1()
-        .when(!focused, |d| d.border_color(color::field_edge(color::input())))
-        .when_some(color::field_wash(), |d, c| d.bg(c))
-        .child(field.clone())
+        .when(!focused, |d| d.border_color(color::input()))
+        .bg(color::settings::field())
+        // The search's magnifier, as the note tree's has.
+        .when(!on_page, |d| d.flex().items_center().gap(px(6.)).child(crate::design::icon("search", 14., color::muted_foreground())))
+        .child(div().flex_1().min_w_0().child(field.clone()))
+        .map(|d| follow(d, focused, on_page))
 }
 
 /// Under "Sync with iPhone", while it's on (its hub runs): where this
 /// Mac is, and Copy.
-fn this_mac_line<H: SettingsHost>(h: &H, cx: &mut Context<H>) -> Option<Div> {
+fn this_mac_line<H: SettingsHost>(h: &H, window: &Window, cx: &mut Context<H>) -> Option<Div> {
     let (shown, copy) = h.this_mac(cx)?;
     Some(
         div()
@@ -1641,17 +2225,17 @@ fn this_mac_line<H: SettingsHost>(h: &H, cx: &mut Context<H>) -> Option<Div> {
             .gap(px(10.))
             .child(note(shown).debug_selector(|| "this-mac-line".into()))
             .child(
-                button("this-mac-copy", "Copy", cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))
+                button(h.settings(), "this-mac-copy", "Copy", window, cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))
                     .debug_selector(|| "this-mac-copy".into()),
             ),
     )
 }
 
-fn note(text: impl Into<SharedString>) -> Div {
+pub(crate) fn note(text: impl Into<SharedString>) -> Div {
     div().text_size(px(crate::design::shape::ui_small())).text_color(color::muted_foreground()).child(text.into())
 }
 
-fn error(id: &'static str, text: &str) -> AnyElement {
+pub(crate) fn error(id: &'static str, text: &str) -> AnyElement {
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -1661,183 +2245,75 @@ fn error(id: &'static str, text: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// A theme's id in the popup (for tests).
-pub fn theme_id(t: Theme) -> &'static str {
-    match t {
-        Theme::Default => "theme-default",
-        Theme::Studio => "theme-studio",
-        Theme::Paper => "theme-paper",
-        Theme::Ink => "theme-ink",
-    }
-}
-
-/// The Theme help line's id: one per theme (for tests).
-pub fn theme_help_id(t: Theme) -> &'static str {
-    match t {
-        Theme::Default => "theme-help-default",
-        Theme::Studio => "theme-help-studio",
-        Theme::Paper => "theme-help-paper",
-        Theme::Ink => "theme-help-ink",
-    }
-}
-
-/// An accent's id in the popup (for tests).
-pub fn accent_id(a: Accent) -> &'static str {
-    match a {
-        Accent::Purple => "accent-purple",
-        Accent::Purpleheart => "accent-purpleheart",
-        Accent::Blue => "accent-blue",
-        Accent::Teal => "accent-teal",
-        Accent::Green => "accent-green",
-        Accent::Amber => "accent-amber",
-        Accent::Rose => "accent-rose",
-        Accent::Graphite => "accent-graphite",
-        Accent::Clay => "accent-clay",
-    }
-}
-
-/// A theme's card: a small note in its colours (a heading, a paragraph
-/// with a link, a line of code, a to-do), its name under it.
-fn theme_card<H: SettingsHost>(t: Theme, on: bool, cx: &mut Context<H>) -> AnyElement {
-    let sw = crate::design::studio::swatch(t);
-    let id = theme_id(t);
-    let link = color::link();
-    let line = |text: &'static str, c: Hsla| div().text_size(px(10.)).line_height(px(14.)).text_color(c).child(text);
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .cursor_pointer()
-        .on_click(cx.listener(move |h, _, window, cx| { change(h, Change::Theme(t), window, cx); }))
-        .child(
-            div()
-                .w(px(168.))
-                .h(px(104.))
-                .p(px(10.))
-                .rounded(px(8.))
-                .bg(sw.page)
-                .border_2()
-                .border_color(if on { color::ring() } else { sw.border })
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .child(div().text_size(px(crate::design::shape::ui_small())).font_weight(FontWeight::SEMIBOLD).text_color(sw.text).child("A heading"))
-                .child(div().flex().gap(px(3.)).child(line("Some text with", sw.text)).child(line("a link", link)))
-                .child(div().flex().child(div().px(px(3.)).rounded(px(3.)).bg(sw.code).child(line("let x = 1;", sw.text))))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(div().size(px(8.)).rounded(px(2.)).border_1().border_color(sw.muted))
-                        .child(line("A to-do", sw.muted)),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(crate::design::shape::ui_small()))
-                .when(on, |d| d.font_weight(FontWeight::MEDIUM))
-                .when(!on, |d| d.text_color(color::muted_foreground()))
-                .child(t.label()),
-        )
-        .into_any_element()
-}
-
-/// An accent's swatch: a dot in its colour (this mode's), ringed when
-/// chosen, its name under it.
-fn accent_swatch<H: SettingsHost>(a: Accent, on: bool, cx: &mut Context<H>) -> AnyElement {
-    let (l, d, _) = a.colors();
-    let fill: Hsla = rgb(if crate::theme::dark() { d } else { l }).into();
-    let id = accent_id(a);
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(px(4.))
-        // At least 56; a longer name ("Purpleheart") widens its column
-        // rather than wrapping.
-        .min_w(px(56.))
-        .cursor_pointer()
-        .on_click(cx.listener(move |h, _, window, cx| { change(h, Change::Accent(a), window, cx); }))
-        .child(
-            div()
-                .size(px(26.))
-                .rounded(px(13.))
-                .p(px(3.))
-                .border_2()
-                .border_color(if on { fill } else { gpui::transparent_black() })
-                .child(div().size_full().rounded(px(9.)).bg(fill)),
-        )
-        .child(
-            div()
-                .text_size(px(crate::design::shape::ui_caption()))
-                .whitespace_nowrap()
-                .when(!on, |d| d.text_color(color::muted_foreground()))
-                .when(on, |d| d.font_weight(FontWeight::MEDIUM))
-                .child(a.label()),
-        )
-        .into_any_element()
+/// A short page: its rows, without headings.
+fn page(rows: Vec<Option<AnyElement>>) -> Vec<AnyElement> {
+    let n = rows.len();
+    regroup(rows, &[("", n)])
 }
 
 fn section_body<H: SettingsHost>(h: &H, section: Section, window: &Window, cx: &mut Context<H>) -> Vec<AnyElement> {
     let s = h.settings();
     let v = &s.values;
     match section {
-        Section::Appearance => regroup(
-            vec![
-            row(
-                "Mode",
-                None,
-                choice(
-                    &[
-                        (Appearance::System, Appearance::System.label(), "appearance-system"),
-                        (Appearance::Light, Appearance::Light.label(), "appearance-light"),
-                        (Appearance::Dark, Appearance::Dark.label(), "appearance-dark"),
-                    ],
-                    v.appearance,
-                    cx,
-                    Change::Appearance,
-                ),
-            )
-            .into_any_element(),
-            block("Theme", None)
-                .child(
-                    div()
-                        .id(theme_help_id(v.theme))
-                        .debug_selector(move || theme_help_id(v.theme).into())
-                        .text_size(px(crate::design::shape::ui_small()))
-                        .text_color(color::muted_foreground())
-                        .child(v.theme.about()),
+        Section::Appearance => page(vec![
+            Some(
+                row_found(
+                    "Mode",
+                    "Theme and colours, light, dark",
+                    None,
+                    choice(
+                        s,
+                        "appearance",
+                        &[
+                            (Appearance::Light, "Light", "appearance-light"),
+                            (Appearance::Dark, "Dark", "appearance-dark"),
+                            (Appearance::System, "Same as this Mac", "appearance-system"),
+                        ],
+                        v.appearance,
+                        window,
+                        cx,
+                        Change::Appearance,
+                    ),
                 )
-                .child(div().flex().flex_wrap().gap(px(12.)).children(Theme::ALL.iter().map(|&t| theme_card(t, v.theme == t, cx))))
                 .into_any_element(),
-            block("Accent", Some("Links, buttons, switches, the caret and selected text."))
-                .child(div().flex().flex_wrap().gap(px(10.)).children(Accent::ALL.iter().map(|&a| accent_swatch(a, v.accent == a, cx))))
+            ),
+            Some(
+                row_found(
+                    "Colours",
+                    "Theme, paper, grey, warm",
+                    None,
+                    choice(s, "colours", &[(Colours::Grey, "Grey", "colours-grey"), (Colours::Paper, "Paper", "colours-paper")], v.colours, window, cx, Change::Colours),
+                )
                 .into_any_element(),
-            row(
-                "Fade menus and popovers",
-                Some("Off: menus, lists and messages appear and go at once."),
-                switch("setting-fades", v.fades, cx, Change::Fades),
-            )
-            .into_any_element(),
-            // From Editor (settings-page-a.md, 2b): it covers Settings and
-            // the AI panel too now, not only notes.
-            row(
-                "Smooth glide ends",
-                Some("Smooths only the end of a trackpad glide, where it slows to a stop. Off: scrolling as before."),
-                switch("setting-paced-scroll", v.paced_scroll, cx, Change::PacedScroll),
-            )
-            .into_any_element(),
-            ]
-            .into_iter()
-            .map(Some)
-            .collect(),
-            &[("Theme and colours", 3), ("Motion", 2)],
-        ),
+            ),
+            Some(
+                row_found(
+                    "Layout",
+                    "Tabs, gaps between the panels",
+                    Some("Flat has no gaps, and the open tab joins the note."),
+                    choice(s, "layout", &[(Layout::Floating, "Floating", "layout-floating"), (Layout::Flat, "Flat", "layout-flat")], v.layout, window, cx, Change::Layout),
+                )
+                .into_any_element(),
+            ),
+            Some(
+                row_found(
+                    "Fade menus and popovers",
+                    "Motion. Off: menus, lists and notices appear and go at once. The AI panel\u{2019}s steps and sent messages still move.",
+                    None,
+                    switch(s, "setting-fades", v.fades, window, cx, Change::Fades),
+                )
+                .into_any_element(),
+            ),
+            Some(
+                row_found(
+                    "Smooth glide ends",
+                    "Motion. Smooths only the end of a trackpad glide, where it slows to a stop. Off: scrolling as before.",
+                    Some("The end of a trackpad scroll slows evenly to a stop."),
+                    switch(s, "setting-paced-scroll", v.paced_scroll, window, cx, Change::PacedScroll),
+                )
+                .into_any_element(),
+            ),
+        ]),
         Section::Shortcuts => {
             let query = s.shortcuts_field.read(cx).text().to_string();
             // The example is search's own key, drawn and as typed.
@@ -1846,7 +2322,7 @@ fn section_body<H: SettingsHost>(h: &H, section: Section, window: &Window, cx: &
                 .map(|(drawn, typed)| format!(" ({drawn}, {typed})"))
                 .unwrap_or_default();
             std::iter::once(
-                block("Shortcuts", Some(&format!("Every key the app has, read only. Search by a name or a key{example}. Letters as on a US keyboard.")))
+                block("All shortcuts", Some(&format!("Every key the app has, read only. Search by a name or a key{example}. Letters as on a US keyboard.")))
                     .child(input(&s.shortcuts_field, 320., window, cx).debug_selector(|| "shortcuts-search".into()))
                     .into_any_element(),
             )
@@ -1860,334 +2336,39 @@ fn section_body<H: SettingsHost>(h: &H, section: Section, window: &Window, cx: &
             let fonts: Vec<_> = BodyFont::ALL.iter().zip(font_ids).map(|(&f, id)| (f, f.label(), id)).collect();
             let spacing_ids = ["spacing-compact", "spacing-default", "spacing-relaxed"];
             let spacings: Vec<_> = Spacing::ALL.iter().zip(spacing_ids).map(|(&sp, id)| (sp, sp.label(), id)).collect();
-            let rows: Vec<AnyElement> = vec![
-                row("Text size", Some("Headings and code grow with it."), choice(&sizes, v.look.size, cx, Change::TextSize)).into_any_element(),
-                row("Font", Some("For the note's text; code is always mono."), choice(&fonts, v.look.font, cx, Change::BodyFont)).into_any_element(),
-                row("Line spacing", None, choice(&spacings, v.look.spacing, cx, Change::Spacing)).into_any_element(),
-                row(
+            let rows = vec![
+                row_found("Text size", "Headings and code grow with it.", None, choice(s, "text-size", &sizes, v.look.size, window, cx, Change::TextSize)),
+                row_found("Font", "For the note's text; code is always mono.", None, choice(s, "font", &fonts, v.look.font, window, cx, Change::BodyFont)),
+                row("Line spacing", None, choice(s, "spacing", &spacings, v.look.spacing, window, cx, Change::Spacing)),
+                row_found(
                     "Width",
-                    Some("Reading width keeps lines to about 720 points."),
-                    choice(&[(false, "Reading width", "width-reading"), (true, "Full width", "width-full")], v.full_width, cx, Change::FullWidth),
-                )
-                .into_any_element(),
+                    "Reading width keeps lines to about 720 points.",
+                    None,
+                    choice(s, "width", &[(false, "Reading width", "width-reading"), (true, "Full width", "width-full")], v.full_width, window, cx, Change::FullWidth),
+                ),
                 row(
                     "Long code lines",
                     None,
-                    choice(&[(false, "Scroll sideways", "code-scroll"), (true, "Wrap", "code-wrap")], v.look.code_wrap, cx, Change::CodeWrap),
-                )
-                .into_any_element(),
-                row("Check spelling", Some("Misspelled words are underlined in notes."), switch("setting-spelling", v.spelling, cx, Change::Spelling))
-                    .into_any_element(),
-                row("Vim keys", Some(&vim_about(cx)), switch("setting-vim", v.vim, cx, Change::Vim))
-                    .into_any_element(),
-            ]
-            .into_iter()
-            .chain([row(
-                "Drag Blocks to Move Them",
-                Some("Shows a handle beside each block, and lets a picture be dragged by itself."),
-                switch("setting-block-drag", v.block_drag, cx, Change::BlockDrag),
-            )
-            .into_any_element()])
-            .collect();
-            regroup(rows.into_iter().map(Some).collect(), &[("Text", 5), ("Typing", 2), ("Moving around", 1)])
-        }
-        Section::Ai => {
-            // The same assistants and order as "Choose an assistant"
-            // (local-ai.md §4), as cards, each saying where the text goes.
-            let rows = crate::assistants::rows(s.assistants_found);
-            let chosen = rows.iter().any(|r| r.provider == v.provider);
-            let words = rows.iter().map(|r| format!("{}: {}", r.name, r.goes)).collect::<Vec<_>>().join("\n");
-            // Built first, as it's drawn first (tests list rows as built).
-            let provider = block_with(
-                "Default provider",
-                Some(&words),
-                (!chosen).then(|| small(crate::helper_check::CHOOSE_FIRST).into_any_element()),
-            )
-            .child(assistant_cards(&rows, v.provider, cx))
-            .into_any_element();
-            let env_host = s.env.host.clone();
-            let env_model = s.env.model.clone();
-            let model = s.env.model(v);
-            let mut host = block("Ollama address", Some("Where Ollama runs: this Mac, or another computer on your network."))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(match &env_host {
-                            Some(e) => note(format!("{e} (set by OLLAMA_HOST)")).into_any_element(),
-                            None => input(&s.host_field, 280., window, cx).into_any_element(),
-                        })
-                        .child(button("ollama-test", "Test", cx, |h, _, cx| test_ollama(h, cx)).debug_selector(|| "ollama-test".into())),
-                )
-                .children(s.errors.get(&Field::OllamaHost).map(|e| error("ollama-host-error", e)))
-                .children(plain_http(&env_host.clone().unwrap_or_else(|| s.host_field.read(cx).text().to_string())).then(|| {
-                    note(PLAIN_HTTP).id("ollama-plain-http").debug_selector(|| "ollama-plain-http".into())
-                }));
-            host = match &s.ollama {
-                OllamaTest::Idle => host,
-                OllamaTest::Testing => host.child(note("Testing…")),
-                OllamaTest::Failed(e) => host.child(error("ollama-error", e)),
-                OllamaTest::Found(m) if m.is_empty() => host.child(note("Ollama answered, but has no models yet (ollama pull …).")),
-                OllamaTest::Found(m) => host.child(note(format!("Ollama answered: {} model{}.", m.len(), if m.len() == 1 { "" } else { "s" }))),
-            };
-            let mut models = block("Ollama model", None).child(match &env_model {
-                Some(_) => note(format!("{model} (set by OLLAMA_MODEL)")),
-                None => note(format!("Using {model}. Test the address to choose another.")),
-            });
-            if let (None, OllamaTest::Found(found)) = (&env_model, &s.ollama) {
-                models = models.child(div().flex().flex_wrap().gap(px(6.)).children(found.iter().enumerate().map(|(i, m)| {
-                    let name = m.name.clone();
-                    let cloud = m.cloud;
-                    let on = m.name == model;
-                    div()
-                        .id(("ollama-model", i))
-                        .debug_selector(move || format!("ollama-model-{i}"))
-                        .flex()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(crate::design::shape::radius()))
-                        .border_1()
-                        .border_color(if on { color::primary() } else { color::border() })
-                        .text_size(px(crate::design::shape::ui_small()))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(color::muted()))
-                        .on_click(cx.listener(move |h, _, window, cx| {
-                            change(h, Change::OllamaModel(name.clone()), window, cx);
-                            if cloud {
-                                h.cloud_model_chosen(window, cx);
-                            }
-                        }))
-                        .child(m.name.clone())
-                        .when(cloud, |d| {
-                            d.child(div().debug_selector(move || format!("ollama-cloud-{i}")).text_color(color::muted_foreground()).child(crate::settings::OLLAMA_CLOUD))
-                        })
-                })));
-            }
-            let privacy = (v.provider == Provider::Claude).then(|| {
-                div()
-                    .id("provider-claude-privacy")
-                    .debug_selector(|| "provider-claude-privacy".into())
-                    .text_size(px(crate::design::shape::ui_small()))
-                    .text_color(color::muted_foreground())
-                    .child(format!("{} ", crate::assistants::CLAUDE_TRAINING))
-                    .child(div().text_color(color::link()).cursor_pointer().hover(|d| d.underline()).child("Your Claude privacy settings"))
-                    .on_click(|_, _, cx| cx.open_url(crate::assistants::CLAUDE_PRIVACY_URL))
-            });
-            // OpenRouter chosen: its sentence, where Claude's line is.
-            #[cfg(feature = "openrouter")]
-            let privacy = privacy.or_else(|| {
-                (v.provider == Provider::OpenRouter).then(|| {
-                    div()
-                        .id("provider-openrouter-privacy")
-                        .debug_selector(|| "provider-openrouter-privacy".into())
-                        .text_size(px(crate::design::shape::ui_small()))
-                        .text_color(color::muted_foreground())
-                        .child(GOES_WHERE_OPENROUTER)
-                })
-            });
-            // Under either: to Settings › Privacy, "What goes where".
-            let goes_where = privacy.is_some().then(|| {
-                div().flex().text_size(px(crate::design::shape::ui_small())).child(
-                    div()
-                        .id("provider-what-goes-where")
-                        .debug_selector(|| "provider-what-goes-where".into())
-                        .text_color(color::link())
-                        .cursor_pointer()
-                        .hover(|d| d.underline())
-                        .child("What goes where")
-                        .on_click(cx.listener(|h, _, _, cx| {
-                            if let Some(i) = SECTIONS.iter().position(|s| *s == Section::Privacy) {
-                                select(h, i, cx);
-                            }
-                        })),
-                )
-            });
-            let rows = vec![
-                Some(provider),
-                privacy.map(|p| p.into_any_element()),
-                goes_where.map(|g| g.into_any_element()),
-                Some(host.into_any_element()),
-                Some(models.into_any_element()),
-                #[cfg(feature = "openrouter")]
-                (v.provider == Provider::OpenRouter).then(|| div().flex().flex_col().gap(px(16.)).children(openrouter_settings::rows(s, window, cx)).into_any_element()),
-                // Its setup, while it's the one chosen.
-                (v.provider == Provider::Local).then(|| local_block(s, v, window, cx).into_any_element()),
+                    choice(s, "code", &[(false, "Scroll sideways", "code-scroll"), (true, "Wrap", "code-wrap")], v.look.code_wrap, window, cx, Change::CodeWrap),
+                ),
+                row_found("Check spelling", "Misspelled words are underlined in notes.", None, switch(s, "setting-spelling", v.spelling, window, cx, Change::Spelling)),
+                row("Vim keys", Some(&vim_about(cx)), switch(s, "setting-vim", v.vim, window, cx, Change::Vim)),
+                row_found(
+                    "Drag blocks to move them",
+                    "Shows a handle beside each block, and lets a picture be dragged by itself.",
+                    None,
+                    switch(s, "setting-block-drag", v.block_drag, window, cx, Change::BlockDrag),
+                ),
             ];
-            let n = rows.len();
-            regroup(rows, &[("Who answers", n)])
+            page(rows.into_iter().map(|r| Some(r.into_any_element())).collect())
         }
-        Section::AiMayDo => regroup(
-            vec![
-                row(
-                    "What the assistant may change",
-                    Some("It always asks before it deletes a note."),
-                    choice(
-                        &[
-                            (crate::settings::Trust::ReadOnly, "Nothing", "trust-read-only"),
-                            (crate::settings::Trust::AskEach, "Ask each time", "trust-ask"),
-                            (crate::settings::Trust::EditsAllowed, "Edits", "trust-edits"),
-                        ],
-                        v.trust,
-                        cx,
-                        Change::Trust,
-                    ),
-                )
-                .into_any_element(),
-                note(crate::ai_lock_ui::SETTINGS_NOTE).into_any_element(),
-                {
-                    let (short, full) = if v.provider == Provider::Ollama { (SHORT_WEB_OLLAMA, WEB_ABOUT_OLLAMA) } else { (SHORT_WEB, WEB_ABOUT) };
-                    row_with(
-                        "Let the assistant search the web",
-                        Some(&info_words(short, full)),
-                        Some(info(s, "web", short, full, window, cx)),
-                        switch("setting-web-search", v.web_search, cx, Change::WebSearch),
-                    )
-                    .into_any_element()
-                },
-                row(
-                    "Ask before each web search",
-                    Some(WEB_ASK_ABOUT),
-                    if v.web_search { switch("setting-web-ask", v.web_ask, cx, Change::WebAsk) } else { switch_greyed("setting-web-ask", v.web_ask) },
-                )
-                .when(!v.web_search, |d| d.text_color(color::muted_foreground()))
-                .into_any_element(),
-                {
-                    let paired = !h.paired_phones().is_empty();
-                    let control = if paired {
-                        switch("setting-relay", crate::ai_relay::relay_shown_on(v, true), cx, Change::Relay)
-                    } else {
-                        // Off, and greyed, until a phone is paired.
-                        div().id("setting-relay").debug_selector(|| "setting-relay".into()).w(px(32.)).h(px(18.)).flex_none().rounded(px(9.)).bg(color::input()).opacity(0.5).into_any_element()
-                    };
-                    let label = "Let my iPhone use this Mac\u{2019}s AI";
-                    if paired {
-                        row_with(label, Some(&info_words(SHORT_IPHONE, IPHONE_ABOUT)), Some(info(s, "iphone", SHORT_IPHONE, IPHONE_ABOUT, window, cx)), control).into_any_element()
-                    } else {
-                        row(label, Some("Pair your iPhone first (Settings \u{203A} Sync)."), control).into_any_element()
-                    }
-                },
-            ]
-            .into_iter()
-            .map(Some)
-            .collect(),
-            &[("Changes", 2), ("The web", 2), ("On your iPhone", 1)],
-        ),
-        Section::AiVoice => {
-            // Push-to-talk's key, as bound.
-            let talk_key = crate::shortcuts::key_of_command("voice.push_to_talk", None, cx);
-            regroup(
-            vec![
-                row_with(
-                    "Speak replies to spoken questions",
-                    Some(&info_words(SHORT_SPEAK, SPEAK_ABOUT)),
-                    Some(info(s, "speak", SHORT_SPEAK, SPEAK_ABOUT, window, cx)),
-                    switch("setting-speak-replies", v.speak_replies, cx, Change::SpeakReplies),
-                )
-                .into_any_element(),
-                row(
-                    &talk_key.as_ref().map_or_else(|| "Push-to-talk".to_string(), |key| format!("Hold {key} to")),
-                    Some("Hold the keys while you speak. Dictated words go in the note at the cursor."),
-                    choice(
-                        &[
-                            (crate::voice_commands::Target::Ai, "Talk to the assistant", "ptt-target-ai"),
-                            (crate::voice_commands::Target::Note, "Dictate into the note", "ptt-target-note"),
-                        ],
-                        v.ptt_target,
-                        cx,
-                        Change::PttTarget,
-                    ),
-                )
-                .into_any_element(),
-                row_with(
-                    "Live sends after a pause of",
-                    Some(&info_words(SHORT_LIVE_PAUSE, LIVE_PAUSE_ABOUT)),
-                    Some(info(s, "live-pause", SHORT_LIVE_PAUSE, LIVE_PAUSE_ABOUT, window, cx)),
-                    choice(
-                        &[
-                            (crate::live_pause::Pause::Secs1_2, "1.2 s", "live-pause-1-2"),
-                            (crate::live_pause::Pause::Secs2, "2 s", "live-pause-2"),
-                            (crate::live_pause::Pause::Secs3, "3 s", "live-pause-3"),
-                            (crate::live_pause::Pause::OnlyOnSend, "Only when I say Send or press Return", "live-pause-send"),
-                        ],
-                        v.live_pause,
-                        cx,
-                        Change::LivePause,
-                    ),
-                )
-                .into_any_element(),
-                row(
-                    "Spoken quiz",
-                    Some(&match crate::shortcuts::key_of(&crate::app::StopAi, cx) {
-                        Some(key) => format!("How many questions “Quiz Me Out Loud” asks. Say “stop” or press {key} to end it sooner."),
-                        None => "How many questions “Quiz Me Out Loud” asks. Say “stop” to end it sooner.".to_string(),
-                    }),
-                    choice(
-                        &[
-                            (crate::settings::QuizLength::Five, "5", "quiz-length-5"),
-                            (crate::settings::QuizLength::Ten, "10", "quiz-length-10"),
-                            (crate::settings::QuizLength::UntilStopped, "Until I stop", "quiz-length-until"),
-                        ],
-                        v.quiz_length,
-                        cx,
-                        Change::QuizLength,
-                    ),
-                )
-                .into_any_element(),
-                // Moved from Privacy (settings-page-a.md, 2a): the mic, Live
-                // and the spoken quiz use it.
-                row(
-                    "Speech language",
-                    Some(&match &talk_key {
-                        Some(key) => format!("The language the mic listens in: the dictation button, Live, the spoken quiz and {key}."),
-                        None => "The language the mic listens in: the dictation button, Live and the spoken quiz.".to_string(),
-                    }),
-                    choice(
-                        &[
-                            (crate::settings::SpeechLanguage::System, "Same as this Mac", "speech-language-system"),
-                            (crate::settings::SpeechLanguage::EnUs, "English (US)", "speech-language-en-us"),
-                            (crate::settings::SpeechLanguage::EnGb, "English (UK)", "speech-language-en-gb"),
-                            (crate::settings::SpeechLanguage::Nl, "Nederlands", "speech-language-nl"),
-                        ],
-                        v.speech_language,
-                        cx,
-                        Change::SpeechLanguage,
-                    ),
-                )
-                .into_any_element(),
-            ]
-            .into_iter()
-            .map(Some)
-            .collect(),
-            &[("Speaking", 4), ("Language", 1)],
-            )
-        }
-        Section::AiLook => regroup(
-            vec![
-                row(
-                    "Rings in the accent colour",
-                    Some("The rings that turn while the assistant works, in your accent instead of the icon's colours."),
-                    switch("setting-rings-accent", v.rings_accent, cx, Change::RingsAccent),
-                )
-                .into_any_element(),
-                row(
-                    "Show the AI\u{2019}s steps",
-                    Some("While it works: one line with what it does now and how many steps so far, or that and its last two steps."),
-                    {
-                        use crate::live_steps::Look;
-                        choice(&[(Look::OneLine, "One line", "setting-steps-line"), (Look::LastThree, "Last three", "setting-steps-three")], v.steps_look, cx, Change::StepsLook)
-                    },
-                )
-                .into_any_element(),
-            ]
-            .into_iter()
-            .map(Some)
-            .collect(),
-            &[("While it works", 2)],
-        ),
+        Section::Ai => ai_page::page(h, window, cx),
+        Section::AiMore => ai_page::more(h, window, cx),
+        Section::AiSetup => ai_page::setup(h, window, cx),
+        Section::AiTold => ai_page::told(h, window, cx),
         Section::Sync => {
             let phones = h.paired_phones();
+            let soon = phones.is_empty().then(|| note(crate::phone::IPHONE_SOON).debug_selector(|| "setting-phone-soon".into()).into_any_element());
             let list = if phones.is_empty() {
                 note(crate::phone::NO_PHONE).into_any_element()
             } else {
@@ -2197,100 +2378,85 @@ fn section_body<H: SettingsHost>(h: &H, section: Section, window: &Window, cx: &
                     .children(phones.into_iter().enumerate().map(|(i, p)| {
                         let id = p.id.clone();
                         let name = p.name.clone();
-                        let sel: &'static str = match i {
-                            0 => "phone-remove-0",
-                            1 => "phone-remove-1",
-                            _ => "phone-remove",
-                        };
+                        let sel = SharedString::from(format!("phone-remove-{i}"));
                         crate::phone::paired_row(
                             p.name,
                             p.last_seen,
-                            button(("phone-remove", i), "Remove", cx, move |h, window, cx| ask_remove_phone(h, id.clone(), &name, window, cx)).debug_selector(move || sel.into()),
+                            button(s, sel, "Remove", window, cx, move |h, window, cx| ask_remove_phone(h, id.clone(), &name, window, cx)),
                         )
                     }))
                     .into_any_element()
             };
-            let rows: Vec<AnyElement> = vec![
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(row("Sync with iPhone", Some("Your iPhone and Neovim sync with this Mac on your network."), switch("setting-phone-sync", v.phone_sync, cx, Change::PhoneSync)))
-                    .children(this_mac_line(h, cx))
+            page(vec![
+                Some(
+                    under(
+                        row_found("Sync with iPhone", "Sync", Some("Your iPhone and Neovim sync with this Mac on your network."), switch(s, "setting-phone-sync", v.phone_sync, window, cx, Change::PhoneSync)),
+                        soon.into_iter().chain(this_mac_line(h, window, cx).map(|l| l.into_any_element())),
+                    )
                     .into_any_element(),
-                block("Port", Some("Your iPhone finds the Mac by itself; change this only if the port is taken."))
-                    .child(input(&s.port_field, 100., window, cx))
-                    .children(s.errors.get(&Field::Port).map(|e| error("port-error", e)))
+                ),
+                Some(
+                    under(
+                        row("This Mac is called", Some("Other devices show it, as in \u{201C}also edited on \u{2026}\u{201D}."), input(&s.name_field, 240., window, cx)),
+                        s.errors.get(&Field::DeviceName).map(|e| error("name-error", e)),
+                    )
                     .into_any_element(),
-                block("This Mac is called", Some("Other devices show it, as in “also edited on …”."))
-                    .child(input(&s.name_field, 240., window, cx))
-                    .children(s.errors.get(&Field::DeviceName).map(|e| error("name-error", e)))
+                ),
+                Some(
+                    under(
+                        row("Port", Some("Your iPhone finds the Mac by itself; change this only if the port is taken."), input(&s.port_field, 100., window, cx)),
+                        s.errors.get(&Field::Port).map(|e| error("port-error", e)),
+                    )
                     .into_any_element(),
-                block("Paired iPhones", None).child(list).into_any_element(),
-            ];
-            regroup(rows.into_iter().map(Some).collect(), &[("This Mac", 3), ("Devices", 1)])
+                ),
+                Some(block("Paired iPhones", None).child(list).into_any_element()),
+            ])
         }
-        Section::Privacy => regroup(
-            vec![
-            row(
-                "Load pictures from the web",
-                Some(PICTURES_ABOUT),
-                switch("setting-web-pictures", v.web_pictures, cx, Change::WebPictures),
-            )
-            .into_any_element(),
-            row(
-                "Dictation on this Mac only",
-                Some(DICTATION_ABOUT),
-                switch("setting-dictation-on-device", v.dictation_on_device, cx, Change::DictationOnDevice),
-            )
-            .into_any_element(),
-            block("The AI\u{2019}s Undo list", Some(crate::ai_undo_file::PRIVACY_LINE)).debug_selector(|| "privacy-ai-undo".into()).into_any_element(),
-            #[cfg(feature = "openrouter")]
-            block("OpenRouter", Some(GOES_WHERE_OPENROUTER)).debug_selector(|| "privacy-openrouter".into()).into_any_element(),
-            block("Web search", Some(GOES_WHERE_WEB)).debug_selector(|| "privacy-web".into()).into_any_element(),
-            block("YouTube", Some(GOES_WHERE_YOUTUBE)).debug_selector(|| "privacy-youtube".into()).into_any_element(),
-            block("Interactive pages", Some(GOES_WHERE_PAGES)).debug_selector(|| "privacy-pages".into()).into_any_element(),
-            block("Claude Code", Some(GOES_WHERE_CLAUDE)).debug_selector(|| "privacy-claude".into()).into_any_element(),
-            block("Copying", Some(GOES_WHERE_COPY)).debug_selector(|| "privacy-copy".into()).into_any_element(),
-            block("Time Machine", Some(GOES_WHERE_TIME_MACHINE)).debug_selector(|| "privacy-time-machine".into()).into_any_element(),
-            block("Backups", Some(&goes_where_backups())).debug_selector(|| "privacy-backups".into()).into_any_element(),
-            ]
-            .into_iter()
-            .map(Some)
-            .collect(),
-            &[("Pictures", 1), ("Speech", 1), ("AI", 1), ("What goes where", if cfg!(feature = "openrouter") { 8 } else { 7 })],
-        ),
+        Section::Privacy => page(vec![
+            Some(row("Load pictures from the web", Some(PICTURES_ABOUT), switch(s, "setting-web-pictures", v.web_pictures, window, cx, Change::WebPictures)).into_any_element()),
+            Some(row("Dictation on this Mac only", Some(DICTATION_ABOUT), switch(s, "setting-dictation-on-device", v.dictation_on_device, window, cx, Change::DictationOnDevice)).into_any_element()),
+            hidden_authors(s, window, cx),
+            Some(row_to(s, "privacy-where", "What goes where", "", Some("What leaves this Mac, what it keeps, and who sees it."), Section::PrivacyWhere, window, cx)),
+        ]),
+        Section::PrivacyWhere => {
+            let said = |id: &'static str, label: &str, text: &str| Some(block(label, Some(text)).debug_selector(move || id.into()).into_any_element());
+            page(vec![
+                said("privacy-ai-undo", "The AI\u{2019}s Undo list", crate::ai_undo_file::PRIVACY_LINE),
+                said("privacy-openrouter", "OpenRouter", GOES_WHERE_OPENROUTER),
+                said("privacy-web", "Web search", GOES_WHERE_WEB),
+                said("privacy-pictures", "Picture searches", GOES_WHERE_PICTURES),
+                said("privacy-youtube", "YouTube", GOES_WHERE_YOUTUBE),
+                said("privacy-pages", "Interactive pages", GOES_WHERE_PAGES),
+                said("privacy-claude", "Claude Code", GOES_WHERE_CLAUDE),
+                said("privacy-copy", "Copying", GOES_WHERE_COPY),
+                said("privacy-time-machine", "Time Machine", GOES_WHERE_TIME_MACHINE),
+                said("privacy-backups", "Backups", &goes_where_backups()),
+            ])
+        }
+        Section::Help => help_page::body(h, window, cx),
         Section::Account => {
             let ai = match v.provider {
                 Provider::Claude => "Claude Code, on this Mac".to_string(),
-                #[cfg(feature = "openrouter")]
-                Provider::OpenRouter => format!("OpenRouter (your own build): {}", crate::settings::openrouter_target().0),
+                Provider::OpenRouter => format!("OpenRouter: {}", crate::settings::openrouter_target().0),
                 Provider::Ollama => {
                     ollama_where(&s.env.host(v))
                 }
                 Provider::Local => format!("{}, on this Mac", crate::local_ai::named(&v.local_host)),
                 Provider::Nobody => "None chosen yet".to_string(),
             };
-            let usage = match &s.usage {
+            // Made where they stand: the search lists rows as they're made.
+            let usage = || match &s.usage {
                 UsageState::Counted(u) => {
                     let line = |id: &'static str, label: &str, value: String| {
-                        row(label, None, note(value)).id(id).debug_selector(move || id.into()).into_any_element()
+                        row_found(label, "Usage", None, note(value)).id(id).debug_selector(move || id.into()).into_any_element()
                     };
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(line("usage-notes", "Notes", u.notes.to_string()))
-                        .child(line("usage-library", "Library", crate::account::fmt_bytes(u.library_bytes)))
-                        .child(line(
-                            "usage-pictures",
-                            "Pictures",
-                            format!("{}, {}", u.pictures, crate::account::fmt_bytes(u.picture_bytes)),
-                        ))
-                        .child(line("usage-study", "Study time this month (all your devices)", crate::study::fmt_duration(u.study_secs)))
-                        .into_any_element()
+                    vec![
+                        line("usage-notes", "Notes", u.notes.to_string()),
+                        line("usage-library", "Library", crate::account::fmt_bytes(u.library_bytes)),
+                        line("usage-pictures", "Pictures", format!("{}, {}", u.pictures, crate::account::fmt_bytes(u.picture_bytes))),
+                    ]
                 }
-                _ => note("…").id("usage-counting").debug_selector(|| "usage-counting".into()).into_any_element(),
+                _ => vec![row("Usage", None, note("\u{2026}").id("usage-counting").debug_selector(|| "usage-counting".into())).into_any_element()],
             };
             let sign_in = div()
                 .id("sign-in")
@@ -2304,26 +2470,22 @@ fn section_body<H: SettingsHost>(h: &H, section: Section, window: &Window, cx: &
                 .text_size(px(crate::design::shape::ui_small()))
                 .when(!ACCOUNTS, |d| d.text_color(color::muted_foreground()).opacity(0.6))
                 .child("Sign in");
-            let rows: Vec<AnyElement> = vec![
-                row(
-                    "Not signed in",
-                    Some("Your notes are stored on this Mac and sync with your own devices over your Wi-Fi."),
-                    div(),
-                )
-                .id("account-status")
-                .debug_selector(|| "account-status".into())
-                .into_any_element(),
+            let ai = || row("AI", None, note(ai)).id("account-ai").debug_selector(|| "account-ai".into()).into_any_element();
+            if let Some(page) = h.account_page(window, cx) {
+                let more = page.more.then(|| group(9, "This Mac", usage().into_iter().chain([ai()]).map(Some)));
+                return page.rows.into_iter().chain(more).collect();
+            }
+            let mut rows = vec![
+                row("Not signed in", Some("Your notes are stored on this Mac and sync with your own devices over your Wi-Fi."), div())
+                    .id("account-status")
+                    .debug_selector(|| "account-status".into())
+                    .into_any_element(),
                 row("Plan", None, note("Local: free")).id("account-plan").debug_selector(|| "account-plan".into()).into_any_element(),
-                block("Usage", None).child(usage).into_any_element(),
-                row("AI", None, note(ai))
-                    .id("account-ai")
-                    .debug_selector(|| "account-ai".into())
-                    .into_any_element(),
-                block("Account", Some(ACCOUNT_LATER))
-                    .child(div().flex().child(sign_in))
-                    .into_any_element(),
             ];
-            regroup(rows.into_iter().map(Some).collect(), &[("Account", 5)])
+            rows.extend(usage());
+            rows.push(ai());
+            rows.push(row("Account", Some(ACCOUNT_LATER), sign_in).into_any_element());
+            page(rows.into_iter().map(Some).collect())
         }
         Section::About => {
             let path = h.library_path();
@@ -2333,21 +2495,19 @@ fn section_body<H: SettingsHost>(h: &H, section: Section, window: &Window, cx: &
                 Backup::Done(p) => Some(note(backup_said(format!("Saved as {p}"))).into_any_element()),
                 Backup::Failed { shown, details } => {
                     let details = details.clone();
+                    let line = error("backup-error", &backup_said(shown.clone()));
+                    #[cfg(test)]
+                    backup_said("Copy Details".into());
                     Some(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
-                            .child(error("backup-error", &backup_said(shown.clone())))
+                            .child(line)
                             .child(
-                                div()
-                                    .id("backup-copy-details")
-                                    .debug_selector(|| "backup-copy-details".into())
-                                    .text_size(px(crate::design::shape::ui_small()))
-                                    .text_color(color::link())
-                                    .cursor_pointer()
-                                    .child(backup_said("Copy Details".into()))
-                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(details.clone()))),
+                                div().flex().child(
+                                    link(s, "backup-copy-details", "Copy Details", window, cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(details.clone()))),
+                                ),
                             )
                             .into_any_element(),
                     )
@@ -2358,37 +2518,41 @@ fn section_body<H: SettingsHost>(h: &H, section: Section, window: &Window, cx: &
                 block(&title, None)
                     .debug_selector(|| "about-update".into())
                     .children(detail.map(note))
-                    .child(div().flex().child(button("download-update", DOWNLOAD, cx, move |_, _, cx| cx.open_url(&url))))
+                    .child(div().flex().child(button(s, "download-update", DOWNLOAD, window, cx, move |_, _, cx| cx.open_url(&url))))
                     .into_any_element()
             });
             // The library first (settings-page-a.md, 2c): where it is, and
             // Back up now, with its words as they were.
+            let path = path.display().to_string();
             let mut library = vec![
-                block("Library", None)
-                    .child(note(path.display().to_string()))
-                    .child(div().flex().child(button("show-library", "Show in Finder", cx, |h, _, cx| h.show_library(cx))))
-                    .into_any_element(),
-                block("Back up now", Some("A copy of the library, next to it, named with today's date and time."))
-                    .child(div().flex().child(button("back-up", "Back up now", cx, |h, _, cx| h.back_up(cx)).debug_selector(|| "back-up-button".into())))
-                    .children(backup)
-                    .into_any_element(),
+                row("Library", Some(&path), button(s, "show-library", "Show in Finder", window, cx, |h, _, cx| h.show_library(cx))).into_any_element(),
+                under(
+                    row(
+                        "Back up now",
+                        Some("Saves your notes, not the pictures, files and recordings in them."),
+                        button(s, "back-up", "Back up now", window, cx, |h, _, cx| h.back_up(cx)).debug_selector(|| "back-up-button".into()),
+                    ),
+                    backup,
+                )
+                .into_any_element(),
             ];
             let mut rows = vec![row("Version", None, note(version_text()).debug_selector(|| "about-version".into())).into_any_element()];
-            let licences = block("Licences", Some(LICENCES_ABOUT)).id("about-licences").debug_selector(|| "about-licences".into());
             let licences = match h.licences_file() {
-                Some(p) => licences.child(div().flex().child(
-                    button("show-licences", "Show Licences", cx, move |h, _, cx| h.open_file(&p, cx)).debug_selector(|| "show-licences".into()),
-                )),
-                None => licences.child(note(LICENCES_MISSING).debug_selector(|| "licences-missing".into())),
+                Some(p) => row("Licences", Some(LICENCES_ABOUT), button(s, "show-licences", "Show Licences", window, cx, move |h, _, cx| h.open_file(&p, cx))),
+                None => under(row("Licences", Some(LICENCES_ABOUT), div()), [note(LICENCES_MISSING).debug_selector(|| "licences-missing".into()).into_any_element()]),
             };
-            rows.push(licences.into_any_element());
+            rows.push(licences.id("about-licences").debug_selector(|| "about-licences".into()).into_any_element());
             // The old vault's files and what didn't come over: the library's
             // too, after Back up now.
             if let Some(folder) = h.old_vault_folder() {
                 library.push(
-                    block("Files from the old vault", Some("The vault's files no note named, as they were, to look at or drag into a note."))
+                    div()
                         .debug_selector(|| "about-old-vault".into())
-                        .child(div().flex().child(button("show-old-vault", "Show in Finder", cx, move |h, _, cx| h.open_file(&folder, cx)).debug_selector(|| "show-old-vault".into())))
+                        .child(row(
+                            "Files from the old vault",
+                            Some("The vault's files no note named, as they were, to look at or drag into a note."),
+                            button(s, "show-old-vault", "Show in Finder", window, cx, move |h, _, cx| h.open_file(&folder, cx)),
+                        ))
                         .into_any_element(),
                 );
             }
@@ -2410,8 +2574,7 @@ fn section_body<H: SettingsHost>(h: &H, section: Section, window: &Window, cx: &
                 );
             }
             rows.splice(1..1, update);
-            let (l, n) = (library.len(), rows.len());
-            regroup(library.into_iter().chain(rows).map(Some).collect(), &[("Library", l), ("Robora", n)])
+            page(library.into_iter().chain(rows).map(Some).collect())
         }
     }
 }
@@ -2420,10 +2583,10 @@ fn section_body<H: SettingsHost>(h: &H, section: Section, window: &Window, cx: &
 pub(crate) const LICENCES_ABOUT: &str = "The licences of the code and icons this app is built with.";
 
 /// A build that isn't a bundle (`cargo run`) has no notices file.
-pub(crate) const LICENCES_MISSING: &str = "In the built app only (scripts/release.sh writes them). THIRD_PARTY.md in the source has the icons and Quiet.md.";
+pub(crate) const LICENCES_MISSING: &str = "This build came without them. The released app has the full list.";
 
 /// The notices file `scripts/release.sh` puts beside the binary `exe`:
-/// `Robora.app/Contents/Resources/Licences.txt`.
+/// `Limaci.app/Contents/Resources/Licences.txt`.
 pub fn bundled_licences(exe: &std::path::Path) -> Option<PathBuf> {
     let p = exe.parent()?.parent()?.join("Resources").join("Licences.txt");
     p.is_file().then_some(p)
@@ -2459,21 +2622,6 @@ pub(crate) fn version_text() -> &'static str {
 #[cfg(test)]
 #[path = "settings_overlay_tests.rs"]
 pub(crate) mod tests;
-
-/// Without the `openrouter` feature (every release): no OpenRouter to
-/// choose, and a saved "openrouter" reads as none chosen (never as one he
-/// didn't pick).
-#[cfg(all(test, not(feature = "openrouter")))]
-mod without_openrouter {
-    #[test]
-    fn there_is_no_openrouter_choice() {
-        let rows = crate::assistants::rows(crate::assistants::Found { claude: true, ollama: true, local: true });
-        assert_eq!(rows.len(), 3);
-        assert!(rows.iter().all(|r| !r.name.contains("OpenRouter")));
-        assert_eq!(crate::settings::provider_from_meta(Some("openrouter")), crate::app::Provider::Nobody);
-        assert_eq!(super::FIELDS.len(), 4);
-    }
-}
 
 /// Tests: Settings' pane's scroll.
 #[cfg(test)]

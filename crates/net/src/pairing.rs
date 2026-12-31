@@ -181,8 +181,68 @@ pub fn token_hash(token: &str) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What a device that pairs again had before, kept in memory until its new
+/// token is first used: a device that doesn't take the pairing (this Mac
+/// has another library, `engine::pair_library`) goes on with the old one.
+pub struct Before {
+    token_hash: String,
+    next: Option<String>,
+    tls_only: bool,
+    at: Instant,
+}
+
+/// After this long with only the old token used, the new one was turned
+/// down: a sync under way while the device paired ended long ago.
+const TURNED_DOWN: Duration = Duration::from_secs(10 * 60);
+
+impl Before {
+    pub fn of(conn: &Connection, device_id: &str) -> rusqlite::Result<Option<Before>> {
+        conn.query_row("SELECT token_hash, next_token_hash, tls_only FROM paired_devices WHERE device_id = ?", [device_id], |r| {
+            Ok(Before { token_hash: r.get(0)?, next: r.get(1)?, tls_only: r.get(2)?, at: Instant::now() })
+        })
+        .optional()
+    }
+
+    /// Paired once more, the pairing between never used.
+    pub fn again(&mut self) {
+        self.at = Instant::now();
+    }
+
+    /// Whether `token` is one of `device_id`'s from before, by the rules of
+    /// `check_token`. `Some(true)`: it's the stored one again now.
+    pub fn check(&mut self, conn: &Connection, device_id: &str, token: &str, tls: bool) -> rusqlite::Result<Option<bool>> {
+        let h = token_hash(token);
+        let new = self.next.as_deref() == Some(h.as_str());
+        if !(new || self.token_hash == h) || (!tls && (self.tls_only || self.next.is_some())) {
+            return Ok(None);
+        }
+        // Paired by link since: nothing of this device's goes in the clear.
+        if !tls && conn.query_row("SELECT tls_only FROM paired_devices WHERE device_id = ?", [device_id], |r| r.get(0)).optional()?.unwrap_or(true) {
+            return Ok(None);
+        }
+        if new {
+            (self.token_hash, self.next, self.tls_only) = (h, None, true);
+        }
+        let now = learning_skills_store::now();
+        if self.at.elapsed() < TURNED_DOWN {
+            let there = conn.execute("UPDATE paired_devices SET last_seen = ? WHERE device_id = ?", params![now, device_id])?;
+            return Ok((there == 1).then_some(false));
+        }
+        let there = conn.execute(
+            "UPDATE paired_devices SET token_hash = ?, next_token_hash = ?, tls_only = ?, last_seen = ? WHERE device_id = ?",
+            params![self.token_hash, self.next, self.tls_only, now, device_id],
+        )?;
+        Ok((there == 1).then_some(true))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_by(&mut self, d: Duration) {
+        self.at -= d;
+    }
+}
+
 /// Record a pairing (again, for a device that paired before: a new token,
-/// the old one stops working). `tls_only` for a pairing by link: that
+/// the old one stops at its first use, `Before`). `tls_only` for a pairing by link: that
 /// device is never served over plain HTTP.
 pub fn add(conn: &Connection, device_id: &str, name: &str, token: &str, tls_only: bool) -> rusqlite::Result<()> {
     // Both statements or neither: a link pairing is never left plain.

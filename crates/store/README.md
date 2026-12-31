@@ -7,6 +7,7 @@ The library's storage in SQLite: notes and blocks, the change log that sync read
 **Main types and functions**
 
 - `open_at(path)`: opens a library and brings its tables up to date. `open_in_memory()` for tests.
+- `format::FORMAT`: the newest file format this build knows. `open_at` refuses a library with a higher one and changes nothing in it.
 - `read_library`, `write_library`, `save_changes_in` (`src/library_io.rs`): a `Library` out of and into the database.
 - `log` (`src/log.rs`): the change log and each note's sync state (`enable_sync`, `emit`).
 - `backup_db` and `backups::auto_backup`: a checked copy of the database.

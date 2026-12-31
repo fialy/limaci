@@ -222,7 +222,7 @@ impl Editor {
     pub(super) fn table_element(&self, i: usize, b: &Block, t: &Table, look: render::Look, cx: &mut Context<Self>) -> AnyElement {
         let id = b.id;
         let (rows, cols) = (t.rows.len(), t.cols());
-        let indent = b.depth as f32 * 20.;
+        let indent = self.list_place(i, b).indent;
         let half = text::body_line() / 4.;
         let tools = !look.read_only;
         let over = self.tables.over.filter(|(t, _)| *t == id).map(|(_, o)| o);
@@ -299,6 +299,7 @@ impl Editor {
                     nowrap: false,
                     fit: true,
                     selection_color: header.then(color::selection_strong),
+                    caret_color: None,
                     id: cell.id,
                     text: cell.text.clone(),
                     spec,

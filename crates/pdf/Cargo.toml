@@ -11,8 +11,10 @@ license.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "=0.6.2"
 objc2 = "0.6"
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSRunLoop", "NSString", "NSURL", "NSURLRequest", "NSDate", "NSRunLoop", "NSDictionary", "NSGeometry", "NSError", "NSObject", "NSLocale", "NSValue"] }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSPrintInfo", "NSPrintOperation", "NSView", "NSWindow", "NSResponder", "NSGraphics", "NSRunningApplication", "objc2-core-foundation"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSRunLoop", "NSString", "NSURL", "NSURLRequest", "NSDate", "NSRunLoop", "NSDictionary", "NSGeometry", "NSError", "NSObject", "NSLocale", "NSValue", "NSData"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSPrintInfo", "NSPrintOperation", "NSPrintPanel", "NSView", "NSWindow", "NSResponder", "NSGraphics", "NSRunningApplication", "objc2-core-foundation"] }
+# macOS's print window for a PDF in memory.
+objc2-pdf-kit = { version = "=0.3.2", default-features = false, features = ["std", "PDFDocument", "objc2-app-kit"] }
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "objc2-app-kit", "WKWebView", "WKWebViewConfiguration", "WKWebpagePreferences", "WKNavigationDelegate", "WKNavigation", "WKNavigationAction", "WKUserContentController", "WKContentRuleList", "WKContentRuleListStore", "WKPreferences", "WKWebsiteDataStore", "objc2-core-foundation"] }
 
 [dev-dependencies]

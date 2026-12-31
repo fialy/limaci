@@ -19,6 +19,6 @@ pub mod tree_nav;
 
 pub use block::{Align, Block, BlockId, BlockKind, Color, Table, TableCell, clean_clip_name, clip_shown, give_new_ids};
 pub use document::Document;
-pub use editor::{Core, PastePlace, Pos, Sel};
+pub use editor::{Clip, Core, PastePlace, Pos, Sel, fence};
 pub use library::{CardState, Library};
 pub use text::{DocId, Inline, Marks, RichText, Run};

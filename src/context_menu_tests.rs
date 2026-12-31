@@ -159,33 +159,11 @@ fn right_clicking_a_chat_row_opens_its_menu(cx: &mut TestAppContext) {
     assert_eq!(ws.read_with(cx, |ws, _| ws.chat_renaming), Some(id), "Rename ran by the keys");
 }
 
-/// A study session's row, by a Control-click: its menu, and Esc closes it.
-#[gpui::test]
-fn a_control_click_on_a_study_session_opens_its_menu(cx: &mut TestAppContext) {
-    let _look = crate::design::theme_tests::hold_look();
-    let _dir = crate::persistence::TestDir::new("ctx-session");
-    let now = crate::persistence::now();
-    let id = crate::persistence::start_session("SYNC TEST session", now - 600).expect("started");
-    crate::persistence::end_session(id, now).expect("ended");
-    let (ws, cx) = open(cx);
-    ws.update(cx, |ws, cx| ws.set_sidebar_tab(crate::sidebar::SidebarTab::Study, cx));
-    cx.run_until_parked();
-    let at = cx.debug_bounds(Box::leak(format!("study-session-{id}").into_boxed_str())).expect("the session's row").center();
-    let folded = ws.read_with(cx, |ws, _| ws.expanded_session);
-    press(cx, at, MouseButton::Left, Modifiers::control());
-    let items = ["session-menu-rename", "session-menu-delete"];
-    assert_eq!(in_order(cx, &items), items.to_vec(), "its menu");
-    assert_eq!(ws.read_with(cx, |ws, _| ws.expanded_session), folded, "the row didn't fold or open");
-    cx.simulate_keystrokes("escape");
-    cx.run_until_parked();
-    assert!(shown(cx, &items).is_empty(), "Esc closed it");
-}
-
-/// Rename edits the name in place everywhere (a note, a chat, a session,
-/// a recording), so none of them has an ellipsis.
+/// Rename edits the name in place everywhere (a note, a chat, a
+/// recording), so none of them has an ellipsis.
 #[test]
 fn rename_in_place_has_no_ellipsis() {
-    for (name, src) in [("sidebar.rs", include_str!("sidebar.rs")), ("study.rs", include_str!("study.rs")), ("editor/clip_menu.rs", include_str!("editor/clip_menu.rs"))] {
+    for (name, src) in [("sidebar.rs", include_str!("sidebar.rs")), ("editor/clip_menu.rs", include_str!("editor/clip_menu.rs"))] {
         assert!(!src.contains("\"Rename\\u{2026}\"") && !src.contains("\"Rename\u{2026}\""), "{name}: Rename with an ellipsis");
         assert!(src.contains("-rename\", \"Rename\")"), "{name}: its Rename row");
     }
@@ -459,6 +437,18 @@ fn right_clicking_a_backlink_offers_open_and_reveal(cx: &mut TestAppContext) {
     assert!(ws.read_with(cx, |ws, _| ws.row_menu.is_none()), "and the menu closed");
     let caret = ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.sel.map(|s| s.caret.block));
     assert_eq!(caret, Some(BlockId(9001)), "at the block that links");
+}
+
+/// The note's ⋯: its hint goes as its menu opens.
+#[gpui::test]
+fn no_hint_shows_over_the_notes_own_menu(cx: &mut TestAppContext) {
+    let _look = crate::design::theme_tests::hold_look();
+    let _dir = crate::persistence::TestDir::new("ctx-more-hint");
+    let (_ws, cx) = open(cx);
+    crate::design::tooltip::tests::opens_without_its_hint(cx, "ed-opts", "opt-delete", |cx| {
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    });
 }
 
 /// The hint the menu row `id` is drawn with.

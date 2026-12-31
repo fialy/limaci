@@ -1,0 +1,7 @@
+# whisper.cpp (crates/speech) builds for any Mac of this kind, not only for
+# the processor of the Mac it's built on.
+[env]
+GGML_NATIVE = "OFF"
+# No sccache or ccache: started by the build, it stays running with the
+# build's output open, and cargo waits for it for ever.
+GGML_CCACHE = "OFF"

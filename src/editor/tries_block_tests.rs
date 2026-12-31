@@ -519,3 +519,26 @@ fn an_ideas_tries_work_as_a_lines(cx: &mut TestAppContext) {
     edit(&ws, cx, |core| assert!(core.rename_clip(BlockId(602), "Line at 0:42, try 1")));
     assert!(cx.debug_bounds(at("audio-another", 602)).is_none() && cx.debug_bounds(at("tries", 602)).is_some());
 }
+
+/// A practice session's tries, made at other places in the video: one
+/// group, which says where the try it shows was made. Renaming it keeps
+/// that, and the session's name is what the field has.
+#[gpui::test]
+fn a_practice_session_is_one_group(cx: &mut TestAppContext) {
+    let _g = guard("tries-session");
+    let (ws, cx) = open(cx);
+    tries(&ws, 2, 0, cx);
+    let name = |ws: &Entity<Workspace>, id: u64, cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks.iter().find(|b| b.id.0 == id).unwrap().text.text.clone());
+    edit(&ws, cx, |core| {
+        core.doc.blocks[1].text = RichText::plain("Practice \u{b7} 0:20 \u{b7} try 1");
+        core.doc.blocks[2].text = RichText::plain("Practice \u{b7} 0:30 \u{b7} try 2");
+        core.touch();
+    });
+    assert!(cx.debug_bounds(at("tries", 601)).is_some() && cx.debug_bounds(at("tries", 602)).is_none());
+    assert!(cx.debug_bounds(at("try-at", 602)).is_some(), "the latest's place");
+    click(at("try", 601), cx);
+    assert!(cx.debug_bounds(at("try-at", 601)).is_some());
+    let done = ws.update(cx, |ws, cx| ws.editor.update(cx, |ed, cx| ed.put_clip_name(BlockId(601), "Rivers", cx)));
+    assert!(done);
+    assert_eq!([name(&ws, 601, cx), name(&ws, 602, cx)], ["Rivers \u{b7} 0:20 \u{b7} try 1", "Rivers \u{b7} 0:30 \u{b7} try 2"]);
+}

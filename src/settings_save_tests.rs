@@ -42,20 +42,34 @@ fn said(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {
 /// it's said, and what's stored (and so in force) is still on.
 #[gpui::test]
 fn web_search_off_that_isnt_stored_stays_shown_on(cx: &mut TestAppContext) {
-    let (_dir, ws, cx) = open("web", Section::AiMayDo, cx);
+    let (_dir, ws, cx) = open("web", Section::Ai, cx);
     crate::persistence::write_meta(crate::web_pages::KEY, "1");
     ws.update_in(cx, |ws, window, cx| {
         crate::settings_overlay::close_settings(ws, window, cx);
-        open_settings(ws, Some(Section::AiMayDo), window, cx);
+        open_settings(ws, Some(Section::Ai), window, cx);
     });
     cx.run_until_parked();
     assert!(ws.read_with(cx, |ws, _| ws.settings.values.web_search), "on to begin with");
     fail_saves_for_test(Some(TestFail::Save(BROKEN.into())));
-    click(cx, "setting-web-search");
+    crate::settings_overlay::tests::pick(cx, "web", "web-off");
     assert!(ws.read_with(cx, |ws, _| ws.settings.values.web_search), "the switch shows what's stored: on");
     assert_eq!(read_meta(crate::web_pages::KEY).as_deref(), Some("1"), "still on where it's read");
     assert_eq!(said(&ws, cx).as_deref(), Some(crate::save_health::SETTING_NOT_SAVED));
     fail_saves_for_test(None);
+}
+
+/// Web search turned on without asking, the write of "without asking"
+/// failing: web search isn't turned on at all.
+#[gpui::test]
+fn web_search_doesnt_come_on_when_not_asking_isnt_stored(cx: &mut TestAppContext) {
+    let (_dir, ws, cx) = open("web-ask", Section::Ai, cx);
+    fail_saves_for_test(Some(TestFail::Save(BROKEN.into())));
+    crate::settings_overlay::tests::pick(cx, "web", "web-on");
+    fail_saves_for_test(None);
+    let v = ws.read_with(cx, |ws, _| ws.settings.values.clone());
+    assert!(!v.web_search && v.web_ask);
+    assert_ne!(read_meta(crate::web_pages::KEY).as_deref(), Some("1"));
+    assert!(said(&ws, cx).is_some());
 }
 
 /// 2. Dictation on this Mac only turned on, the write failing: it shows
@@ -81,11 +95,11 @@ fn dictation_on_this_mac_that_isnt_stored_stays_shown_off(cx: &mut TestAppContex
 /// 3. Trust made stricter, the write failing: the old level shows.
 #[gpui::test]
 fn a_stricter_trust_that_isnt_stored_shows_the_old_one(cx: &mut TestAppContext) {
-    let (_dir, ws, cx) = open("trust", Section::AiMayDo, cx);
+    let (_dir, ws, cx) = open("trust", Section::Ai, cx);
     let before = ws.read_with(cx, |ws, _| ws.settings.values.trust);
     assert_ne!(before, crate::settings::Trust::ReadOnly);
     fail_saves_for_test(Some(TestFail::Save(BROKEN.into())));
-    click(cx, "trust-read-only");
+    crate::settings_overlay::tests::pick(cx, "trust", "trust-read-only");
     assert_eq!(ws.read_with(cx, |ws, _| ws.settings.values.trust), before);
     assert!(said(&ws, cx).is_some());
     fail_saves_for_test(None);
@@ -94,9 +108,9 @@ fn a_stricter_trust_that_isnt_stored_shows_the_old_one(cx: &mut TestAppContext) 
 /// 4. A working write: as today, stored and shown, nothing said.
 #[gpui::test]
 fn a_working_write_is_as_before(cx: &mut TestAppContext) {
-    let (_dir, ws, cx) = open("works", Section::AiMayDo, cx);
+    let (_dir, ws, cx) = open("works", Section::Ai, cx);
     let on = ws.read_with(cx, |ws, _| ws.settings.values.web_search);
-    click(cx, "setting-web-search");
+    crate::settings_overlay::tests::pick(cx, "web", if on { "web-off" } else { "web-ask" });
     assert_eq!(ws.read_with(cx, |ws, _| ws.settings.values.web_search), !on);
     assert_eq!(read_meta(crate::web_pages::KEY).as_deref(), Some(if on { "0" } else { "1" }));
     assert_eq!(said(&ws, cx), None);

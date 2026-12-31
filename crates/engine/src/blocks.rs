@@ -124,12 +124,12 @@ fn joinable(k: &BlockKind) -> bool {
     )
 }
 
-fn not_editable() -> EngineError {
+pub(crate) fn not_editable() -> EngineError {
     EngineError::NotEditable { reason: "Edit this on the Mac".into() }
 }
 
 /// Where block `id` is: indexes from the top level down through children.
-fn find(blocks: &[Block], id: u64) -> Option<Vec<usize>> {
+pub(crate) fn find(blocks: &[Block], id: u64) -> Option<Vec<usize>> {
     for (i, b) in blocks.iter().enumerate() {
         if b.id.0 == id {
             return Some(vec![i]);
@@ -143,7 +143,7 @@ fn find(blocks: &[Block], id: u64) -> Option<Vec<usize>> {
 }
 
 /// The list holding the block at `path`, and its index there.
-fn list_of<'a>(blocks: &'a mut Vec<Block>, path: &[usize]) -> (&'a mut Vec<Block>, usize) {
+pub(crate) fn list_of<'a>(blocks: &'a mut Vec<Block>, path: &[usize]) -> (&'a mut Vec<Block>, usize) {
     let (last, parents) = path.split_last().expect("a path");
     let mut list = blocks;
     for &i in parents {
@@ -236,8 +236,9 @@ fn fresh(mut blocks: Vec<Block>) -> Vec<Block> {
 impl Engine {
     /// Change note `uid`'s blocks with `f`; saved (dirty, `modified_at`,
     /// one recorded change) only if they changed.
-    fn edit_blocks<T>(&self, uid: &str, f: impl FnOnce(&mut State, &mut Vec<Block>) -> Result<T, EngineError>) -> Result<T, EngineError> {
+    pub(crate) fn edit_blocks<T>(&self, uid: &str, f: impl FnOnce(&mut State, &mut Vec<Block>) -> Result<T, EngineError>) -> Result<T, EngineError> {
         self.with(|s| {
+            s.writable()?;
             let id = s.id(uid)?;
             let mut blocks = s.lib.get(id).ok_or(EngineError::NotFound)?.blocks.clone();
             let out = f(s, &mut blocks)?;
@@ -282,7 +283,8 @@ impl Engine {
 
     /// Replace block `block_id` with the blocks `md` reads as. The first
     /// keeps the id, its place and its children; the rest get new ids.
-    /// Empty `md` deletes the block (an only block is emptied instead).
+    /// Empty `md` deletes the block (an only block is emptied instead, and
+    /// one a sync changed since `base`: that version is kept below it).
     /// `base`: the block's Markdown when editing started. If a sync has
     /// changed it since, and `md` differs too, `md` is kept and the other
     /// version goes right below, marked "↳ also edited on <device>: ".
@@ -316,6 +318,15 @@ impl Engine {
             };
             let parsed = from_markdown(&md);
             if parsed.is_empty() {
+                // Emptied here, changed there: theirs stays below, and the
+                // block itself stays, empty.
+                if let Some(theirs) = theirs {
+                    list[i].text = RichText::default();
+                    let twin = also_edited(s, &uid, theirs);
+                    let ids = vec![block_id, twin.id.0];
+                    list.insert(i + 1, twin);
+                    return Ok(ids);
+                }
                 if only {
                     let b = &mut list[i];
                     b.kind = BlockKind::Text;
@@ -335,13 +346,7 @@ impl Engine {
             first.folded = old.folded;
             first.children.extend(old.children.iter().cloned());
             if let Some(theirs) = theirs {
-                let device = s.last_editor.get(&uid).cloned().unwrap_or_else(|| "another device".into());
-                let mut text = RichText::plain(format!("↳ also edited on {device}: "));
-                text.append(&theirs.text);
-                let mut twin = Block::new(BlockId(random_block_id()), theirs.kind.clone());
-                twin.text = text;
-                twin.depth = theirs.depth;
-                new.push(twin);
+                new.push(also_edited(s, &uid, theirs));
             }
             let ids: Vec<u64> = new.iter().map(|b| b.id.0).collect();
             list.splice(i..=i, new);
@@ -508,43 +513,74 @@ impl Engine {
     /// ids; every other block stays as stored. The text is the stored one:
     /// the phone saves its field first (`set_block_runs`).
     pub fn split_block(&self, uid: String, block_id: u64, start: u32, end: u32) -> Result<SplitDone, EngineError> {
-        use crate::block_edit::{byte_at, units};
-        use learning_skills_core::{Core, Document, Pos, Sel};
-        self.edit_blocks(&uid, |_, blocks| {
-            let path = find(blocks, block_id).ok_or(EngineError::NotFound)?;
-            let (list, i) = list_of(blocks, &path);
-            if !runs_editable(&list[i]) {
-                return Err(not_editable());
-            }
-            let id = BlockId(block_id);
-            let text = &list[i].text.text;
-            let at = |u: u32| Pos { block: id, offset: byte_at(text, u) };
-            let mut core = Core::new(Document { blocks: list.clone(), ..Document::default() });
-            core.set_sel(Sel { anchor: at(start), caret: at(end) });
-            core.split();
-            let caret = core.sel.map(|s| s.caret).unwrap_or(Pos { block: id, offset: 0 });
-            // Only the split block and what the split made come from core
-            // (its editor gives table cells ids of its own); the rest as
-            // stored.
-            let before: std::collections::HashMap<BlockId, &Block> = list.iter().map(|b| (b.id, b)).collect();
-            let mut changed = vec![caret.block.0];
-            let after: Vec<Block> = core
-                .doc
-                .blocks
-                .into_iter()
-                .map(|b| match before.get(&b.id) {
-                    Some(old) if b.id != id => (*old).clone(),
-                    old => {
-                        if old.is_none_or(|o| **o != b) && !changed.contains(&b.id.0) {
-                            changed.push(b.id.0);
-                        }
-                        b
+        self.edit_blocks(&uid, |_, blocks| split_one(blocks, block_id, start, end, false))
+    }
+
+    /// The rest of a paste of several lines: a Return in block `block_id`
+    /// over `start..end` (as `split_block`), then `lines`, a Return between
+    /// them, as if typed one by one but one change and one save. The caret
+    /// ends after the last. Two things a paste does otherwise, so none of
+    /// its words go: a code block it opens (```` ``` ````) takes its lines
+    /// as they are, empty ones too, until its closing fence; and a table's
+    /// row stays the text it is. Refused, nothing changes. `changed`: every
+    /// block made or changed, the caret's first.
+    pub fn paste_lines(&self, uid: String, block_id: u64, start: u32, end: u32, lines: Vec<String>) -> Result<SplitDone, EngineError> {
+        crate::capped_markdown_len(lines.iter().map(|l| l.len() + 1).sum())?;
+        self.edit_blocks(&uid, |s, blocks| {
+            let is_code = |blocks: &mut Vec<Block>, id: u64| -> Result<bool, EngineError> {
+                let path = find(blocks, id).ok_or(EngineError::NotFound)?;
+                let (list, i) = list_of(blocks, &path);
+                Ok(matches!(list[i].kind, BlockKind::Code { .. }))
+            };
+            let into_code = is_code(blocks, block_id)?;
+            // The words after the caret, while a pasted code block is open
+            // above them.
+            let mut below = None;
+            // Code before all of a block's words: right above it, with no
+            // empty block from the Return.
+            let first = (start == 0 && end == 0 && !into_code && lines.len() > 1).then(|| learning_skills_core::fence(&lines[0])).flatten();
+            let at_once = first.is_some();
+            let mut done = match first {
+                Some(lang) => {
+                    let (done, words) = open_code(blocks, block_id, 0, lang)?;
+                    below = words;
+                    done
+                }
+                None => split_one(blocks, block_id, start, end, true)?,
+            };
+            let mut changed = std::mem::take(&mut done.changed);
+            for (n, line) in lines.iter().enumerate().skip(usize::from(at_once)) {
+                let last = n + 1 == lines.len();
+                if is_code(blocks, done.caret_block)? {
+                    if !into_code && closes_code(line) {
+                        done = close_code(blocks, done.caret_block, below.take())?;
+                    } else {
+                        let line = if last { line.clone() } else { format!("{line}\n") };
+                        done.caret = insert_code(blocks, done.caret_block, done.caret, &line)?;
                     }
-                })
-                .collect();
-            let caret_units = after.iter().find(|b| b.id == caret.block).map_or(0, |b| units(&b.text.text, caret.offset));
-            *list = after;
-            Ok(SplitDone { caret_block: caret.block.0, caret: caret_units, changed })
+                } else if !last && let Some(lang) = learning_skills_core::fence(line) {
+                    (done, below) = open_code(blocks, done.caret_block, done.caret, lang)?;
+                } else if !last && let Some(lang) = fence_with_more(line) {
+                    // "```rust ignore": a code block's language is one word,
+                    // so the line stays, as text, above its code.
+                    done.caret = type_one(&s.assets, blocks, done.caret_block, done.caret, line)?;
+                    done = split_one(blocks, done.caret_block, done.caret, done.caret, true)?;
+                    changed.append(&mut done.changed);
+                    (done, below) = open_code(blocks, done.caret_block, done.caret, Some(lang))?;
+                } else {
+                    if !line.is_empty() {
+                        done.caret = type_one(&s.assets, blocks, done.caret_block, done.caret, line)?;
+                    }
+                    if !last {
+                        done = split_one(blocks, done.caret_block, done.caret, done.caret, true)?;
+                    }
+                }
+                changed.append(&mut done.changed);
+            }
+            let mut seen = std::collections::HashSet::from([done.caret_block]);
+            changed.retain(|id| seen.insert(*id));
+            changed.insert(0, done.caret_block);
+            Ok(SplitDone { changed, ..done })
         })
     }
 
@@ -564,6 +600,136 @@ impl Engine {
     pub fn move_block(&self, uid: String, block_id: u64, before: Option<u64>) -> Result<(), EngineError> {
         self.edit_blocks(&uid, |_, blocks| move_one(blocks, block_id, before))
     }
+}
+
+/// Return in block `block_id` as `split_block` does. `pasting`: a table's
+/// row isn't made a table (its caret would be in a cell); it stays text,
+/// an empty paragraph after it.
+pub(crate) fn split_one(blocks: &mut Vec<Block>, block_id: u64, start: u32, end: u32, pasting: bool) -> Result<SplitDone, EngineError> {
+    use crate::block_edit::{byte_at, units};
+    use learning_skills_core::{Core, Document, Pos, Sel};
+    let path = find(blocks, block_id).ok_or(EngineError::NotFound)?;
+    let (list, i) = list_of(blocks, &path);
+    if !runs_editable(&list[i]) {
+        return Err(not_editable());
+    }
+    let id = BlockId(block_id);
+    let text = &list[i].text.text;
+    let at = |u: u32| Pos { block: id, offset: byte_at(text, u) };
+    // The block and the one after it: core's split looks no further (a
+    // table made of the last block gets a paragraph below), and a paste of
+    // thousands of lines splits as often.
+    let to = (i + 2).min(list.len());
+    let mut core = Core::new(Document { blocks: list[i..to].to_vec(), ..Document::default() });
+    core.set_sel(Sel { anchor: at(start), caret: at(end) });
+    core.split();
+    let caret = core.sel.map(|s| s.caret).unwrap_or(Pos { block: id, offset: 0 });
+    if pasting && core.doc.blocks.iter().all(|b| b.id != caret.block) {
+        return Ok(paragraph_after(list, i));
+    }
+    let mut after = core.doc.blocks;
+    // The one after stays as stored (core gives a table's cells ids).
+    after.truncate(after.len() - (to - i - 1));
+    let mut changed = vec![caret.block.0];
+    changed.extend(after.iter().filter(|b| b.id != caret.block && (b.id != id || **b != list[i])).map(|b| b.id.0));
+    let caret_units = after.iter().find(|b| b.id == caret.block).map_or(0, |b| units(&b.text.text, caret.offset));
+    list.splice(i..=i, after);
+    Ok(SplitDone { caret_block: caret.block.0, caret: caret_units, changed })
+}
+
+/// A new empty paragraph after block `i` of `list`, the caret in it.
+fn paragraph_after(list: &mut Vec<Block>, i: usize) -> SplitDone {
+    let mut next = Block::new(BlockId(random_block_id()), BlockKind::Text);
+    next.depth = list[i].depth;
+    let id = next.id.0;
+    list.insert(i + 1, next);
+    SplitDone { caret_block: id, caret: 0, changed: vec![id] }
+}
+
+/// A code block's opening fence that says more than its language: the
+/// language.
+fn fence_with_more(line: &str) -> Option<String> {
+    let info = line.strip_prefix("```")?.trim();
+    let (lang, _) = info.split_once(char::is_whitespace)?;
+    (!info.contains('`')).then(|| lang.to_string())
+}
+
+/// The line that ends a pasted code block: backticks alone, three or more,
+/// at most three spaces in (deeper, it's the code's own).
+fn closes_code(line: &str) -> bool {
+    let t = line.trim_start_matches(' ');
+    let ticks = t.trim_end();
+    line.len() - t.len() <= 3 && ticks.len() >= 3 && ticks.bytes().all(|b| b == b'`')
+}
+
+/// A pasted fence in block `block_id`, at its start (a Return is always
+/// just before it): an empty block becomes the code block; one with words
+/// gets it above, and its id is given back. The caret in the code.
+fn open_code(blocks: &mut Vec<Block>, block_id: u64, caret: u32, lang: Option<String>) -> Result<(SplitDone, Option<u64>), EngineError> {
+    let path = find(blocks, block_id).ok_or(EngineError::NotFound)?;
+    let (list, i) = list_of(blocks, &path);
+    if !runs_editable(&list[i]) || caret != 0 {
+        return Err(not_editable());
+    }
+    let kind = BlockKind::Code { lang };
+    if list[i].text.text.is_empty() {
+        list[i].kind = kind;
+        return Ok((SplitDone { caret_block: block_id, caret: 0, changed: vec![block_id] }, None));
+    }
+    let mut code = Block::new(BlockId(random_block_id()), kind);
+    code.depth = list[i].depth;
+    let id = code.id.0;
+    list.insert(i, code);
+    Ok((SplitDone { caret_block: id, caret: 0, changed: vec![id, block_id] }, Some(block_id)))
+}
+
+/// A pasted code block's closing fence: its last line's break goes, and
+/// the caret is before the words below it, or in a paragraph made there.
+fn close_code(blocks: &mut Vec<Block>, block_id: u64, below: Option<u64>) -> Result<SplitDone, EngineError> {
+    let path = find(blocks, block_id).ok_or(EngineError::NotFound)?;
+    let (list, i) = list_of(blocks, &path);
+    let end = list[i].text.text.len();
+    if list[i].text.text.ends_with('\n') {
+        list[i].text.delete(end - 1..end);
+    }
+    Ok(match below {
+        Some(id) => SplitDone { caret_block: id, caret: 0, changed: vec![id] },
+        None => paragraph_after(list, i),
+    })
+}
+
+/// `text` as it is into code block `block_id` at `caret`; the caret after.
+fn insert_code(blocks: &mut Vec<Block>, block_id: u64, caret: u32, text: &str) -> Result<u32, EngineError> {
+    use crate::block_edit::{byte_at, units};
+    let path = find(blocks, block_id).ok_or(EngineError::NotFound)?;
+    let (list, i) = list_of(blocks, &path);
+    let at = byte_at(&list[i].text.text, caret);
+    list[i].text.replace(at..at, &RichText::plain(text));
+    Ok(units(&list[i].text.text, at + text.len()))
+}
+
+/// `text` typed at `caret` in block `block_id`, with the typing rules and
+/// the save's checks (as `BlockEdit`'s `replace`, `after_typing` and save
+/// do it); the caret after it.
+pub(crate) fn type_one(assets: &std::path::Path, blocks: &mut Vec<Block>, block_id: u64, caret: u32, text: &str) -> Result<u32, EngineError> {
+    let path = find(blocks, block_id).ok_or(EngineError::NotFound)?;
+    let (list, i) = list_of(blocks, &path);
+    if !runs_editable(&list[i]) {
+        return Err(not_editable());
+    }
+    let mut edit = crate::BlockEdit::over(String::new(), list[i].clone(), Vec::new(), assets.to_path_buf(), 1);
+    edit.select(caret, caret);
+    edit.replace(caret, caret, text);
+    edit.after_typing();
+    let runs = edit.runs();
+    crate::capped_runs(&runs)?;
+    crate::checked_links(&runs, &list[i].text)?;
+    let ours = without_trailing_spaces(rich_of(&runs));
+    if ours != canonical(&list[i].text) {
+        list[i].text = ours;
+    }
+    list[i].kind = edit.stored_kind();
+    Ok(edit.caret().1)
 }
 
 /// The phone may edit this block as runs: not a picture, table, file, clip
@@ -624,6 +790,12 @@ fn without_trailing_spaces(text: RichText) -> RichText {
         runs.pop();
     }
     rich_of(&runs)
+}
+
+/// `a` and `b` are stored as the same text (however split, and whatever
+/// spaces a save leaves off the end).
+pub(crate) fn same_words(a: &[crate::Run], b: &[crate::Run]) -> bool {
+    without_trailing_spaces(rich_of(a)) == without_trailing_spaces(rich_of(b))
 }
 
 impl Engine {
@@ -696,18 +868,25 @@ impl Engine {
             list[i].text = ours;
             let mut ids = vec![block_id];
             if let Some(theirs) = theirs {
-                let device = s.last_editor.get(&uid).cloned().unwrap_or_else(|| "another device".into());
-                let mut text = RichText::plain(format!("↳ also edited on {device}: "));
-                text.append(&theirs.text);
-                let mut twin = Block::new(BlockId(random_block_id()), theirs.kind.clone());
-                twin.text = text;
-                twin.depth = theirs.depth;
+                let twin = also_edited(s, &uid, theirs);
                 ids.push(twin.id.0);
                 list.insert(i + 1, twin);
             }
             Ok(ids)
         })
     }
+}
+
+/// The other device's version of a block saved over it: a block of its own,
+/// marked with who wrote it.
+fn also_edited(s: &State, uid: &str, theirs: Block) -> Block {
+    let device = s.last_editor.get(uid).cloned().unwrap_or_else(|| "another device".into());
+    let mut text = RichText::plain(format!("↳ also edited on {device}: "));
+    text.append(&theirs.text);
+    let mut twin = Block::new(BlockId(random_block_id()), theirs.kind);
+    twin.text = text;
+    twin.depth = theirs.depth;
+    twin
 }
 
 /// Move block `block_id` as `move_block` does.
@@ -783,7 +962,7 @@ fn set_kind_one(blocks: &mut Vec<Block>, block_id: u64, kind: BlockKindChoice) -
 }
 
 /// Delete block `block_id` as `delete_block` does.
-fn delete_one(blocks: &mut Vec<Block>, block_id: u64) -> Result<(), EngineError> {
+pub(crate) fn delete_one(blocks: &mut Vec<Block>, block_id: u64) -> Result<(), EngineError> {
     let path = find(blocks, block_id).ok_or(EngineError::NotFound)?;
     if blocks.len() == 1 && path.len() == 1 {
         let b = &mut blocks[0];
@@ -808,7 +987,7 @@ pub struct SeenBlock {
 /// What a block is, ids and folding aside: a hash of its normalized form
 /// (children included). Only compared within a few seconds, in one app:
 /// never stored or synced, so its form can change between versions.
-fn fingerprint(b: &Block) -> String {
+pub(crate) fn fingerprint(b: &Block) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{:?}", ids::normalized(std::slice::from_ref(b))).hash(&mut h);
@@ -824,7 +1003,7 @@ fn places(blocks: &[Block], ids: &[u64]) -> Result<Vec<Vec<usize>>, EngineError>
     Ok(ps)
 }
 
-fn block_at<'a>(blocks: &'a [Block], path: &[usize]) -> &'a Block {
+pub(crate) fn block_at<'a>(blocks: &'a [Block], path: &[usize]) -> &'a Block {
     let mut b = &blocks[path[0]];
     for &i in &path[1..] {
         b = &b.children[i];
@@ -860,6 +1039,17 @@ fn in_order(blocks: &[Block], ids: &[u64]) -> Result<Vec<u64>, EngineError> {
     Ok(places(blocks, ids)?.iter().map(|p| block_at(blocks, p).id.0).collect())
 }
 
+/// Copied blocks as Markdown, their list depths relative to the shallowest.
+pub(crate) fn markdown_of(mut picked: Vec<Block>) -> String {
+    let min = picked.iter().map(|b| b.depth).min().unwrap_or(0);
+    for b in &mut picked {
+        b.depth -= min;
+    }
+    clamp_from(&mut picked, 0);
+    let doc = Document { blocks: picked, ..Default::default() };
+    to_markdown(&doc).trim_end_matches('\n').to_string()
+}
+
 // Several blocks at once (the iPhone's block selection). Each call is one
 // write and so one recorded change; blocks are taken in note order,
 // whatever order the ids come in, and each once. Only the blocks named:
@@ -890,7 +1080,7 @@ impl Engine {
     pub fn blocks_markdown(&self, uid: String, ids: Vec<u64>) -> Result<String, EngineError> {
         self.with(|s| {
             let doc = s.lib.get(s.id(&uid)?).ok_or(EngineError::NotFound)?;
-            let mut picked: Vec<Block> = places(&doc.blocks, &ids)?
+            let picked: Vec<Block> = places(&doc.blocks, &ids)?
                 .iter()
                 .map(|p| {
                     let mut b = block_at(&doc.blocks, p).clone();
@@ -898,13 +1088,7 @@ impl Engine {
                     b
                 })
                 .collect();
-            let min = picked.iter().map(|b| b.depth).min().unwrap_or(0);
-            for b in &mut picked {
-                b.depth -= min;
-            }
-            clamp_from(&mut picked, 0);
-            let doc = Document { blocks: picked, ..Default::default() };
-            Ok(to_markdown(&doc).trim_end_matches('\n').to_string())
+            Ok(markdown_of(picked))
         })
     }
 }

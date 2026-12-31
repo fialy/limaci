@@ -42,14 +42,43 @@ pub fn uid_of(id: learning_skills_core::DocId) -> Option<String> {
 /// Brings back the deleted note `uid` and those deleted with it, in one
 /// transaction. The uids brought back, parents first; or the reason, in
 /// plain words.
+#[cfg(test)]
 pub fn restore(uid: &str) -> Result<Vec<String>, String> {
+    restore_all(&[uid.to_string()])
+}
+
+/// `uids` and those deleted with each, in one transaction: all or none.
+/// One of several that isn't in the trash any more is passed over.
+pub fn restore_all(uids: &[String]) -> Result<Vec<String>, String> {
+    bring_back(uids, learning_skills_store::trash::restore)
+}
+
+/// Only `uid`: the notes under it stay deleted.
+pub fn restore_alone(uid: &str) -> Result<Vec<String>, String> {
+    bring_back(&[uid.to_string()], learning_skills_store::trash::restore_alone)
+}
+
+type Restore = fn(&rusqlite::Connection, &str, u64) -> Result<Vec<String>, learning_skills_store::trash::RestoreError>;
+
+fn bring_back(uids: &[String], restore: Restore) -> Result<Vec<String>, String> {
+    use learning_skills_store::trash::RestoreError;
     let mut conn = persistence::open().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     // Put back under a locked note: what the AI read of it is cut, as a
     // move there would.
     let before = crate::ai_lock::before_in(&tx);
     let done = (|| {
-        let back = learning_skills_store::trash::restore(&tx, uid, now_ms()).map_err(|e| e.to_string())?;
+        let (mut back, mut gone) = (Vec::new(), None);
+        for uid in uids {
+            match restore(&tx, uid, now_ms()) {
+                Ok(b) => back.extend(b),
+                Err(e @ RestoreError::NotTrashed) => gone = Some(e),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        if let Some(e) = gone.filter(|_| back.is_empty()) {
+            return Err(e.to_string());
+        }
         crate::ai_lock::cut_if_newly_locked_in(&tx, &before, &back).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(back)
@@ -58,60 +87,24 @@ pub fn restore(uid: &str) -> Result<Vec<String>, String> {
     done
 }
 
+/// Whether the note `uid` is in the library.
+pub fn is_here(conn: &rusqlite::Connection, uid: &str) -> bool {
+    conn.query_row("SELECT 1 FROM cards WHERE uid = ?1", [uid], |_| Ok(())).is_ok()
+}
+
+/// Whether `restore` would bring `uid` back now, still deleted by the
+/// delete `gone` (its clock) and no later one, or it's back already.
+/// (Not with Deleted Notes off: a note deleted then is gone for good.)
+pub fn can_come_back(conn: &rusqlite::Connection, uid: &str, gone: Option<&str>) -> bool {
+    let on = learning_skills_store::read_meta_in(conn, SWITCH).as_deref() != Some("0");
+    on && (is_here(conn, uid) || gone.is_some() && learning_skills_store::trash::deleted_at(conn, uid).ok().flatten().as_deref() == gone && learning_skills_store::trash::restorable(conn, uid, now_ms()).unwrap_or(false))
+}
+
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// One row of Deleted Notes: a note deleted with none of the notes above
-/// it, and how many of those under it went with it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Row {
-    pub uid: String,
-    pub title: String,
-    pub under: usize,
-    pub deleted_ms: u64,
-    /// The deletes this row stands for (itself and those counted under
-    /// it), by uid and delete clock: what "Empty" was shown.
-    pub shown: Vec<(String, String)>,
-}
-
-/// The rows from the store's list (latest first): a note whose parent is
-/// in the list too is counted under that one's row, not shown alone.
-pub fn rows_of(all: &[learning_skills_store::trash::Trashed]) -> Vec<Row> {
-    let by_uid: std::collections::HashMap<&str, &learning_skills_store::trash::Trashed> =
-        all.iter().map(|t| (t.uid.as_str(), t)).collect();
-    // A note's top: the highest note above it that's in the list too.
-    let top = |t: &learning_skills_store::trash::Trashed| -> String {
-        let mut at = t;
-        let mut seen = std::collections::HashSet::new();
-        while let Some(up) = at.parent_uid.as_deref().and_then(|p| by_uid.get(p)) {
-            if !seen.insert(up.uid.as_str()) {
-                break;
-            }
-            at = up;
-        }
-        at.uid.clone()
-    };
-    let mut under: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let mut shown: std::collections::HashMap<String, Vec<(String, String)>> = std::collections::HashMap::new();
-    for t in all {
-        let r = top(t);
-        shown.entry(r.clone()).or_default().push((t.uid.clone(), t.deleted_hlc.clone()));
-        if r != t.uid {
-            *under.entry(r).or_default() += 1;
-        }
-    }
-    all.iter()
-        .filter(|t| top(t) == t.uid)
-        .map(|t| Row {
-            uid: t.uid.clone(),
-            title: t.title.clone(),
-            under: under.get(&t.uid).copied().unwrap_or(0),
-            deleted_ms: t.deleted_ms,
-            shown: shown.remove(&t.uid).unwrap_or_default(),
-        })
-        .collect()
-}
+pub use learning_skills_store::trash::{Row, rows_of};
 
 /// Deleted Notes as it stands now; empty if the library can't be read.
 pub fn rows() -> Vec<Row> {

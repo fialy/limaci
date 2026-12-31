@@ -9,6 +9,8 @@
 //! main thread, then `poll` it from the app's own loop (a timer) until it
 //! says it's done. Its steps: the rule list compiled, the page loaded, the
 //! pages printed into the file.
+//!
+//! `Printing` shows macOS's own print window for such a file's pages.
 
 #[cfg(target_os = "macos")]
 mod mac;

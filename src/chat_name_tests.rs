@@ -343,10 +343,10 @@ fn a_bad_name_keeps_the_title() {
 /// settings, no session kept.
 #[test]
 fn the_call_has_no_tools() {
-    let cmd = command(Path::new("/bin/claude"), "hi", Path::new("/tmp"));
+    let cmd = command(Path::new("/bin/claude"), Path::new("/tmp"));
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
     let after = |k: &str| args.iter().position(|a| a == k).map(|i| args[i + 1].as_str());
-    assert_eq!((after("-p"), after("--tools"), after("--model"), after("--setting-sources")), (Some("hi"), Some(""), Some("haiku"), Some("")));
+    assert_eq!((after("-p"), after("--tools"), after("--model"), after("--setting-sources")), (Some("--model"), Some(""), Some("haiku"), Some("")));
     for flag in ["--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"] {
         assert!(args.iter().any(|a| a == flag), "{flag}");
     }
@@ -368,14 +368,14 @@ fn a_call_that_fails_or_hangs_gives_no_name() {
         c.args(["-c", script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
         c
     };
-    let go = |script: &str| run(sh(script), Duration::from_secs(5), &ChildHandle::default());
+    let go = |script: &str| run(sh(script), "SYNC TEST", Duration::from_secs(5), &ChildHandle::default());
     assert_eq!(go(r#"echo '{"is_error":false,"result":"Scales"}'"#).as_deref(), Some("Scales"));
     assert_eq!(go(r#"echo '{"is_error":true,"result":"Not logged in"}'"#), None);
     assert_eq!(go(r#"echo '{"result":"Scales"}'; exit 1"#), None);
     assert_eq!(go("echo Scales"), None);
     let t = Instant::now();
     let child = ChildHandle::default();
-    assert_eq!(run(sh("exec sleep 30"), Duration::from_millis(200), &child), None);
+    assert_eq!(run(sh("exec sleep 30"), "SYNC TEST", Duration::from_millis(200), &child), None);
     assert!(t.elapsed() < Duration::from_secs(5), "ended at its limit");
 }
 
@@ -389,7 +389,7 @@ fn a_call_cancelled_before_it_starts_never_starts() {
     let _ = std::fs::remove_file(&file);
     let child = ChildHandle::default();
     child.kill();
-    assert_eq!(run(cmd, Duration::from_secs(5), &child), None);
+    assert_eq!(run(cmd, "SYNC TEST", Duration::from_secs(5), &child), None);
     assert!(!file.exists(), "it never ran");
 }
 
@@ -417,7 +417,7 @@ fn ollama_is_asked_only_if_the_model_is_loaded() {
                 }
             }
             let text = String::from_utf8_lossy(&got).into_owned();
-            let body = if text.starts_with("GET /api/ps") { r#"{"models":[{"name":"qwen3:8b"}]}"# } else { r#"{"message":{"content":"Scales"}}"# };
+            let body = if text.starts_with("GET /api/ps") { r#"{"models":[{"name":"qwen3:8b","context_length":16384}]}"# } else { r#"{"message":{"content":"Scales"}}"# };
             log.lock().unwrap().push(text);
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
@@ -432,6 +432,7 @@ fn ollama_is_asked_only_if_the_model_is_loaded() {
     assert_eq!(super::ask_ollama(&host, "qwen3:8b", "SYNC TEST", limit, &ChildHandle::default()).as_deref(), Some("Scales"));
     let chat = seen.lock().unwrap().last().cloned().unwrap();
     assert!(chat.contains("/api/chat") && chat.contains("SYNC TEST") && !chat.contains("\"tools\""));
+    assert!(chat.contains("\"num_ctx\":16384"), "the size it's loaded with, or it would load again: {chat}");
 }
 
 /// The Chats list and the history open too: every place a title shows.

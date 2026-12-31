@@ -41,7 +41,7 @@ fn bindings(cx: &mut TestAppContext) -> Vec<(String, Option<String>, String)> {
 /// and Vim's are a text field's and Vim's own).
 fn covered(typed: &str, context: Option<&str>) -> bool {
     match context {
-        None | Some("Workspace" | "PanelKeys" | "QueryCardList" | "QueryCard > TextField") => true,
+        None | Some("Workspace" | "AgentPanel" | "PanelKeys" | "QueryCardList" | "QueryCard > TextField" | "NewTabPage > TextField" | "NewTabPicked > TextField" | "NewTabPickedVim > TextField") => true,
         Some("Editor" | "EditorVim") => typed.contains("cmd-") || typed.contains("alt-") || typed.contains("f10"),
         _ => false,
     }
@@ -54,11 +54,6 @@ fn nothing_bound_is_missing_from_the_page(cx: &mut TestAppContext) {
     let mut missing = Vec::new();
     for (typed, context, action) in bindings(cx) {
         if !covered(&typed, context.as_deref()) {
-            continue;
-        }
-        // The key that was Back only says where Back went, for one
-        // release (`moved_keys`): not a key to learn.
-        if action == "workspace::BackKeyMoved" {
             continue;
         }
         if !rows.iter().any(|r| r.typed.contains(&typed)) {
@@ -85,7 +80,9 @@ fn every_catalog_command_with_a_key_is_there_once_with_its_keys(cx: &mut TestApp
     assert!(catalog.len() > 30, "{}", catalog.len());
     for (typed, (id, _)) in &catalog {
         let with: Vec<&Row> = rows.iter().filter(|r| r.typed.contains(typed)).collect();
-        assert_eq!(with.len(), 1, "{typed} ({id}) is on one line: {with:?}");
+        // ⌘N: a new note, and in the AI panel a new chat.
+        let lines = if typed == "cmd-n" { 2 } else { 1 };
+        assert_eq!(with.len(), lines, "{typed} ({id}): {with:?}");
     }
     // One line per command: ⌃⇥ and ⌘⇧] together on "Next tab".
     let next: Vec<&Row> = rows.iter().filter(|r| r.name == "Next tab").collect();
@@ -98,7 +95,7 @@ fn every_catalog_command_with_a_key_is_there_once_with_its_keys(cx: &mut TestApp
 #[gpui::test]
 fn every_key_a_table_lists_is_bound(cx: &mut TestAppContext) {
     let _dir = bound(cx, "sc-tables");
-    let tables = [APP_KEYS, crate::editor::SHOWN_KEYS, crate::list_keys::SHOWN_KEYS, crate::app::focus_keys::SHOWN_KEYS];
+    let tables = [APP_KEYS, crate::editor::SHOWN_KEYS, crate::list_keys::SHOWN_KEYS, crate::app::focus_keys::SHOWN_KEYS, crate::app::new_tab::SHOWN_KEYS];
     let all = bindings(cx);
     for s in tables.iter().flat_map(|t| t.iter()) {
         for k in s.keys {
@@ -262,6 +259,8 @@ fn key_of_is_the_first_key_bound_as_drawn(cx: &mut TestAppContext) {
 pub(crate) fn tip_of(cx: &mut VisualTestContext, selector: &'static str) -> (String, Option<String>) {
     // Off it first, so a tooltip already up goes.
     cx.simulate_mouse_move(gpui::point(gpui::px(400.), gpui::px(400.)), None, gpui::Modifiers::none());
+    // (Nor does a press just before count.)
+    cx.executor().advance_clock(tooltip::LATE);
     cx.run_until_parked();
     tooltip::forget_shown();
     let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).center();
@@ -308,8 +307,8 @@ fn a_title_row_tooltip_follows_its_binding(cx: &mut TestAppContext) {
     let shown = key_in(cx, &crate::app::ToggleSubtree);
     assert_eq!(tip_of(cx, "toggle-subtree"), ("Notes under this one".to_string(), shown));
     assert_eq!(tip_of(cx, "toggle-phone"), ("Sync with iPhone".to_string(), None));
-    let shown = key_in(cx, &crate::app::NewDoc);
-    assert_eq!(tip_of(cx, "tab-new-0"), ("New Note".to_string(), shown));
+    let shown = key_in(cx, &crate::app::NewTab);
+    assert_eq!(tip_of(cx, "tab-new-0"), ("New Tab".to_string(), shown));
     let shown = key_in(cx, &crate::app::CloseTab);
     let active = ws.read_with(cx, |ws, _| ws.tabs.active());
     let close: &'static str = Box::leak(format!("tab-close-{active}").into_boxed_str());
@@ -418,6 +417,8 @@ const EDITOR_TODAY: &[(&str, &str, &str)] = &[
     ("cmd-v", "editor::Paste", "Editor"),
     ("cmd-shift-v", "editor::PastePlain", "Editor"),
     ("cmd-f", "editor::Find", "Editor"),
+    ("cmd-g", "editor::FindNext", "Editor"),
+    ("cmd-shift-g", "editor::FindPrevious", "Editor"),
     ("shift-f10", "editor::OpenContextMenu", "Editor"),
     ("cmd-l", "editor::AskAboutSelection", "Editor"),
     ("enter", "editor::Enter", "Editor"),
@@ -432,6 +433,7 @@ const EDITOR_TODAY: &[(&str, &str, &str)] = &[
     ("alt-backspace", "editor::DeleteWordBack", "Editor"),
     ("alt-delete", "editor::DeleteWordForward", "Editor"),
     ("cmd-backspace", "editor::DeleteToLineStart", "Editor"),
+    ("ctrl-k", "editor::DeleteToLineEnd", "Editor"),
     ("tab", "editor::Tab", "Editor"),
     ("shift-tab", "editor::ShiftTab", "Editor"),
     ("left", "editor::MoveLeft", "Editor"),
@@ -474,6 +476,7 @@ const EDITOR_TODAY: &[(&str, &str, &str)] = &[
     ("cmd-alt-1", "editor::TurnH1", "Editor"),
     ("cmd-alt-2", "editor::TurnH2", "Editor"),
     ("cmd-alt-3", "editor::TurnH3", "Editor"),
+    ("cmd-alt-4", "editor::TurnTodo", "Editor"),
     ("cmd-shift-7", "editor::TurnNumbered", "Editor"),
     ("cmd-&", "editor::TurnNumbered", "Editor"),
     ("cmd-shift-8", "editor::TurnBullet", "Editor"),
@@ -489,6 +492,8 @@ const EDITOR_TODAY: &[(&str, &str, &str)] = &[
     ("cmd-v", "editor::Paste", "EditorVim"),
     ("cmd-shift-v", "editor::PastePlain", "EditorVim"),
     ("cmd-f", "editor::Find", "EditorVim"),
+    ("cmd-g", "editor::FindNext", "EditorVim"),
+    ("cmd-shift-g", "editor::FindPrevious", "EditorVim"),
     ("cmd-l", "editor::AskAboutSelection", "EditorVim"),
     ("shift-f10", "editor::OpenContextMenu", "EditorVim"),
     ("cmd-enter", "editor::ToggleTodo", "EditorVim"),
@@ -504,6 +509,7 @@ const EDITOR_TODAY: &[(&str, &str, &str)] = &[
     ("cmd-alt-1", "editor::TurnH1", "EditorVim"),
     ("cmd-alt-2", "editor::TurnH2", "EditorVim"),
     ("cmd-alt-3", "editor::TurnH3", "EditorVim"),
+    ("cmd-alt-4", "editor::TurnTodo", "EditorVim"),
     ("cmd-shift-7", "editor::TurnNumbered", "EditorVim"),
     ("cmd-&", "editor::TurnNumbered", "EditorVim"),
     ("cmd-shift-8", "editor::TurnBullet", "EditorVim"),
@@ -531,7 +537,7 @@ fn the_editors_table_binds_exactly_todays_keys_in_their_order(cx: &mut TestAppCo
     // Both contexts are in it, the note's first.
     let vim = EDITOR_TODAY.iter().position(|(_, _, c)| *c == crate::editor::vim::CONTEXT).expect("Vim's context");
     assert!(EDITOR_TODAY[..vim].iter().all(|(_, _, c)| *c == "Editor") && EDITOR_TODAY[vim..].iter().all(|(_, _, c)| *c == crate::editor::vim::CONTEXT));
-    assert_eq!((vim, EDITOR_TODAY.len() - vim), (71, 30));
+    assert_eq!((vim, EDITOR_TODAY.len() - vim), (75, 33));
 }
 
 /// The editor's lines on the Shortcuts page today, in the page's order:
@@ -545,6 +551,8 @@ const EDITOR_PAGE_TODAY: &[(&str, &[&str], &str)] = &[
     ("Paste as plain text", &["cmd-shift-v"], "editor::PastePlain"),
     ("Select all", &["cmd-a"], "editor::SelectAll"),
     ("Find in the note", &["cmd-f"], "editor::Find"),
+    ("Find the next one", &["cmd-g"], "editor::FindNext"),
+    ("Find the previous one", &["cmd-shift-g"], "editor::FindPrevious"),
     ("Ask About Selection", &["cmd-l"], "editor::AskAboutSelection"),
     ("The right-click menu", &["shift-f10"], "editor::OpenContextMenu"),
     ("Bold", &["cmd-b"], "editor::Bold"),
@@ -558,6 +566,7 @@ const EDITOR_PAGE_TODAY: &[(&str, &[&str], &str)] = &[
     ("Turn into heading 3", &["cmd-alt-3"], "editor::TurnH3"),
     ("Turn into a numbered list", &["cmd-shift-7", "cmd-&"], "editor::TurnNumbered"),
     ("Turn into a bullet list", &["cmd-shift-8", "cmd-*"], "editor::TurnBullet"),
+    ("Turn into a to-do", &["cmd-alt-4"], "editor::TurnTodo"),
     ("Tick or untick a to-do", &["cmd-enter"], "editor::ToggleTodo"),
     ("Move the block up", &["alt-up"], "editor::MoveBlockUp"),
     ("Move the block down", &["alt-down"], "editor::MoveBlockDown"),
@@ -576,6 +585,7 @@ const EDITOR_PAGE_TODAY: &[(&str, &[&str], &str)] = &[
     ("Delete a word back", &["alt-backspace"], "editor::DeleteWordBack"),
     ("Delete a word forward", &["alt-delete"], "editor::DeleteWordForward"),
     ("Delete to the line's start", &["cmd-backspace"], "editor::DeleteToLineStart"),
+    ("Delete to the line's end", &["ctrl-k"], "editor::DeleteToLineEnd"),
 ];
 
 #[test]

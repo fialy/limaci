@@ -7,7 +7,8 @@
 //! What a pack never holds: the author's slugs, block ids or file paths.
 //! Notes have pack-local keys (`p1`, `p2`, …); a link inside the pack is
 //! `[[p7]]`; a link out of it is plain text; a picture is named by its
-//! content's hash.
+//! content's hash, and is always in the pack: one from the web is only a
+//! link to it.
 
 mod build;
 mod import;
@@ -15,13 +16,16 @@ mod link;
 mod rewrite;
 mod scan;
 
-pub use build::{Built, LeftOut, build};
+pub use build::{Built, HIDDEN_LINK, Hidden, LeftOut, build, build_hiding, shown_title_hiding};
 pub use import::{Imported, import};
-pub use link::{APP_SCHEME, is_pack_id, pack_from_link, pack_link};
+pub use link::{APP_SCHEME, is_author_id, is_pack_id, pack_from_link, pack_link};
+pub use rewrite::{is_web, picture_as_words};
 pub use scan::{Finding, FindingKind, scan};
 
+use learning_skills_core::{Block, BlockKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::{Read, Write};
 
 /// The format this code writes and reads.
@@ -37,6 +41,9 @@ pub const MAX_PICTURES: usize = 1000;
 /// the pack is read, one at a time, so a pack can't hold it for long.
 pub const MAX_SVGS: usize = 200;
 pub const MAX_TITLE: usize = 300;
+/// How long reading a pack's notes may take: a real one takes well under
+/// a second, one made to be slow must not hold up the server.
+const READ_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 pub const MAX_DESCRIPTION: usize = 500;
 pub const MAX_TAGS: usize = 5;
 pub const MAX_TAG: usize = 40;
@@ -430,6 +437,27 @@ impl Pack {
         }
         if self.hash() != self.manifest.sha256 {
             return Err(invalid("its hash doesn't match: it was changed or cut short"));
+        }
+        self.check_shown_pictures()
+    }
+
+    /// Every picture its notes show is one it lists. Any other would be
+    /// loaded from somewhere else when the note is opened, and whoever runs
+    /// that place would see who opened it. The notes are read as an import
+    /// reads them, so however a picture is written, it's found here if it
+    /// would be shown there.
+    fn check_shown_pictures(&self) -> Result<(), PackError> {
+        fn all_listed(blocks: &[Block], listed: &HashSet<String>) -> bool {
+            blocks.iter().all(|b| !matches!(&b.kind, BlockKind::Image { src, .. } if !listed.contains(src)) && all_listed(&b.children, listed))
+        }
+        let listed: HashSet<String> = self.manifest.pictures.iter().map(|p| format!("pictures/{}", p.file)).collect();
+        let until = std::time::Instant::now() + READ_TIME;
+        for (n, md) in self.manifest.notes.iter().zip(&self.notes) {
+            let blocks = learning_skills_core::format::markdown::from_markdown_within(md, until)
+                .ok_or_else(|| invalid(format!("note {:?} takes too long to read, or is nested too deep", n.key)))?;
+            if !all_listed(&blocks, &listed) {
+                return Err(invalid(format!("note {:?} shows a picture that isn't in the pack", n.key)));
+            }
         }
         Ok(())
     }

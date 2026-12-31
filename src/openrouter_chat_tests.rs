@@ -73,8 +73,14 @@ fn lock(id: DocId) {
     crate::persistence::with_conn(|c| _ = crate::ai_lock_ui::set_in(c, &[id], true).unwrap());
 }
 
-/// A turn: its step, its answer, the cost line under it (drawn), and the
-/// AI's change undone as Ollama's are.
+/// The cost shown for the last question, and for the chat.
+fn used(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> (String, String) {
+    let [_, _, [_, last, all]] = ws.read_with(cx, |ws, cx| crate::chat_usage::rows(&ws.chat.read(cx).usage));
+    (last, all)
+}
+
+/// A turn: its step, its answer, what it used behind the quiet button and
+/// not under the answer, and the AI's change undone as Ollama's are.
 #[gpui::test]
 fn a_turn_shows_its_step_its_answer_and_what_it_cost(cx: &mut TestAppContext) {
     let _g = guard("turn");
@@ -99,14 +105,22 @@ fn a_turn_shows_its_step_its_answer_and_what_it_cost(cx: &mut TestAppContext) {
         tx.send_blocking(e).unwrap();
     }
     cx.run_until_parked();
-    let (log, costs, steps) = ws.read_with(cx, |ws, cx| {
+    let (log, notes, steps) = ws.read_with(cx, |ws, cx| {
         let c = ws.chat.read(cx);
-        (c.agent_log.clone(), c.line_costs.clone(), c.steps.len())
+        (c.agent_log.clone(), c.line_notes.clone(), c.steps.len())
     });
     let i = log.iter().rposition(|l| matches!(l, Line::Assistant(t) if t == "Made it.")).expect("the answer");
-    assert_eq!(costs.get(&i).map(String::as_str), Some("DeepSeek V4.1 Flash 1214 \u{b7} $0.0012 \u{b7} 30 out"));
+    assert!(notes.is_empty() && i > 0, "nothing is under the answer");
     assert!(steps >= 1, "its step is shown");
-    assert!(cx.debug_bounds(Box::leak(format!("agent-cost-{i}").into_boxed_str())).is_some(), "the cost line is drawn");
+    assert_eq!(used(&ws, cx), ("$0.0012".into(), "$0.0012".into()));
+    let b = cx.debug_bounds("ai-usage").expect("the quiet button");
+    assert!(cx.debug_bounds("ai-usage-card").is_none());
+    cx.simulate_click(b.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai-usage-card").is_some(), "a click shows the numbers");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ai-usage-card").is_none(), "Esc closes it");
     let made = |ws: &Entity<Workspace>, cx: &mut VisualTestContext| ws.read_with(cx, |ws, cx| ws.lib(cx).roots().iter().any(|&r| ws.lib(cx).get(r).unwrap().title.text == "SYNC TEST made by OpenRouter"));
     assert!(made(&ws, cx));
     ws.update(cx, |ws, cx| ws.undo_ai_action(cx)).expect("undone");
@@ -114,14 +128,30 @@ fn a_turn_shows_its_step_its_answer_and_what_it_cost(cx: &mut TestAppContext) {
     assert!(!made(&ws, cx), "Undo takes it away");
 }
 
-/// No cost reported: the tokens, said so.
+/// No cost reported, or stopped before it came: said so, never a guess;
+/// and each chat has its own.
 #[gpui::test]
-fn without_a_cost_the_line_shows_the_tokens(cx: &mut TestAppContext) {
+fn without_a_cost_it_says_so(cx: &mut TestAppContext) {
     let _g = guard("tokens");
     let (ws, _, _, cx) = open(cx);
+    assert!(cx.debug_bounds("ai-usage").is_none(), "nothing to show yet");
+    send(&ws, "Hi", answer("Hello.", Some(0.0007)), cx);
     send(&ws, "Hi", answer("Hello.", None), cx);
-    let costs: Vec<String> = ws.read_with(cx, |ws, cx| ws.chat.read(cx).line_costs.values().cloned().collect());
-    assert_eq!(costs, ["DeepSeek V4.1 Flash 1214 \u{b7} 120 tokens in, 30 out (no cost reported)"]);
+    assert_eq!(used(&ws, cx), ("Not known".into(), "$0.0007 or more".into()));
+    let (chat, before) = ws.read_with(cx, |ws, cx| (ws.chat.read(cx).current_chat, ws.chat.read(cx).usage.clone()));
+    assert!(chat.is_some());
+    let (_tx, rx) = async_channel::unbounded();
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.show_chat(None, Vec::new(), None)));
+    assert_eq!(used(&ws, cx), ("\u{2013}".into(), "Free".into()), "a new chat used nothing");
+    ws.update_in(cx, |ws, window, cx| {
+        ws.chat.update(cx, |c, _| c.fake_openrouter.push_back(rx));
+        ws.set_agent_text("Stop this.", cx);
+        ws.send_agent_message(window, cx);
+    });
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, cx| c.stop(cx)));
+    assert_eq!(used(&ws, cx), ("\u{2013}".into(), "Not known".into()));
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| c.show_chat(chat, Vec::new(), None)));
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).usage.clone()), before);
 }
 
 /// The open note locked: its body isn't sent, only that it's locked.
@@ -223,10 +253,12 @@ fn switching_to_openrouter_says_where_the_chat_goes(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_key_is_in_nothing_written(cx: &mut TestAppContext) {
     const KEY: &str = "sk-or-v1-0000madeup9999writtencheck4F2A";
-    let _one = crate::openrouter::tests::ONE_KEY.lock().unwrap_or_else(|e| e.into_inner());
+    let key = crate::openrouter::tests::fresh(None);
     let g = guard("written");
     let (ws, _, _, cx) = open(cx);
     crate::openrouter::set_key(KEY).unwrap();
+    crate::openrouter::settle_key();
+    assert_eq!(key.entry.0.kept().as_deref(), Some(KEY), "only in the Keychain (a stand-in)");
     ws.update(cx, |ws, cx| ws.check_helper(cx));
     send(&ws, "Hi", answer("Hello.", Some(0.0001)), cx);
     ws.update(cx, |ws, cx| ws.chat.update(cx, |c, cx| c.save_current_chat(cx)));
@@ -248,22 +280,60 @@ fn the_key_is_in_nothing_written(cx: &mut TestAppContext) {
     drop(g);
 }
 
-/// A turn with no reply says why in the chat, and its cost never moves
-/// under the reply before it.
+/// The panel with another assistant never asks the Keychain, whose
+/// question would be a surprise; choosing OpenRouter reads the key.
 #[gpui::test]
-fn a_turn_without_a_reply_says_so_and_keeps_the_last_cost(cx: &mut TestAppContext) {
+fn only_with_openrouter_chosen_is_the_saved_key_read(cx: &mut TestAppContext) {
+    let key = crate::openrouter::tests::fresh(Some("sk-or-v1-0000madeupsaved"));
+    let _g = guard("keychain-asked");
+    crate::persistence::write_meta(crate::settings::AI_OLLAMA_HOST_KEY, "http://127.0.0.1:9");
+    let (ws, _, _, cx) = open(cx);
+    key.entry.0.asked();
+    crate::openrouter::as_at_start();
+    for other in [Provider::Claude, Provider::Ollama, Provider::Local, Provider::Nobody] {
+        ws.update(cx, |ws, cx| {
+            ws.chat.update(cx, |c, _| c.provider = other);
+            ws.check_helper(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+    assert_eq!(key.entry.0.asked(), Vec::<&str>::new());
+    ws.update(cx, |ws, cx| {
+        ws.chat.update(cx, |c, _| c.provider = Provider::OpenRouter);
+        ws.check_helper(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(key.entry.0.asked(), ["read"]);
+    let helper = |cx: &mut VisualTestContext| ws.read_with(cx, |ws, _| ws.helper.1.clone());
+    assert_eq!(helper(cx), crate::helper_check::Helper::Ready);
+    // The Keychain says no: the panel says that, not "no key", and Check
+    // Again asks once more.
+    crate::openrouter::as_at_start();
+    key.entry.0.refuse(Some("the Keychain is locked"));
+    ws.update(cx, |ws, cx| ws.check_helper(cx));
+    cx.run_until_parked();
+    assert_eq!(helper(cx), crate::helper_check::Helper::OpenRouterKeyRefused);
+    key.entry.0.refuse(None);
+    let b = cx.debug_bounds("agent-check-again").expect("Check Again");
+    cx.simulate_click(b.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(helper(cx), crate::helper_check::Helper::Ready);
+}
+
+/// A turn with no reply says why in the chat, and what it cost counts too.
+#[gpui::test]
+fn a_turn_without_a_reply_says_so_and_counts(cx: &mut TestAppContext) {
     let _g = guard("no-reply");
     let (ws, _, _, cx) = open(cx);
     send(&ws, "first", answer("One.", Some(0.0012)), cx);
-    let before = ws.read_with(cx, |ws, cx| ws.chat.read(cx).line_costs.clone());
-    assert_eq!(before.len(), 1);
     let said = "DeepSeek V4.1 Flash 1214 ended without an answer. So far: $0.0030.";
     send(&ws, "second", vec![Event::ToolCall("read_note".into(), json!({ "id_or_slug": "1" })), Event::Error(said.into()), Event::Done(Spent { model: "DeepSeek V4.1 Flash 1214".into(), cost: Some(0.003), tokens_in: 9, tokens_out: 9, ..Default::default() })], cx);
     ws.read_with(cx, |ws, cx| {
         let c = ws.chat.read(cx);
-        assert_eq!(c.line_costs, before, "the first reply's cost stays its own");
         assert!(c.agent_log.iter().any(|l| matches!(l, Line::Error(e) if e == said)));
     });
+    assert_eq!(used(&ws, cx), ("$0.0030".into(), "$0.0042".into()));
 }
 
 /// A step that was done before the turn ran out of room isn't shown as
@@ -280,6 +350,29 @@ fn a_step_done_before_an_error_is_not_failed(cx: &mut TestAppContext) {
         let read = c.agent_log.iter().rposition(|l| crate::live_steps::tool_of(l) == Some("read_note")).expect("the read's line");
         assert!(!c.steps.get(&read).is_some_and(|s| s.failed), "the read was done");
     });
+}
+
+/// While it only thinks, the line says so, also after a note was read.
+#[gpui::test]
+fn the_line_says_thinking_while_it_thinks(cx: &mut TestAppContext) {
+    let _g = guard("thinking-line");
+    let (ws, _, other, cx) = open(cx);
+    let (tx, rx) = async_channel::unbounded();
+    ws.update_in(cx, |ws, window, cx| {
+        ws.chat.update(cx, |c, _| c.fake_openrouter.push_back(rx));
+        ws.set_agent_text("think about it", cx);
+        ws.send_agent_message(window, cx);
+    });
+    tx.send_blocking(Event::ToolCall("read_note".into(), json!({ "id_or_slug": other.0.to_string() }))).unwrap();
+    cx.run_until_parked();
+    tx.send_blocking(Event::Thinking).unwrap();
+    cx.run_until_parked();
+    ws.read_with(cx, |ws, cx| assert_eq!(ws.chat.read(cx).activity, crate::chat::Activity::Thinking));
+    for e in answer("Done.", Some(0.001)) {
+        tx.send_blocking(e).unwrap();
+    }
+    cx.run_until_parked();
+    ws.read_with(cx, |ws, cx| assert!(!ws.chat.read(cx).busy()));
 }
 
 /// A tool that really fails gets its ✕; the one before it stays done.
@@ -369,4 +462,35 @@ fn streamed_pieces_grow_one_reply(cx: &mut TestAppContext) {
     );
     let said: Vec<String> = ws.read_with(cx, |ws, cx| ws.chat.read(cx).agent_log.iter().filter_map(|l| if let Line::Assistant(t) = l { Some(t.clone()) } else { None }).collect());
     assert_eq!(said, ["Hello there.", "Looking.", "Found two."]);
+}
+
+/// What he had selected for an earlier message is told again, as its chat
+/// is; the saved line hasn't it.
+#[gpui::test]
+fn a_later_question_has_the_words_he_had_selected(cx: &mut TestAppContext) {
+    let _g = crate::persistence::held_test_dir("or-selection");
+    let (ws, _, other, cx) = open(cx);
+    let uid = ws.read_with(cx, |ws, cx| ws.lib(cx).slug(other).unwrap().to_string());
+    ws.update(cx, |ws, _| ws.asking_about.push(crate::ask_about::About { uid, title: "SYNC TEST other".into(), part: Some("the chosen words".into()), links: None }));
+    send(&ws, "Why?", answer("ok", None), cx);
+    let sent = send(&ws, "And then?", answer("ok", None), cx);
+    let first = sent.iter().find(|m| m["role"] == "user").unwrap()["content"].as_str().unwrap();
+    assert!(first.starts_with("About: SYNC TEST other (selection)\nWhy?") && first.contains("the chosen words"), "{first}");
+}
+
+/// A selection as long as there's room for, and a turn that changed a note:
+/// what the AI did is told too, and his question isn't left out for it.
+#[gpui::test]
+fn a_long_selection_leaves_room_for_what_the_turn_did(cx: &mut TestAppContext) {
+    let _g = guard("selection-long");
+    let (ws, _, other, cx) = open(cx);
+    let uid = ws.read_with(cx, |ws, cx| ws.lib(cx).slug(other).unwrap().to_string());
+    let part = "chosen words ".repeat(crate::agent_panel::HISTORY_BUDGET / 10);
+    ws.update(cx, |ws, _| ws.asking_about.push(crate::ask_about::About { uid, title: "SYNC TEST other".into(), part: Some(part), links: None }));
+    send(&ws, "Why?", answer("ok", None), cx);
+    ws.update(cx, |ws, cx| ws.chat.update(cx, |c, _| _ = c.turn_notes.insert(0, "I changed a note.".into())));
+    let sent = send(&ws, "And then?", answer("ok", None), cx);
+    let first = sent[1]["content"].as_str().unwrap();
+    assert!(first.starts_with("About: SYNC TEST other (selection)\nWhy?") && first.contains("chosen words"), "{}", first.chars().take(200).collect::<String>());
+    assert!(body_of(&sent).contains("I changed a note."));
 }

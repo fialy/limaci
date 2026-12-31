@@ -250,9 +250,9 @@ fn a_locked_link_in_a_cell_a_callout_or_typed_out_is_hidden_and_written_back_who
 
 
 /// Typed out, a link to a locked note goes whatever it names it by (its
-/// slug with an alias, its title), under the note's one number; a typed
-/// title of a note that isn't locked stays as typed, and one of no note
-/// reads as a locked one, under its own number.
+/// slug with an alias, its title), each target under its own number, so
+/// nothing says the two are one note; a typed title of a note that isn't
+/// locked stays as typed, and one of no note reads as a locked one.
 #[test]
 fn typed_links_go_by_the_note_they_name_and_others_stay() {
     use crate::{Block, BlockId, BlockKind, RichText};
@@ -271,9 +271,9 @@ fn typed_links_go_by_the_note_they_name_and_others_stay() {
     for gone in [SECRET, "the fish", "in a cell", s.as_str()] {
         assert!(!out.contains(gone), "{gone}: {out}");
     }
-    assert!(out.contains("[[link not shown 1]] and [[link not shown 1-2]] and"), "one note, one number: {out}");
-    assert!(out.contains("[[link not shown 1-3]]"), "{out}");
-    assert!(out.contains(r"\[\[Piano]] and [[link not shown 2]]"), "an open note's stays, no note's isn't shown: {out}");
+    assert!(out.contains("[[link not shown 1]] and [[link not shown 2]] and"), "its slug and its title aren't said to be one: {out}");
+    assert!(out.contains("[[link not shown 1-2]]"), "{out}");
+    assert!(out.contains(r"\[\[Piano]] and [[link not shown 3]]"), "an open note's stays, no note's isn't shown: {out}");
     assert!(!out.contains("locked note 2"), "{out}");
     let back = from_markdown(&map.restore(&out).unwrap());
     assert_eq!(back.iter().map(|b| b.text.clone()).collect::<Vec<_>>(), doc.blocks.iter().map(|b| b.text.clone()).collect::<Vec<_>>());
@@ -297,6 +297,72 @@ fn read(lib: &Library, a: &AiAccess, md: &str) -> (String, LockedLinks) {
     let mut map = LockedLinks::default();
     let out = ai_read(lib, a, &doc, &mut map);
     (out, map)
+}
+
+/// Everything the AI reads of a note is the same, numbers too, with a
+/// locked note there and with it removed: its title is a visible note's
+/// (whatever the case), a file's name, or no other's, and its old slug a
+/// visible note's title.
+#[test]
+fn a_locked_note_there_or_removed_reads_the_same() {
+    let make = || {
+        let mut lib = Library::new();
+        lib.add_for_tests("Plan", None);
+        lib.add_for_tests("1a2", None);
+        // Made last, where a title is looked up first.
+        let locked: Vec<DocId> = [("PLAN", "1a2"), ("Secret", "s1"), ("scan.png", "s2")].iter().map(|(t, s)| lib.add_with_slug(*t, None, *s).unwrap()).collect();
+        let under = lib.add_with_slug("Plan", Some(locked[1]), "s3").unwrap();
+        (lib, [locked, vec![under]].concat())
+    };
+    let (with, locked) = make();
+    let (mut without, _) = make();
+    locked.iter().for_each(|&id| without.remove(id));
+    let a = access(&locked, &[], Trust::EditsAllowed);
+    let md = "[[Plan]] [[plan|words]] [[ PLAN #Part]] [[1a2]] [[s1]] [[Secret]] [[secret|it]] [[s1|it]] [[s3]] [[scan.png]] [[s2]] [[None]]";
+    let (one, map) = read(&with, &a, md);
+    assert_eq!(one, read(&without, &a, md).0);
+    for shown in ["words", "[[1a2", "[[scan.png"] {
+        assert!(one.contains(shown), "{shown}: {one}");
+    }
+    for gone in ["Secret", "s1", "s2", "s3", "None"] {
+        assert!(!one.contains(gone), "{gone}: {one}");
+    }
+    assert_eq!(from_markdown(&map.restore(&one).unwrap())[0].text, from_markdown(md)[0].text, "written back as it was");
+    for t in [RichText::plain(md), from_markdown(md).remove(0).text] {
+        assert_eq!(a.plain_text(&with, &t), a.plain_text(&without, &t));
+        let (from, to) = (3, t.text.len() - 4);
+        assert_eq!(a.plain_text_in(&with, &t, from..to), a.plain_text_in(&without, &t, from..to));
+    }
+    // The app's own reading of the link is as it was: any note counts.
+    assert_eq!(links::resolve(&with, "secret"), Some(locked[1]));
+}
+
+/// With nothing locked, the AI's lookup answers as the app's own does
+/// (`links::resolve`), whatever the target: the two mustn't drift.
+#[test]
+fn with_nothing_locked_a_target_means_what_it_does_in_the_app() {
+    let mut lib = Library::new();
+    let a = lib.create_note("Biology", None).unwrap();
+    let b = lib.create_note("Chemistry", None).unwrap();
+    let cells = lib.create_note("Cells", Some(a)).unwrap();
+    lib.create_note("cells", Some(b)).unwrap();
+    lib.create_note("CELLS", Some(cells)).unwrap();
+    lib.create_note("Biology", Some(b)).unwrap();
+    let slug = lib.slug(cells).unwrap().to_string();
+    lib.create_note(&slug, Some(a)).unwrap();
+    lib.create_note("", None).unwrap();
+    lib.create_note("  Spaced  ", Some(b)).unwrap();
+    let open = access(&[], &[], Trust::EditsAllowed);
+    let mut targets: Vec<String> = ["", "  ", "untitled", "Untitled", "nothing", "Spaced", "  spaced  "].map(String::from).to_vec();
+    let mut stack: Vec<DocId> = lib.roots().to_vec();
+    while let Some(id) = stack.pop() {
+        stack.extend(lib.children(id).iter().copied());
+        let t = links::shown_title(&lib.get(id).unwrap().title.text);
+        targets.extend([t.to_uppercase(), format!(" {t} "), t, lib.slug(id).unwrap().to_string()]);
+    }
+    for t in &targets {
+        assert_eq!(open.visible_target(&lib, t), links::resolve(&lib, t), "{t:?}");
+    }
 }
 
 /// The two read back alike, with each its own number: link marks, typed
@@ -357,4 +423,195 @@ fn placeholders_become_plain_words() {
         "see a link not shown, a link not shown and [[other]]"
     );
     assert_eq!(placeholders_as_words("no links"), "no links");
+}
+
+// ---- A link not shown never comes back as words ----
+
+/// A visible note with a link to the locked "Zebrafish diary" (slug
+/// "s1"): picked (a link mark) and typed out.
+fn planted() -> (Library, AiAccess, crate::Document) {
+    use crate::{Block, BlockId, BlockKind};
+    let mut lib = Library::new();
+    lib.add_for_tests("Open", None);
+    let secret = lib.add_with_slug(format!("{SECRET} diary"), None, "s1").unwrap();
+    let mut doc = crate::Document { blocks: from_markdown(&format!("Picked [[s1|{SECRET} diary]].")), ..Default::default() };
+    let mut typed = Block::new(BlockId(50), BlockKind::Text);
+    typed.text = RichText::plain(format!("Typed [[{SECRET} diary]]."));
+    doc.blocks.push(typed);
+    (lib, access(&[secret], &[], Trust::EditsAllowed), doc)
+}
+
+/// The placeholders in `md`, brackets and all.
+fn placeholders(md: &str) -> Vec<String> {
+    wiki_spans(md).into_iter().filter(|(_, i)| i.starts_with(PLACEHOLDER)).map(|(r, _)| md[r].to_string()).collect()
+}
+
+/// What the AI reads after it wrote `md`; `None`: the write was refused.
+fn wrote(lib: &Library, a: &AiAccess, map: &mut LockedLinks, md: &str) -> Option<String> {
+    let blocks = from_markdown(&a.restore(lib, map, md).ok()?);
+    Some(a.body_for_ai(lib, &crate::Document { blocks, ..Default::default() }, map))
+}
+
+/// The AI puts either placeholder anywhere it can: it reads back as not
+/// shown, or the write is refused. In plain text it's never refused.
+#[test]
+fn a_placeholder_put_anywhere_never_reads_back_as_words() {
+    let (lib, a, doc) = planted();
+    let mut map = LockedLinks::default();
+    let read = a.body_for_ai(&lib, &doc, &mut map);
+    let both = placeholders(&read);
+    assert_eq!(both.len(), 2, "{read}");
+    for p in &both {
+        for (md, fine) in [
+            (format!("Plain {p} and **bold {p}** and *{p}*."), true),
+            (format!("# Heading {p}\n\n- item {p}\n- [ ] to do {p}\n\n> quoted {p}"), true),
+            (format!("| a |\n|---|\n| {p} |"), true),
+            (format!("[x {p}](http://a.b)"), false),
+            (format!("[{p}](http://a.b)"), false),
+            (format!("[[a{p}"), false),
+            (format!("[[a [[b {p}"), false),
+            (format!("[{p}"), false),
+            (format!("[{p}]"), false),
+            (format!("`{p}`"), false),
+            (format!("`[[` {p}"), false),
+            (format!("```\n{p}\n```"), false),
+            (format!("![x {p}](p.png)"), false),
+            (format!("![{p}](p.png)"), false),
+            (format!("!{p}"), false),
+            (format!("<b>{p}</b>\n\n<div>\n{p}\n</div>"), false),
+            (format!("| a |\n|---|\n| [x {p}](http://a.b) |"), false),
+            // Nothing it writes beside it makes up for the one that shows.
+            (format!("`{p}` [[nowhere]] [[nor here]]"), false),
+            (format!("`{p}` {p}"), false),
+            (format!(r"`{p}` `\[\[link not shown 1\]\]` `\[\[link not shown 2\]\]`"), false),
+            (format!(r"`{p}` ![\[\[link not shown 1\]\] \[\[link not shown 2\]\]](p.png)"), false),
+            (format!("[a]: http://a.b '{p}'\n\n[a]"), false),
+            (format!("{p}{p} {p}"), true),
+            (format!("{}{}", both[0], both[1]), true),
+        ] {
+            let back = wrote(&lib, &a, &mut map, &md);
+            assert!(back.is_some() || !fine, "refused: {md}");
+            for word in [SECRET, "diary", "s1"] {
+                assert!(!back.as_deref().unwrap_or_default().contains(word), "{word} shows after {md}: {back:?}");
+            }
+        }
+    }
+}
+
+/// A web link that already has a typed `[[…]]` in its words: hidden, and
+/// written back as read it is saved as it was, other marks too.
+#[test]
+fn a_typed_link_inside_a_web_links_words_is_hidden_and_kept() {
+    use crate::{Block, BlockId, BlockKind};
+    let (lib, a, _) = planted();
+    for words in [format!("see [[{SECRET} diary]] here"), format!("[[{SECRET} diary]]"), format!("[[s1|{SECRET}]] and [[Nowhere]]")] {
+        let mut b = Block::new(BlockId(1), BlockKind::Text);
+        b.text = RichText::plain(format!("Go: {words} now "));
+        b.text.update_marks(4..4 + words.len(), |m| m.link = Some("http://a.b".into()));
+        b.text.push("and on", crate::Marks { link: Some("http://a.b".into()), bold: true, ..Default::default() });
+        let doc = crate::Document { blocks: vec![b.clone()], ..Default::default() };
+        let mut map = LockedLinks::default();
+        let read = a.body_for_ai(&lib, &doc, &mut map);
+        for gone in [SECRET, "s1", "Nowhere"] {
+            assert!(!read.contains(gone), "{gone}: {read}");
+        }
+        assert!(read.contains("http://a.b") && !placeholders(&read).is_empty(), "{read}");
+        let back = from_markdown(&a.restore(&lib, &map, &read).unwrap());
+        assert_eq!(back[0].text, b.text, "{read}");
+    }
+}
+
+/// Written back as read, these are saved as they were: code with `[[…]]`
+/// in it, a matrix, and two links side by side.
+#[test]
+fn what_was_read_is_written_back_the_same() {
+    let (lib, a, _) = planted();
+    for md in [
+        "```python\nx = [[[1]]]\ny = [[1]]\nz = [[1, 2], [3, 4]]\n```",
+        "```sh\nif [[ -f x ]]; then echo [[ y ]]; fi\n```",
+        "In a line: `[[1]]` and `[[[1]]]`.",
+        "[[s1|Zebrafish diary]][[Nowhere]] and [[s1#Part|there]]",
+        "| a | b |\n|---|---|\n| [[s1\\|Zebrafish diary]] | x |",
+    ] {
+        let doc = crate::Document { blocks: from_markdown(md), ..Default::default() };
+        let mut map = LockedLinks::default();
+        let read = a.body_for_ai(&lib, &doc, &mut map);
+        assert!(!read.contains(SECRET) && !read.contains("s1"), "{read}");
+        let back = from_markdown(&a.restore(&lib, &map, &read).unwrap_or_else(|e| panic!("{e}: {read}")));
+        assert_eq!(back, doc.blocks, "{read}");
+    }
+}
+
+/// A paragraph with a picked link turned into code keeps its link mark:
+/// hidden, and still hidden after it's written back as read, or put
+/// anywhere else.
+#[test]
+fn a_picked_link_in_a_code_block_never_reads_back_as_words() {
+    let (lib, a, mut doc) = planted();
+    doc.blocks.truncate(1);
+    doc.blocks[0].kind = crate::BlockKind::Code { lang: None };
+    let mut map = LockedLinks::default();
+    let read = a.body_for_ai(&lib, &doc, &mut map);
+    let p = placeholders(&read).remove(0);
+    for md in [read.clone(), p.clone(), format!("`{p}`")] {
+        let back = wrote(&lib, &a, &mut map, &md).expect("taken");
+        assert!(!back.contains(SECRET) && !back.contains("s1") && back.contains(&p), "{back}");
+    }
+}
+
+/// A locked note's title with brackets, as a picked link: it stays a link
+/// when it's written back (its words with round brackets, as a `]` always
+/// was), and its words never show.
+#[test]
+fn a_title_with_brackets_stays_a_link() {
+    let mut lib = Library::new();
+    let secret = lib.add_with_slug(format!("[{SECRET}] plan"), None, "s1").unwrap();
+    let a = access(&[secret], &[], Trust::EditsAllowed);
+    let mut doc = crate::Document { blocks: from_markdown("Go to x"), ..Default::default() };
+    let mut link = RichText::plain("Go to ");
+    link.push(&format!("[{SECRET}] plan"), crate::Marks { link: Some(links::NoteLink::parse_target("s1").url()), ..Default::default() });
+    doc.blocks[0].text = link;
+    let mut map = LockedLinks::default();
+    let read = a.body_for_ai(&lib, &doc, &mut map);
+    assert_eq!(read.trim(), "Go to [[link not shown 1]]");
+    let back = from_markdown(&a.restore(&lib, &map, &read).unwrap());
+    let (_, m) = back[0].text.spans().last().unwrap();
+    assert_eq!(m.link, Some(links::NoteLink::parse_target("s1").url()));
+    assert_eq!(back[0].text.text, format!("Go to ({SECRET}) plan"));
+}
+
+/// A placeholder for a note opened to the AI since is put back wherever
+/// the AI has it: there's nothing left to hide.
+#[test]
+fn a_link_to_a_note_opened_since_goes_anywhere() {
+    let (lib, a, doc) = planted();
+    let mut map = LockedLinks::default();
+    let p = placeholders(&a.body_for_ai(&lib, &doc, &mut map)).remove(1);
+    let open = access(&[], &[], Trust::EditsAllowed);
+    assert!(a.restore(&lib, &map, &format!("`{p}`")).is_err());
+    assert!(open.restore(&lib, &map, &format!("`{p}`")).is_ok());
+}
+
+/// A callout's link to a locked note is put back as a link, never as the
+/// bare words it showed: where the callout was (a rewrite makes it a
+/// quote, as before), or anywhere else.
+#[test]
+fn a_callouts_placeholder_is_put_back_as_a_link() {
+    use crate::{Block, BlockId, BlockKind};
+    let (lib, a, _) = planted();
+    let mut c = Block::new(BlockId(1), BlockKind::Callout);
+    c.text = RichText::plain(format!("See {SECRET} diary"));
+    let n = c.text.text.len();
+    let url = links::NoteLink::parse_target("s1").url();
+    c.text.update_marks(4..n, |m| m.link = Some(url.clone()));
+    let mut map = LockedLinks::default();
+    let read = a.body_for_ai(&lib, &crate::Document { blocks: vec![c], ..Default::default() }, &mut map);
+    let p = placeholders(&read).remove(0);
+    for md in [read.clone(), p.clone(), format!("- item {p}")] {
+        let blocks = from_markdown(&a.restore(&lib, &map, &md).expect("taken"));
+        let linked: String = blocks.iter().flat_map(|b| b.text.spans().filter(|(_, m)| m.link.as_ref() == Some(&url)).map(|(r, _)| b.text.text[r].to_string())).collect();
+        assert_eq!(linked, format!("{SECRET} diary"), "a link, its words kept: {blocks:?}");
+        let back = a.body_for_ai(&lib, &crate::Document { blocks, ..Default::default() }, &mut map);
+        assert!(!back.contains(SECRET) && back.contains("[[link not shown 1]]"), "{back}");
+    }
 }

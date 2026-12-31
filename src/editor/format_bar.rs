@@ -10,7 +10,7 @@
 
 use super::{Editor, Key, TextField, TextFieldEvent};
 use crate::design::tooltip::Tipped;
-use crate::design::{alpha, color, icon};
+use crate::design::{color, icon};
 use gpui::prelude::*;
 use gpui::*;
 use learning_skills_core::editor::vim::Mode;
@@ -26,9 +26,9 @@ const ARROW: f32 = 12.;
 const APART: f32 = 2.;
 /// Its width with the buttons, to centre it: their own sizes added up, so
 /// it's right from the first frame. In order: the borders and the ends,
-/// "Turn into", the marks and the link, two lines between them, and the
-/// room between those nine.
-const BAR_W: f32 = 2. + 8. + (12. + ICON + APART + ARROW) + (MARKS.len() + 1) as f32 * BUTTON + 2. * 5. + (MARKS.len() + 3) as f32 * APART;
+/// "Turn into", the marks, the link and the AI, three lines between them,
+/// and the room between those eleven.
+const BAR_W: f32 = 2. + 8. + (12. + ICON + APART + ARROW) + (MARKS.len() + 2) as f32 * BUTTON + 3. * 5. + (MARKS.len() + 5) as f32 * APART;
 /// The link field's width.
 const LINK_W: f32 = 280.;
 /// The most notes offered under the link field for `[[`.
@@ -338,12 +338,16 @@ impl Editor {
     }
 
     /// The bar's left edge for a selection centred on `centre`, in a note
-    /// drawn in `view`: where it was, for the same one.
+    /// drawn in `view`: where it was, for the same one. Never past the
+    /// pane's right edge.
     fn format_bar_left(&self, centre: Pixels, view: Bounds<Pixels>, look: super::text::Look) -> Pixels {
-        let now = Held { sel: self.core.sel, note_width: view.size.width, look, left: centre - px(BAR_W / 2.) - view.left() };
+        let centred = centre - px(BAR_W / 2.) - view.left();
+        let left = if view.size.width > px(0.) { centred.min(view.size.width - px(BAR_W + 4.)) } else { centred };
+        let now = Held { sel: self.core.sel, note_width: view.size.width, look, left };
         let held = self.format_bar.held.get().filter(|h| Held { left: now.left, ..*h } == now).unwrap_or(now);
         self.format_bar.held.set(Some(held));
-        view.left() + held.left
+        // On a whole point, as it's drawn.
+        (view.left() + held.left).round()
     }
 
     /// The bar at `anchor` (`format_bar_anchor`), if it shows.
@@ -364,6 +368,16 @@ impl Editor {
         #[cfg(test)]
         self.format_bar.placed.borrow_mut().push(at.y);
         Some(deferred(anchored().position(at).child(self.format_bar_body((top, bottom, view, look), cx))).with_priority(3).into_any_element())
+    }
+
+    /// The right-click's Ask About Selection, dimmed when that is.
+    fn ai_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let off = self.selection_for_ai().is_none();
+        button("format-bar-ai", crate::ai_panel_header::AI_ICON, false)
+            .aria_label("Ask About Selection")
+            .tip("Ask About Selection", crate::shortcuts::key_of(&super::AskAboutSelection, cx))
+            .when(off, |d| d.opacity(0.4).cursor_default())
+            .when(!off, |d| d.on_click(cx.listener(|ed, _, _, cx| ed.write_about_selection(cx))))
     }
 
     /// `put`: the lines, the note's place and the look it was put by.
@@ -474,7 +488,9 @@ impl Editor {
                 button("format-bar-link", "link", c.has_mark(|m| m.link.is_some()))
                     .tip("Link", None)
                     .on_click(cx.listener(|ed, _, window, cx| ed.open_link_field(window, cx))),
-            );
+            )
+            .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(color::border()))
+            .child(self.ai_button(cx));
         let turn_menu = fb.turn_open.then(|| {
             let item = |i: usize, (name, label, key): (&'static str, &'static str, Key)| {
                 div()
@@ -496,16 +512,18 @@ impl Editor {
                 .p(px(4.))
                 .border_t_1()
                 .border_color(color::border())
+                .child(crate::design::tooltip::Quiet("format-bar-turn-menu"))
                 .children(TURNS.into_iter().enumerate().map(|(i, t)| item(i, t)))
         });
         surface.child(follow).child(row).children(turn_menu).into_any_element()
     }
 }
 
-/// A square button with a Lucide icon; `on`: the whole selection has it,
-/// an accent tint behind the icon (level b).
+/// A square button with a Lucide icon; `on`: the whole selection has it
+/// (the owner's pick, 2026-12-30: a grey ground, the others' icons quieter).
 fn button(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
-    let tint = if on { color::primary() } else { color::foreground() };
+    let (ground, tint) = color::mark_on();
+    let tint = if on { tint } else { color::mark_off() };
     div()
         .id(id)
         .debug_selector(move || id.to_string())
@@ -515,7 +533,7 @@ fn button(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
         .justify_center()
         .rounded(px(crate::design::shape::radius()))
         .cursor_pointer()
-        .when(on, |d| d.bg(alpha(color::primary(), 0.16)))
+        .when(on, |d| d.bg(ground))
         .when(!on, |d| d.hover(|s| s.bg(color::accent())))
         .child(icon(name, ICON, tint))
 }

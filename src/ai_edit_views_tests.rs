@@ -277,3 +277,64 @@ fn a_note_the_ai_renamed_keeps_its_new_title_in_a_pane_that_is_not_focused(cx: &
     assert_eq!(stored(x), ["An older line.Z"]);
     assert_eq!(crate::persistence::load().unwrap().get(x).unwrap().title.text, "SYNC TEST renamed", "the new title is still the saved one");
 }
+
+/// The whole note selected and replaced with nothing: it asks first, as a
+/// delete does, and without a yes nothing changes. A word replaced goes
+/// ahead (`emptying`).
+#[gpui::test]
+fn replacing_the_whole_selection_with_nothing_asks_first(cx: &mut TestAppContext) {
+    // (It holds the app's one question too, `ai_ask::tests::turn`.)
+    let _g = crate::persistence::held_test_dir("ai-views-empties");
+    let (ws, cx) = open(cx);
+    let x = note(&ws, cx, "SYNC TEST x", "The first line of it.\n\nThe second line of it.\n");
+    ws.update_in(cx, |ws, window, cx| ws.open(x, window, cx));
+    cx.run_until_parked();
+    let select = |cx: &mut VisualTestContext, to_block: usize, to: usize| {
+        ws.update(cx, |ws, cx| {
+            ws.editor.update(cx, |ed, _| {
+                let b = &ed.core.doc.blocks;
+                ed.core.sel = Some(Sel { anchor: Pos { block: b[0].id, offset: 0 }, caret: Pos { block: b[to_block].id, offset: to } });
+            })
+        })
+    };
+    select(cx, 0, 3);
+    ai(&ws, cx, "run_command", json!({ "id": "edit.replace_selection", "args": { "markdown": "Its" } }));
+    assert_eq!(stored(x)[0], "Its first line of it.");
+    // Markdown that no text comes from isn't taken as nothing.
+    select(cx, 0, 3);
+    let (reply, got) = std::sync::mpsc::channel();
+    let args = json!({ "id": "edit.replace_selection", "args": { "markdown": "&nbsp;" } });
+    TestAppContext::update(cx, |cx| crate::mcp_bridge::route_call(crate::mcp_bridge::Call::new("run_command".to_string(), args, reply), cx));
+    cx.run_until_parked();
+    assert_eq!(got.recv().unwrap().unwrap_err(), crate::mcp::NOTHING_IN_IT);
+    assert_eq!(stored(x)[0], "Its first line of it.");
+    let end = ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks[1].text.text.len());
+    select(cx, 1, end);
+    let (reply, got) = std::sync::mpsc::channel();
+    let args = json!({ "id": "edit.replace_selection", "args": { "markdown": "" } });
+    TestAppContext::update(cx, |cx| crate::mcp_bridge::route_call(crate::mcp_bridge::Call::new("run_command".to_string(), args.clone(), reply), cx));
+    cx.run_until_parked();
+    let (id, q, _) = crate::ai_ask::question().expect("it asks");
+    assert_eq!(q, "Let the assistant empty \u{201C}SYNC TEST x\u{201D}?");
+    assert_eq!(stored(x).len(), 2, "nothing changed while it asks");
+    crate::ai_ask::time_out(id);
+    assert_eq!(got.recv().unwrap().unwrap()[0]["text"], crate::ai_ask::NO_ANSWER);
+    assert_eq!(stored(x), ["Its first line of it.", "The second line of it."]);
+
+    // Asked again, another note opened, then a yes: it was for the first.
+    let (reply, got) = std::sync::mpsc::channel();
+    TestAppContext::update(cx, |cx| crate::mcp_bridge::route_call(crate::mcp_bridge::Call::new("run_command".to_string(), args, reply), cx));
+    let (id, ..) = crate::ai_ask::question().expect("it asks");
+    let y = note(&ws, cx, "SYNC TEST y", "Another line.\n\nAnd one more.\n");
+    ws.update_in(cx, |ws, window, cx| ws.open(y, window, cx));
+    cx.run_until_parked();
+    let end = ws.read_with(cx, |ws, cx| ws.editor.read(cx).core.doc.blocks[1].text.text.len());
+    select(cx, 1, end);
+    ws.update_in(cx, |ws, window, cx| {
+        use crate::ai_ask::AskHost;
+        crate::ai_ask::settle(id, crate::ai_ask::Answer::Yes, |tool, args| ws.apply_answered(tool, args, window, cx))
+    });
+    cx.run_until_parked();
+    assert!(got.recv().unwrap().unwrap_err().contains("Another note is open"));
+    assert_eq!((stored(x).len(), stored(y).len()), (2, 2), "neither changed");
+}

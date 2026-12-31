@@ -22,6 +22,8 @@ pub enum LiveEvent {
     /// call's.
     WebCall { id: String, tool: String, args: Value },
     Error(String),
+    /// The model that writes this turn's answer, before its first words.
+    AnsweredBy(String),
     Result,
 }
 
@@ -60,6 +62,73 @@ pub struct LiveSession {
     /// The session's number, from the turns' counter: its calls carry it,
     /// so once it has ended they're refused (`mcp_bridge::stop_turn`).
     turn: u64,
+    /// The web it was started with, for as long as it runs: the chat's
+    /// `web_run` is its last turn's, another AI's perhaps.
+    pub(crate) web: crate::web_pages::Web,
+    /// The model and effort it was started with, and the tools that were
+    /// off: Claude Code keeps them for as long as it runs (`is_old`).
+    pub(crate) chosen: crate::claude_model::Choice,
+    tools_off: Option<std::collections::BTreeSet<String>>,
+    /// What started it, for the next one (`again`).
+    claude: std::path::PathBuf,
+    mcp_config: std::path::PathBuf,
+    answers: Arc<Mutex<Answers>>,
+    /// What it was told of the app; `None` until `told` is first asked.
+    told: Mutex<Option<Told>>,
+}
+
+/// Whether a session is done with what it was sent.
+#[derive(Debug, Default)]
+pub(crate) struct Answers {
+    /// A turn was sent, or began, and its result hasn't come.
+    open: bool,
+    /// Another was sent meanwhile: Claude Code takes it into the turn
+    /// under way, or gives it one of its own right after.
+    more: bool,
+    /// That turn's result has come: whether the other follows is seen
+    /// within `MORE_WITHIN`.
+    ended: Option<std::time::Instant>,
+}
+
+/// How long a turn sent during another has to begin after that one.
+pub(crate) const MORE_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl Answers {
+    pub fn sent(&mut self) {
+        // (One that hasn't begun yet is still to come as well.)
+        self.more = self.open || self.ended.take().is_some_and(|t| t.elapsed() < MORE_WITHIN);
+        self.open = true;
+    }
+
+    /// A line of the stream: a turn begins with its `init` line, and ends
+    /// with its result (or an `error` line).
+    pub fn line(&mut self, v: &Value, now: std::time::Instant) {
+        match v["type"].as_str() {
+            Some("result" | "error") => {
+                self.open = false;
+                self.ended = std::mem::take(&mut self.more).then_some(now);
+            }
+            Some("assistant") => (self.open, self.ended) = (true, None),
+            Some("system") if v["subtype"] == "init" => (self.open, self.ended) = (true, None),
+            _ => {}
+        }
+    }
+
+    pub fn coming(&self, now: std::time::Instant) -> bool {
+        self.open || self.ended.is_some_and(|t| now.duration_since(t) < MORE_WITHIN)
+    }
+}
+
+/// What a session knows of the chat and of the open note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Told {
+    /// The chat shown (`Chat::shown`): its turns are the session's memory.
+    pub chat: u64,
+    /// Where a lock has cut it: nothing from before that is told again, so
+    /// a session that knows it ends.
+    pub cut: usize,
+    /// The note “this note” means (its uid).
+    pub note: Option<String>,
 }
 
 impl LiveSession {
@@ -71,6 +140,11 @@ impl LiveSession {
     ) -> std::io::Result<Self> {
         let turn = crate::ai_journal::new_turn();
         let mut cmd = live_command(claude, mcp_config, web);
+        // As typed turns; after a change the next question gets a session
+        // of its own (`is_old`).
+        let chosen = crate::claude_model::now();
+        let tools_off = crate::ai_tools::off().ok();
+        crate::claude_model::add(&mut cmd, &chosen);
         crate::mcp_bridge::for_turn(&mut cmd, turn);
         let mut cmd = cmd.spawn()?;
         let stdin = cmd.stdin.take().expect("piped");
@@ -83,16 +157,29 @@ impl LiveSession {
         // Stdout reader: one JSON per line. Pull out only what we render.
         let tx_reader = tx.clone();
         let child_reader = child.clone();
+        let answers = Arc::new(Mutex::new(Answers::default()));
+        let seen = answers.clone();
         std::thread::spawn(move || {
             use std::io::BufRead;
             let reader = std::io::BufReader::new(stdout);
             let mut health = crate::claude_health::Health::default();
+            let mut by = String::new();
             for line in reader.lines() {
                 let Ok(line) = line else { break };
                 if line.trim().is_empty() {
                     continue;
                 }
                 let Ok(v): Result<Value, _> = serde_json::from_str(&line) else { continue };
+                seen.lock().unwrap_or_else(|e| e.into_inner()).line(&v, std::time::Instant::now());
+                if v["type"] == "result" {
+                    by.clear();
+                }
+                if let Some(m) = crate::claude_model::of_line(&v).filter(|m| *m != by) {
+                    by = m.to_string();
+                    if tx_reader.send_blocking(LiveEvent::AnsweredBy(by.clone())).is_err() {
+                        return;
+                    }
+                }
                 let (said, stop) = health_events(&mut health, &v);
                 for ev in said.into_iter().chain(if stop { Vec::new() } else { parse_events(&v) }) {
                     if tx_reader.send_blocking(ev).is_err() {
@@ -110,13 +197,44 @@ impl LiveSession {
             }
         });
 
-        Ok(Self { stdin, child, turn })
+        let (claude, mcp_config) = (claude.to_path_buf(), mcp_config.to_path_buf());
+        Ok(Self { stdin, child, turn, web, chosen, tools_off, claude, mcp_config, answers, told: Mutex::new(None) })
+    }
+
+    /// A new session of the same program, with what's chosen now.
+    pub(crate) fn again(&self, tx: async_channel::Sender<LiveEvent>) -> std::io::Result<Self> {
+        Self::spawn(&self.claude, &self.mcp_config, crate::web_pages::Web::now(), tx)
+    }
+
+    /// Something it keeps for as long as it runs isn't what's chosen now:
+    /// the model, the effort, the web or the tools. (Which notes the AI may
+    /// see and change is asked at every call, `mcp_bridge`.)
+    pub(crate) fn is_old(&self) -> bool {
+        self.chosen != crate::claude_model::now() || self.web != crate::web_pages::Web::now() || self.tools_off != crate::ai_tools::off().ok()
+    }
+
+    /// It hasn't finished with what it was sent.
+    pub(crate) fn answering(&self) -> bool {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).coming(std::time::Instant::now())
+    }
+
+    /// What it was told; `now` when nothing is known yet.
+    pub(crate) fn told(&self, now: &Told) -> Told {
+        self.told.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| now.clone()).clone()
+    }
+
+    pub(crate) fn tell(&self, now: Told) {
+        *self.told.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
     }
 
     /// The number its calls carry.
-    #[cfg(test)]
     pub(crate) fn turn(&self) -> u64 {
         self.turn
+    }
+
+    /// Its `claude` hasn't ended.
+    pub(crate) fn running(&self) -> bool {
+        self.child.lock().is_ok_and(|mut c| c.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))))
     }
 
     /// Send one user turn into the running session.
@@ -126,6 +244,7 @@ impl LiveSession {
             "message": { "role": "user", "content": text }
         });
         let line = format!("{}\n", msg);
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).sent();
         if let Ok(guard) = self.stdin.lock()
             && let Some(turns) = guard.as_ref()
         {
@@ -192,6 +311,8 @@ pub(crate) fn health_events(h: &mut crate::claude_health::Health, v: &Value) -> 
 pub(crate) fn parse_events(v: &Value) -> Vec<LiveEvent> {
     let mut out = Vec::new();
     match v["type"].as_str().unwrap_or("") {
+        // A model that can't be used: `health_events` says it, plainly.
+        "assistant" if v["error"] == "model_not_found" => {}
         "assistant" => {
             if let Some(content) = v["message"]["content"].as_array() {
                 for item in content {

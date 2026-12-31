@@ -485,6 +485,47 @@ fn an_svg_refused_while_the_helper_is_gone_arrives_on_the_next_round() {
     drop(m.server);
 }
 
+/// A file changed on the Mac since it came (emptied, cut off after its
+/// start, other bytes at the same size, another good picture) is "not
+/// here", never sent with a hash made of the damage, which a device would
+/// keep for good. It's left as it is, the Mac can say which, and mended it
+/// goes again.
+#[test]
+fn a_file_damaged_on_the_mac_isnt_sent_until_its_mended() {
+    let m = mac("damaged");
+    let good = png(3, 300);
+    let changed = |at: usize| { let mut b = good.clone(); b[at] ^= 0xff; b };
+    assert_eq!(put(&m, "kept.png", &good, &sha256_hex(&good)), 200);
+    assert_eq!(put(&m, "kept.svg", SVG.as_bytes(), &sha256_hex(SVG.as_bytes())), 200);
+    let sound = recording(1, 1000);
+    assert_eq!(put(&m, "kept.m4a", &sound, &sha256_hex(&sound)), 200);
+    let file = |name: &str| m.dir.join(if name.ends_with("m4a") { "audio" } else { "assets" }).join(name);
+    let cut = good[..good.len() - 20].to_vec();
+    assert!(learning_skills_store::assets::check_file_as(&cut, "png").is_ok(), "it still passes for a picture");
+    for (name, good, damage) in [
+        ("kept.png", &good[..], vec![Vec::new(), cut, changed(good.len() - 30), png(4, 300)]),
+        ("kept.svg", SVG.as_bytes(), vec![Vec::new(), SVG.as_bytes()[..60].to_vec(), SVG.replace("black", "white").into_bytes()]),
+        ("kept.m4a", &sound[..], vec![Vec::new(), sound[..sound.len() - 9].to_vec()]),
+    ] {
+        for bytes in damage {
+            std::fs::write(file(name), &bytes).unwrap();
+            for _ in 0..2 {
+                assert_eq!(get(&m, &format!("/v1/assets/{name}")).0, 404, "{name}, {} bytes", bytes.len());
+            }
+            if name.ends_with("svg") {
+                assert_eq!(get(&m, &format!("/v1/assets/{name}?as=png&w=50")).0, 404, "nor drawn");
+            }
+            assert_eq!(std::fs::read(file(name)).unwrap(), bytes, "left as it is");
+            assert_eq!(m.server.damaged_files(), [name]);
+        }
+        std::fs::write(file(name), good).unwrap();
+        let (st, h, body) = get(&m, &format!("/v1/assets/{name}"));
+        assert_eq!((st, header(&h, "x-sha256"), &body[..]), (200, Some(sha256_hex(good).as_str()), good));
+        assert!(m.server.damaged_files().is_empty(), "nothing to say any more");
+    }
+    drop(m.server);
+}
+
 /// Two uploads of one name with other bytes, answered by the helper at
 /// the same moment: one is kept, the other is a conflict, and the file
 /// is never replaced.
@@ -537,6 +578,30 @@ fn an_svg_job_that_panics_gives_its_place_back() {
     svg.set(Helper::Works);
     assert_eq!(put(&m, "after.svg", DRAWN.as_bytes(), &sha), 200);
     drop(m.server);
+}
+
+/// The library begins to move while a picture is on its way: it isn't said
+/// to be here (the move's list may be made already), so the device keeps
+/// it to send again.
+#[test]
+fn a_picture_that_ends_after_a_move_began_is_not_taken() {
+    let m = mac("late-picture");
+    let conn = open_at(&m.dir.join("library.db")).unwrap();
+    let (bytes, sha) = (png(5, 60), sha256_hex(&png(5, 60)));
+    let mut c = TcpStream::connect(&m.addr).unwrap();
+    let head = format!("PUT /v1/assets/late.png HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {}\r\nX-Sha256: {sha}\r\nContent-Length: {}\r\n\r\n", m.token, bytes.len());
+    c.write_all(head.as_bytes()).unwrap();
+    c.write_all(&bytes[..10]).unwrap();
+    // The hub has let it in, and waits for the rest.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    learning_skills_hub::moving::close(&conn, "https://sync.example").unwrap();
+    c.write_all(&bytes[10..]).unwrap();
+    let mut answer = Vec::new();
+    let _ = c.read_to_end(&mut answer);
+    assert!(answer.starts_with(b"HTTP/1.1 503"), "{}", String::from_utf8_lossy(&answer));
+    assert!(learning_skills_store::assets::get(&conn, "late.png").unwrap().is_none_or(|a| !a.have));
+    learning_skills_hub::moving::open_again(&conn).unwrap();
+    assert_eq!(put(&m, "late.png", &bytes, &sha), 200, "sent again after all");
 }
 
 /// Several devices put different pictures under one name at the same
@@ -964,5 +1029,20 @@ fn every_file_answer_says_nosniff_and_sandbox() {
         assert_eq!(header(&h, "x-content-type-options"), Some("nosniff"), "{target}");
         assert_eq!(header(&h, "content-security-policy"), Some("sandbox"), "{target}");
     }
+    drop(m.server);
+}
+
+/// An SVG the hub took before the rules became stricter: still there and
+/// still sent as it is, only not drawn; the same one now is refused.
+#[test]
+fn a_stored_svg_that_would_now_be_refused_stays() {
+    let m = mac("svg-grows");
+    let grows = format!("<!DOCTYPE svg [<!ENTITY a \"{}\">]><svg xmlns=\"http://www.w3.org/2000/svg\"><text>{}</text></svg>", "A".repeat(100_000), "&a;".repeat(1000)).into_bytes();
+    std::fs::write(m.dir.join("assets/old.svg"), &grows).unwrap();
+    let (st, h, _) = get(&m, "/v1/assets/old.svg");
+    assert_eq!((st, header(&h, "x-sha256")), (200, Some(sha256_hex(&grows).as_str())));
+    assert_eq!(put(&m, "new.svg", &grows, &sha256_hex(&grows)), 400);
+    assert!(!m.dir.join("assets/new.svg").exists());
+    assert_eq!(std::fs::read(m.dir.join("assets/old.svg")).unwrap(), grows, "never deleted or changed");
     drop(m.server);
 }

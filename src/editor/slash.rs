@@ -9,7 +9,9 @@ use learning_skills_core::BlockKind;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SlashItem {
+    /// Typed after the slash, it finds the item ("/h1"); not drawn.
     pub glyph: &'static str,
+    pub icon: &'static str,
     pub label: &'static str,
     pub action: SlashAction,
 }
@@ -31,19 +33,19 @@ pub enum SlashAction {
 }
 
 const ITEMS: &[SlashItem] = &[
-    SlashItem { glyph: "H1", label: "Heading 1", action: SlashAction::SetKind(&BlockKind::Heading { level: 1 }) },
-    SlashItem { glyph: "H2", label: "Heading 2", action: SlashAction::SetKind(&BlockKind::Heading { level: 2 }) },
-    SlashItem { glyph: "H3", label: "Heading 3", action: SlashAction::SetKind(&BlockKind::Heading { level: 3 }) },
-    SlashItem { glyph: "\u{2022}", label: "Bulleted list", action: SlashAction::SetKind(&BlockKind::Bullet) },
-    SlashItem { glyph: "1.", label: "Numbered list", action: SlashAction::SetKind(&BlockKind::Ordered) },
-    SlashItem { glyph: "\u{2610}", label: "To-Do", action: SlashAction::SetKind(&BlockKind::Todo { done: false }) },
-    SlashItem { glyph: "\u{201C}", label: "Quote", action: SlashAction::SetKind(&BlockKind::Quote) },
-    SlashItem { glyph: "<>", label: "Code block", action: SlashAction::SetKind(&BlockKind::Code { lang: None }) },
-    SlashItem { glyph: "\u{229E}", label: "Table", action: SlashAction::Table },
-    SlashItem { glyph: "T", label: "Text", action: SlashAction::SetKind(&BlockKind::Text) },
-    SlashItem { glyph: "\u{1F3A4}", label: "Audio recording", action: SlashAction::StartRecording },
-    SlashItem { glyph: "", label: "Image", action: SlashAction::PickImage },
-    SlashItem { glyph: "\u{1F4F7}", label: "Take photo", action: SlashAction::TakePhoto },
+    SlashItem { glyph: "H1", icon: "heading-1", label: "Heading 1", action: SlashAction::SetKind(&BlockKind::Heading { level: 1 }) },
+    SlashItem { glyph: "H2", icon: "heading-2", label: "Heading 2", action: SlashAction::SetKind(&BlockKind::Heading { level: 2 }) },
+    SlashItem { glyph: "H3", icon: "heading-3", label: "Heading 3", action: SlashAction::SetKind(&BlockKind::Heading { level: 3 }) },
+    SlashItem { glyph: "\u{2022}", icon: "list", label: "Bulleted list", action: SlashAction::SetKind(&BlockKind::Bullet) },
+    SlashItem { glyph: "1.", icon: "list-ordered", label: "Numbered list", action: SlashAction::SetKind(&BlockKind::Ordered) },
+    SlashItem { glyph: "\u{2610}", icon: "list-todo", label: "To-Do", action: SlashAction::SetKind(&BlockKind::Todo { done: false }) },
+    SlashItem { glyph: "\u{201C}", icon: "quote", label: "Quote", action: SlashAction::SetKind(&BlockKind::Quote) },
+    SlashItem { glyph: "<>", icon: "code", label: "Code block", action: SlashAction::SetKind(&BlockKind::Code { lang: None }) },
+    SlashItem { glyph: "\u{229E}", icon: "table", label: "Table", action: SlashAction::Table },
+    SlashItem { glyph: "T", icon: "type", label: "Text", action: SlashAction::SetKind(&BlockKind::Text) },
+    SlashItem { glyph: "\u{1F3A4}", icon: "mic", label: "Audio recording", action: SlashAction::StartRecording },
+    SlashItem { glyph: "", icon: "image", label: "Image", action: SlashAction::PickImage },
+    SlashItem { glyph: "\u{1F4F7}", icon: "camera", label: "Take photo", action: SlashAction::TakePhoto },
 ];
 
 /// Return items whose label (case-insensitive) starts with — or contains — `query`.
@@ -113,23 +115,20 @@ pub fn place(query: &str, line: Option<Bounds<Pixels>>, window_h: f32) -> (f32, 
 
 /// The popover just below the active block's text, floating over the note
 /// (it takes no room, so nothing below moves); above it when there's no
-/// room below, always inside the window, scrolling when it's long. Keeps
-/// focus on the editor; all keys go through `on_key_slash`.
-pub fn popover(query: &str, cursor: usize, max_h: f32, at: Option<Place>, scroll: &ScrollHandle, cx: &mut Context<super::Editor>) -> AnyElement {
-    let items = filter(query);
-    // The lit row in view (the rows are the menu's children).
-    scroll.scroll_to_item(cursor);
-    // Drawn as every menu is; the keys stay in the note.
-    let menu = crate::design::menu::ground(div().id("slash-menu"))
-        .debug_selector(|| "slash-menu".into())
-        .when(at.is_none(), |d| d.mt(px(GAP)))
-        .max_h(px(max_h))
-        .overflow_y_scroll()
+/// room below, always inside the window, scrolling when it's long, with
+/// its scroll bar shown from the start then. Keeps focus on the editor;
+/// all keys go through `on_key_slash`.
+pub fn popover(state: &super::SlashState, cx: &mut Context<super::Editor>) -> AnyElement {
+    let (cursor, at, scroll) = (state.cursor, state.at, &state.scroll);
+    let items = filter(&state.query);
+    state.follow_lit();
+    // The rows scroll inside the menu's padding.
+    let rows_h = (state.max_h - 2. * crate::design::shape::menu_pad()).max(0.);
+    let rows = crate::design::scroll::vertical(div().id("slash-rows"))
         .track_scroll(scroll)
+        .max_h(px(rows_h))
         .flex()
         .flex_col()
-        .min_w(px(220.))
-        .max_w(px(320.))
         .children(items.iter().enumerate().map(|(i, item)| {
             let selected = i == cursor;
             crate::design::menu::row_look(div().id(("slash-item", i)), selected)
@@ -140,6 +139,8 @@ pub fn popover(query: &str, cursor: usize, max_h: f32, at: Option<Place>, scroll
                         && *over
                         && s.cursor != i
                     {
+                        // In view already: the list stays where it is.
+                        s.followed.set(Some(i));
                         s.cursor = i;
                         cx.notify();
                     }
@@ -157,16 +158,24 @@ pub fn popover(query: &str, cursor: usize, max_h: f32, at: Option<Place>, scroll
                 .child(
                     div()
                         .w(px(22.))
-                        .text_color(color::muted_foreground())
-                        .text_size(px(crate::design::shape::ui_small()))
-                        // An item without a glyph draws its icon.
-                        .when(item.glyph.is_empty(), |d| d.child(crate::design::icons::icon("image", 14., color::muted_foreground())))
-                        .when(!item.glyph.is_empty(), |d| d.child(item.glyph)),
+                        .child(crate::design::icons::icon(item.icon, 14., color::muted_foreground())),
                 )
                 .child(
                     div().flex_1().child(item.label),
                 )
         }));
+    // Drawn as every menu is; the keys stay in the note. The wheel and
+    // clicks over it are its own, not the note's under it.
+    let menu = crate::design::menu::ground(div().id("slash-menu"))
+        .debug_selector(|| "slash-menu".into())
+        .occlude()
+        .when(at.is_none(), |d| d.mt(px(GAP)))
+        .flex()
+        .flex_col()
+        .min_w(px(220.))
+        .max_w(px(320.))
+        .child(rows)
+        .child(crate::design::scroll::bar("slash-bar", scroll.clone()).always());
     let anchored = match at {
         Some(Place::Below(p)) => anchored().position(p),
         Some(Place::Above(p)) => anchored().position(p).anchor(Anchor::BottomLeft),
@@ -177,6 +186,18 @@ pub fn popover(query: &str, cursor: usize, max_h: f32, at: Option<Place>, scroll
 
 #[cfg(test)]
 mod words_tests {
+    #[test]
+    fn every_item_has_an_icon_and_is_still_found_by_its_glyph() {
+        use gpui::AssetSource;
+        for it in super::ITEMS {
+            let path = format!("icons/{}.svg", it.icon);
+            assert!(crate::design::icons::Assets.load(&path).unwrap().is_some(), "{}: {path}", it.label);
+        }
+        for (q, label) in [("h1", "Heading 1"), ("H3", "Heading 3"), ("1.", "Numbered list"), ("<>", "Code block")] {
+            assert_eq!(super::filter(q).first().map(|i| i.label), Some(label), "/{q}");
+        }
+    }
+
     #[test]
     fn to_do_is_found_with_or_without_the_hyphen() {
         for q in ["todo", "to-do", "To", "TODO"] {

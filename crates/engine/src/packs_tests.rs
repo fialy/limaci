@@ -120,6 +120,32 @@ fn a_picture_the_phone_already_has_keeps_its_upload_state() {
     assert_eq!(b.tree().unwrap().len(), 4, "a second copy of the notes");
 }
 
+/// The disk refuses the pack's pictures' rows, or its notes: none of its
+/// notes stays in memory for a later save to store, and the next try
+/// imports it once.
+#[test]
+fn an_import_that_fails_leaves_no_notes_and_the_next_imports_once() {
+    let (a, root) = author("fails");
+    let zip = a.pack_build(root, meta()).unwrap().zip;
+    for table in ["assets", "blocks"] {
+        let b = engine(&format!("fails-{table}"));
+        let mine = b.create_note(None, "SYNC TEST mine".into()).unwrap();
+        let sql = |sql: &str| b.with(|s| Ok(s.conn.execute_batch(sql)?)).unwrap();
+        let stored = || b.with(|s| Ok(s.conn.query_row("SELECT count(*) FROM cards", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        sql(&format!("CREATE TRIGGER no_room BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'full'); END;"));
+        assert!(b.pack_import(zip.clone(), None).is_err(), "{table}");
+        assert_eq!(b.tree().unwrap().len(), 1, "{table}: in memory");
+        sql("DROP TRIGGER no_room;");
+        // Another save stores nothing of it.
+        b.rename(mine.clone(), "SYNC TEST mine too".into()).unwrap();
+        assert_eq!((b.tree().unwrap().len(), stored()), (1, 1), "{table}: a later save stored it");
+        let got = b.pack_import(zip.clone(), None).unwrap();
+        assert_eq!((got.notes, got.pictures), (2, 2), "{table}");
+        assert_eq!((b.tree().unwrap().len(), stored()), (3, 3), "{table}: not once");
+        assert_eq!(b.asset_status().unwrap().waiting_to_upload, 2, "{table}: its pictures go to the hub");
+    }
+}
+
 /// A preview's pictures one at a time: a PNG at most 512 px on its longer
 /// side; an SVG as it is (the phone has no SVG renderer of its own).
 #[test]

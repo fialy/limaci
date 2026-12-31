@@ -106,3 +106,70 @@ fn a_pulled_delete_strips_only_the_notes_that_round_removed(cx: &mut TestAppCont
     assert!(ws.update(cx, |ws, cx| ws.undo_ai_entry(undo_a, cx)).is_some());
     stop_hub(&ws, cx);
 }
+
+/// A block the AI adds to the open note reaches the phone by the Mac's own
+/// round and the phone's next one, with nothing typed after it.
+#[gpui::test]
+fn an_ai_block_reaches_the_phone_with_nothing_typed(cx: &mut TestAppContext) {
+    let _h = held();
+    let dir = crate::persistence::TestDir::new("ai-block-to-phone");
+    let (ws, cx) = open(cx);
+    let phone = pair_phone(&ws, &dir, cx);
+    let (id, uid) = note_from_phone(&phone, "SYNC TEST ai block", "Typed.", &ws, cx);
+    ws.update_in(cx, |ws, window, cx| ws.open(id, window, cx));
+    cx.run_until_parked();
+    ai_call(&ws, "append_to_note", json!({ "id_or_slug": id.0.to_string(), "markdown": "Added by the AI." }), cx);
+    mac_round(&ws, cx);
+    // On the hub now, but the phone hasn't asked: it still shows the old note.
+    assert!(!phone.engine.markdown(uid.clone()).unwrap().contains("Added by the AI."));
+    phone.sync();
+    let md = phone.engine.markdown(uid).unwrap();
+    assert!(md.contains("Typed.") && md.contains("Added by the AI."), "on the phone: {md}");
+    stop_hub(&ws, cx);
+}
+
+/// Undo and Redo travel: a real round after each, and the phone has what
+/// the Mac has, a note the AI made as the same note.
+#[gpui::test]
+fn undo_and_redo_reach_the_phone(cx: &mut TestAppContext) {
+    let _h = held();
+    let dir = crate::persistence::TestDir::new("redo-to-phone");
+    let (ws, cx) = open(cx);
+    ai_journal::journal().entries.clear();
+    ai_journal::as_at_launch();
+    let phone = pair_phone(&ws, &dir, cx);
+    let (id, uid) = note_from_phone(&phone, "SYNC TEST redo", "Typed on the phone.", &ws, cx);
+    ai_call(&ws, "write_note", json!({ "id_or_slug": id.0.to_string(), "markdown": "By the AI." }), cx);
+    let edit = ai_journal::journal().entries.last().unwrap().id;
+    ai_call(&ws, "create_note", json!({ "title": "SYNC TEST redo made", "markdown": "Made by the AI." }), cx);
+    let (made, note) = { let j = ai_journal::journal(); let e = j.entries.last().unwrap(); (e.id, e.notes[0].id) };
+    let round = |cx: &mut VisualTestContext| {
+        mac_round(&ws, cx);
+        phone.sync();
+    };
+    round(cx);
+    let made_uid = crate::trash_ui::uid_of(note).unwrap();
+    assert!(phone.engine.markdown(made_uid.clone()).unwrap().contains("Made by the AI."));
+    for id in [made, edit] {
+        assert!(ws.update(cx, |ws, cx| ws.undo_ai_entry(id, cx)).is_some());
+    }
+    round(cx);
+    assert!(phone.engine.markdown(uid.clone()).unwrap().contains("Typed on the phone."));
+    assert!(phone.engine.tree().unwrap().iter().all(|n| n.uid != made_uid), "removed there too");
+    for id in [edit, made] {
+        assert!(ws.update(cx, |ws, cx| ws.redo_ai_entry(id, cx)).is_some());
+    }
+    round(cx);
+    let md = phone.engine.markdown(uid.clone()).unwrap();
+    assert!(md.contains("By the AI.") && !md.contains("Typed on the phone."), "{md}");
+    assert!(phone.engine.markdown(made_uid).unwrap().contains("Made by the AI."), "back as the same note");
+    // The phone writes since: the next Undo keeps it.
+    phone.engine.set_markdown(uid.clone(), "By the AI.\n\nAdded on the phone.".into()).unwrap();
+    phone.sync();
+    mac_round(&ws, cx);
+    assert!(ws.update(cx, |ws, cx| ws.undo_ai_entry(edit, cx)).is_some());
+    round(cx);
+    let md = phone.engine.markdown(uid).unwrap();
+    assert!(md.contains("Typed on the phone.") && md.contains("Added on the phone."), "{md}");
+    stop_hub(&ws, cx);
+}

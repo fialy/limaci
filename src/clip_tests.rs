@@ -254,7 +254,7 @@ fn a_recording_is_drawn_as_a_waveform(cx: &mut TestAppContext) {
     let (all, name, button, wave, time) = (of("audio-pill", cx), of("audio-name", cx), of("audio-play", cx), of("audio-bar", cx), of("audio-time", cx));
     assert_eq!((name.left(), button.left(), time.right()), (all.left(), all.left(), all.right()), "to its edges");
     assert!(name.bottom() <= wave.top() && button.right() < wave.left() && wave.right() < time.left());
-    assert_eq!(wave.size.height, px(crate::editor::tries_block::WAVE_H));
+    assert_eq!(wave.size.height, px(crate::tries_strip::WAVE_H));
     // The time's digits aren't all as wide: the waveform stays put.
     click(play(ONE), cx);
     for _ in 0..12 {
@@ -482,15 +482,16 @@ fn while_it_records(cx: &mut TestAppContext) {
     assert_eq!(last(B).recording, Some(42.4), "the recorder's, not a count");
     let n = last(B).times - was;
     assert!((4..=9).contains(&n), "drawn {n} times in 5 s");
-    let pill = cx.debug_bounds(sel("audio-pill", B)).unwrap();
+    let pill = cx.debug_bounds(sel("tries", B)).unwrap();
     for part in [0.02, 0.2, 0.5] {
         cx.simulate_click(point(pill.left() + pill.size.width * part, pill.center().y), Modifiers::none());
         cx.run_until_parked();
     }
     assert!(last(B).recording.is_some(), "a click beside the button");
     click(stop(B), cx);
-    assert!(last(B).recording.is_none() && last(B).there, "its play button at once");
-    let was = last(B).times;
+    // It's drawn as a try, as it was while it ran; the note's other recording says how often.
+    assert!(cx.debug_bounds(sel("tries", B)).is_some() && cx.debug_bounds(play(B)).is_some(), "its play button at once");
+    let was = last(ONE).times;
     wait(5., cx);
-    assert_eq!(last(B).times, was);
+    assert_eq!(last(ONE).times, was);
 }

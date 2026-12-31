@@ -12,10 +12,20 @@ const KEY: &str = "sk-or-v1-0000madeup1111key2222for3333tests4F2A";
 /// The key is one per process: tests that set it take turns.
 pub(crate) static ONE_KEY: Mutex<()> = Mutex::new(());
 
-fn with_key() -> MutexGuard<'static, ()> {
+/// The made-up key set, and gone again when dropped: other tests' windows
+/// look whether there's one.
+struct WithKey(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for WithKey {
+    fn drop(&mut self) {
+        as_at_start();
+    }
+}
+
+fn with_key() -> WithKey {
     let g = ONE_KEY.lock().unwrap_or_else(|e| e.into_inner());
     set_key(KEY).unwrap();
-    g
+    WithKey(g)
 }
 
 /// One request as the fake server got it.
@@ -100,7 +110,7 @@ fn tool_call(name: &str, args: Value, cost: f64) -> String {
 }
 
 fn ask() -> Ask {
-    Ask { model: DEFAULT_MODEL.into(), name: "DeepSeek V4.1 Flash 1214".into(), tools: Some(true), list_price: Some((0.000000034, 0.0000006)), max_out: None, thinks: Some(true), effort: None, cheapest: false, limit: 0.50, made: Vec::new() }
+    Ask { model: DEFAULT_MODEL.into(), name: "DeepSeek V4.1 Flash 1214".into(), tools: Some(true), list_price: Some((0.000000034, 0.0000006)), max_out: None, thinks: Some(true), always_thinks: false, gone: false, effort: None, cheapest: false, limit: 0.50, made: Vec::new(), purse: None }
 }
 
 fn messages() -> Vec<Value> {
@@ -156,7 +166,7 @@ fn a_turn_runs_its_tool_and_answers() {
 fn every_body_has_the_privacy_switches_and_the_price_cap() {
     let _k = with_key();
     let f = fake(vec![(200, "", tool_call("list_notes", json!({}), 0.0001)), (200, "", text("done", Some(0.0001)))]);
-    turn(&ask(), |_, _| Ok(String::new()));
+    turn(&plain(), |_, _| Ok(String::new()));
     let got = f.got.lock().unwrap();
     assert_eq!(got.len(), 2);
     for g in got.iter() {
@@ -192,6 +202,8 @@ fn each_error_is_in_plain_words_without_the_key() {
         (402, "Insufficient credits".to_string(), "out of credit"),
         (429, "Rate limit exceeded".to_string(), "too many requests"),
         (404, "No endpoints found that support tool use".to_string(), "can't use tools"),
+        (404, "No endpoints found matching your data policy".to_string(), "Choose another in the AI panel"),
+        (400, "x/gone is not a valid model ID".to_string(), "doesn\u{2019}t have DeepSeek V4.1 Flash 1214 any more"),
         (503, "There is no available model provider that meets your routing requirements".to_string(), "No host for this model meets the privacy and price settings"),
         (500, format!("upstream failed with {KEY}"), "OpenRouter (500)"),
     ];
@@ -207,6 +219,21 @@ fn each_error_is_in_plain_words_without_the_key() {
     let got = error_of(&events);
     assert!(got.contains("Couldn't reach OpenRouter"), "{got}");
     test_base::set(None);
+}
+
+/// A name with an ending OpenRouter has nothing for (a `:free` that was
+/// taken away): it's the ending that's named, not the price settings. A
+/// name without one, and other errors, say what they did.
+#[test]
+fn an_ending_openrouter_has_nothing_for_is_named() {
+    let with = |model: &str| Ask { model: model.into(), ..ask() };
+    for (code, said) in [(404, "No endpoints found for x/a:free."), (400, "x/a:free is not a valid model ID")] {
+        let w = error_words(code, said, &with("x/a:free"));
+        assert!(w.contains("nothing for x/a:free") && w.contains("\u{201C}:free\u{201D}") && w.contains("take it off"), "{w}");
+    }
+    assert_eq!(error_words(404, "No endpoints found for x/a.", &with("x/a")), NO_HOST);
+    assert_eq!(error_words(404, "No endpoints found matching your data policy", &with("x/a:nitro")), NO_HOST);
+    assert!(error_words(402, "Insufficient credits", &with("x/a:nitro")).contains("out of credit"));
 }
 
 /// An error inside a 200 answer (after it began) is an error too.
@@ -344,6 +371,160 @@ fn the_key_is_never_printed_and_remove_forgets_it() {
     assert!(set_key("sk-or-v1 with spaces").is_err());
 }
 
+// ---- the key and the Keychain (a stand-in, never the real one) ----
+
+/// A run just started, with `kept` in this test's Keychain entry; as it
+/// was again when dropped.
+pub(crate) struct Fresh {
+    pub entry: crate::keychain::test_secret::Put,
+    _one: MutexGuard<'static, ()>,
+}
+
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        as_at_start();
+    }
+}
+
+pub(crate) fn fresh(kept: Option<&str>) -> Fresh {
+    let _one = ONE_KEY.lock().unwrap_or_else(|e| e.into_inner());
+    as_at_start();
+    Fresh { entry: crate::keychain::test_secret::put(kept), _one }
+}
+
+/// The saved key is read when it's asked for, once a run; looking whether
+/// there is one (`key`, which draws) never asks the Keychain.
+#[test]
+fn the_saved_key_is_read_once_and_only_when_asked_for() {
+    let f = fresh(Some(KEY));
+    let k = &f.entry.0;
+    assert!(key().is_none());
+    assert_eq!(k.asked(), Vec::<&str>::new(), "drawing asks nothing");
+    assert!(load_key());
+    assert_eq!(key().unwrap().0, KEY);
+    assert_eq!(kept(), Kept::Saved);
+    assert!(!load_key());
+    assert_eq!(k.asked(), ["read"], "once");
+}
+
+/// A turn sent before anything else read it finds the saved key.
+#[test]
+fn a_turn_finds_the_saved_key() {
+    let f = fresh(Some(KEY));
+    let s = fake(vec![(200, "", text("hi", Some(0.1)))]);
+    let (events, _) = turn(&ask(), |_, _| Ok(String::new()));
+    assert!(events.contains(&Event::Text("hi".into())), "{events:?}");
+    assert!(s.got.lock().unwrap()[0].headers.contains(KEY));
+    assert_eq!(f.entry.0.asked(), ["read"]);
+    test_base::set(None);
+}
+
+/// Typed: in use at once, then saved. Removed: out of use at once, then
+/// out of the Keychain, and not there at the next start.
+#[test]
+fn a_typed_key_is_saved_and_remove_deletes_it() {
+    let f = fresh(None);
+    let k = &f.entry.0;
+    set_key(KEY).unwrap();
+    assert!(key().is_some());
+    settle_key();
+    assert_eq!((k.kept().as_deref(), kept()), (Some(KEY), Kept::Saved));
+    forget_key();
+    assert!(key().is_none(), "at once");
+    settle_key();
+    assert_eq!((k.kept(), kept()), (None, Kept::Nothing));
+    as_at_start();
+    load_key();
+    assert!(key().is_none());
+}
+
+/// The Keychain says no to saving: the key works for this run, and the
+/// words say so, never with the key.
+#[test]
+fn a_refused_save_keeps_the_key_for_this_run() {
+    let f = fresh(None);
+    f.entry.0.refuse(Some("the Keychain is locked"));
+    set_key(KEY).unwrap();
+    settle_key();
+    assert_eq!(key().unwrap().0, KEY);
+    assert_eq!(kept(), Kept::ThisRunOnly("the Keychain is locked".into()));
+    assert!(!format!("{:?}", kept()).contains(KEY));
+    assert_eq!(f.entry.0.kept(), None);
+}
+
+/// A typed key works at once: a turn doesn't wait for the answer macOS is
+/// still owed about saving it.
+#[test]
+fn a_turn_doesn_t_wait_for_the_question_about_saving() {
+    let _f = fresh(None);
+    set_key(KEY).unwrap();
+    let still_asked = super::ASKING.lock().unwrap_or_else(|e| e.into_inner());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || tx.send(load_key()));
+    let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+    drop(still_asked);
+    let _ = t.join();
+    assert_eq!(got, Ok(false), "nothing to read, and no waiting");
+}
+
+/// macOS says no to reading: not taken for "no key", and not asked again
+/// (each window coming forward checks) until Try Again.
+#[test]
+fn a_refused_read_is_said_and_asked_again_only_on_try_again() {
+    let f = fresh(Some(KEY));
+    let k = &f.entry.0;
+    k.refuse(Some("you chose not to allow it when macOS asked"));
+    load_key();
+    assert!(key().is_none());
+    assert!(matches!(kept(), Kept::ReadRefused(_)), "{:?}", kept());
+    load_key();
+    assert_eq!(k.asked(), ["read"]);
+    let (events, _) = turn(&ask(), |_, _| Ok(String::new()));
+    assert!(error_of(&events).contains("Keychain"), "a turn says so too, not \"add your key\": {events:?}");
+    k.refuse(None);
+    unread_key();
+    load_key();
+    assert_eq!(key().unwrap().0, KEY);
+}
+
+/// Remove refused: the app stops using it, and says it's still there.
+#[test]
+fn a_refused_remove_is_said() {
+    let f = fresh(Some(KEY));
+    load_key();
+    f.entry.0.refuse(Some("the Keychain is locked"));
+    forget_key();
+    settle_key();
+    assert!(key().is_none());
+    assert_eq!(kept(), Kept::RemoveRefused("the Keychain is locked".into()));
+}
+
+/// Something saved that isn't a key is never sent.
+#[test]
+fn a_saved_text_that_isnt_a_key_is_not_used() {
+    let _f = fresh(Some("two words\nand a line"));
+    load_key();
+    assert!(key().is_none());
+    assert!(matches!(kept(), Kept::ReadRefused(_)));
+}
+
+/// While macOS's question is open, what the person does last wins.
+#[test]
+fn what_was_typed_or_removed_last_wins() {
+    const NEW: &str = "sk-or-v1-0000madeupnewer";
+    let f = fresh(Some(KEY));
+    let k = &f.entry.0;
+    *k.during.lock().unwrap() = Some(|| set_key(NEW).unwrap());
+    load_key();
+    assert_eq!(key().unwrap().0, NEW, "typed while the saved one was read");
+    // Removed while it's saved: gone from both.
+    *k.during.lock().unwrap() = Some(forget_key);
+    settle_key();
+    assert!(key().is_none());
+    settle_key();
+    assert_eq!((k.kept(), kept()), (None, Kept::Nothing));
+}
+
 /// Only OpenRouter, https; the test address can't be set outside tests.
 #[test]
 fn requests_go_to_openrouter_only() {
@@ -386,6 +567,91 @@ fn the_models_list_is_read_with_prices_and_tools() {
     let got = f.got.lock().unwrap();
     assert_eq!(got[0].path, "/api/v1/models");
     assert!(!got[0].headers.to_lowercase().contains("authorization"));
+    test_base::set(None);
+}
+
+/// The price cap follows the hosts that keep nothing. The public list's
+/// price can be far below all of theirs, as it was on 2026-12-29: twice
+/// that left no host at all.
+#[test]
+fn the_price_cap_leaves_hosts_that_keep_nothing() {
+    let _k = with_key();
+    let list = json!({ "data": [{ "id": "x/capped", "name": "X: Capped", "pricing": { "prompt": "0.000000015", "completion": "0.00000006" }, "supported_parameters": ["tools"] }] });
+    let host = |p: &str, c: &str, tier: Value, tools: &str| json!({ "model_id": "x/capped", "pricing": { "prompt": p, "completion": c }, "service_tier": tier, "supported_parameters": [tools, "max_tokens"] });
+    let other = json!({ "model_id": "x/other", "pricing": { "prompt": "1", "completion": "1" }, "service_tier": null, "supported_parameters": ["tools", "max_tokens"] });
+    let usual = vec![
+        host("0.0000001", "0.0000004", json!(null), "tools"),
+        host("0.00000002", "0.00000022", json!(null), "tools"),
+        host("0.0000003", "0.0000012", json!(null), "tools"),
+        host("0.000009", "0.000009", json!("priority"), "tools"),
+        host("0.000008", "0.000008", json!(null), "seed"),
+        other.clone(),
+    ];
+    // The cap a question for it carries, in dollars per million tokens.
+    let cap = |hosts: Vec<Value>| {
+        let f = fake(vec![(200, "", list.to_string()), (200, "", json!({ "data": hosts }).to_string())]);
+        LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let b = body(&ask_for("x/capped", 0.05), &messages(), &[], false, 0.);
+        assert_eq!((&b["provider"]["zdr"], &b["provider"]["data_collection"], &b["provider"]["require_parameters"]), (&json!(true), &json!("deny"), &json!(true)));
+        let got = f.got.lock().unwrap();
+        assert_eq!(got.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(), ["/api/v1/models", "/api/v1/endpoints/zdr"]);
+        assert!(got.iter().all(|g| !g.headers.to_lowercase().contains("authorization")), "without the key");
+        let of = |k: &str| (b["provider"]["max_price"][k].as_f64().unwrap() * 1000.).round() / 1000.;
+        (of("prompt"), of("completion"))
+    };
+    assert_eq!(cap(usual.clone()), (0.2, 0.8), "twice the middle one's");
+    // One very dear host among them moves nothing; one alone can't ask
+    // more than 20 times the public price; of two, the lower counts.
+    let dear = host("0.0001", "0.0005", json!(null), "tools");
+    let mut with_dear = usual.clone();
+    with_dear.push(dear.clone());
+    assert_eq!(cap(with_dear), (0.2, 0.8));
+    assert_eq!(cap(vec![dear.clone()]), (0.3, 1.2));
+    assert_eq!(cap(vec![dear, usual[0].clone()]), (0.2, 0.8));
+    // None of ours in the list: the public price.
+    assert_eq!(cap(vec![other]), (0.03, 0.12));
+    // The host list unreadable: the same, and read again the next time.
+    let good = json!({ "data": usual }).to_string();
+    fake(vec![(200, "", list.to_string()), (500, "", String::new()), (200, "", list.to_string()), (200, "", good)]);
+    assert_eq!(ask_for("x/capped", 0.05).list_price, Some((0.000000015, 0.00000006)));
+    assert_eq!(ask_for("x/capped", 0.05).list_price, Some((0.0000001, 0.0000004)));
+    LIST.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    test_base::set(None);
+}
+
+/// "Off" goes only to a model that can: another keeps its own thinking.
+#[test]
+fn thinking_is_switched_off_only_where_it_can_be() {
+    let effort = |always: bool, e: &str| body(&Ask { always_thinks: always, effort: Some(e.into()), ..ask() }, &messages(), &[], false, 0.)["reasoning"]["effort"].clone();
+    assert_eq!((effort(false, "none"), effort(true, "none"), effort(true, "low")), (json!("none"), json!(null), json!("low")));
+    let list = json!({ "data": [{ "id": "x/a", "pricing": { "prompt": "1", "completion": "1" }, "reasoning": { "mandatory": true } }, { "id": "x/b", "pricing": { "prompt": "1", "completion": "1" } }] });
+    assert_eq!(parse_models(&list).iter().map(|m| m.always_thinks).collect::<Vec<_>>(), [true, false]);
+}
+
+/// Which models may stop early at the limit, by price alone (dollars per
+/// million, 2026-12-29).
+#[test]
+fn a_dear_model_may_stop_early_at_the_limit() {
+    let early = |r: f64, w: f64, limit: f64| stops_early((r / 1e6, w / 1e6), limit);
+    assert!(early(2., 10., 0.05) && !early(2., 10., 0.25));
+    assert!(!early(0.1, 0.5, 0.05) && !early(0.75, 3.75, 0.05));
+}
+
+/// Offline, a model not read yet isn't said to be gone.
+#[test]
+fn a_list_that_can_t_be_read_says_nothing_is_gone() {
+    let _k = with_key();
+    fake(vec![(500, "", String::new())]);
+    let a = ask_for("x/new-one", 0.05);
+    assert!(!a.gone && a.list_price.is_none());
+    // Nor by an answer that isn't a list; only by a list without it, and
+    // then not for a name with a `:` ending, which no list has.
+    fake(vec![(200, "", json!({ "oops": true }).to_string())]);
+    assert!(!ask_for("x/new-one", 0.05).gone);
+    let list = || json!({ "data": [{ "id": "x/a", "pricing": { "prompt": "1", "completion": "1" } }] }).to_string();
+    fake(vec![(200, "", list()), (500, "", String::new()), (200, "", list()), (500, "", String::new())]);
+    assert!(ask_for("x/new-one", 0.05).gone);
+    assert!(!ask_for("x/a:nitro", 0.05).gone);
     test_base::set(None);
 }
 
@@ -442,7 +708,7 @@ fn a_model_without_a_known_price_is_never_asked() {
     assert_eq!(a.list_price, None);
     let (events, ran) = turn(&a, |_, _| Ok(String::new()));
     assert!(ran.is_empty());
-    assert!(error_of(&events).contains("OpenRouter's price for this model couldn't be read, so nothing was sent."), "{events:?}");
+    assert!(error_of(&events).contains("OpenRouter doesn\u{2019}t have typed-model-not-in-the-list any more"), "{events:?}");
     let got = f.got.lock().unwrap();
     assert!(got.iter().all(|g| !g.path.ends_with("/chat/completions")), "{:?}", got.iter().map(|g| &g.path).collect::<Vec<_>>());
     test_base::set(None);
@@ -479,7 +745,8 @@ fn an_empty_answer_is_never_silent() {
         })
         .to_string();
         fake(vec![(200, "", tool_call("read_note", json!({ "id_or_slug": "1" }), 0.0004)), (200, "", empty)]);
-        let (events, ran) = turn(&ask(), |_, _| Ok("a note".into()));
+        // Not known to think: not asked again.
+        let (events, ran) = turn(&Ask { thinks: None, ..ask() }, |_, _| Ok("a note".into()));
         assert_eq!(ran, ["read_note"]);
         let e = error_of(&events);
         assert!(e.contains(words) && e.contains("$0.0029"), "{finish}: {events:?}");
@@ -563,16 +830,190 @@ fn reasoning_goes_back_with_the_calls() {
 /// answer: up to 65,536 tokens, with no cap on the thinking sent.
 #[test]
 fn a_step_has_room_to_think_and_answer() {
-    let b = body(&ask(), &messages(), &tools(), false, 0.0);
+    let b = body(&plain(), &messages(), &tools(), false, 0.0);
     assert_eq!(b["max_tokens"], 65_536);
     assert!(b.get("reasoning").is_none(), "{b}");
+}
+
+/// `ask()`, for a model that doesn't think.
+fn plain() -> Ask {
+    Ask { thinks: Some(false), ..ask() }
+}
+
+/// A step that may think long gets half, so there's room to ask again;
+/// one that thinks little or not at all gets it all, and little room
+/// isn't halved.
+#[test]
+fn a_step_that_may_think_long_gets_half_the_room() {
+    let at = |a: Ask| body(&a, &messages(), &tools(), false, 0.0)["max_tokens"].clone();
+    let with = |e: &str| Ask { effort: Some(e.into()), ..ask() };
+    assert_eq!([at(ask()), at(with("high")), at(with("low")), at(with("none")), at(plain())], [32_768, 32_768, 65_536, 65_536, 65_536]);
+    // The question that found it: 62,500 tokens, and no answer.
+    let real = Ask { list_price: Some((0.0000001, 0.0000004)), limit: 0.05, ..ask() };
+    assert_eq!(at(real), 31_250);
+    let dear = |out: f64| Ask { list_price: Some((0.000001, out)), limit: 0.05, ..ask() };
+    assert_eq!(at(dear(0.00001)), 2_500);
+    assert_eq!(at(dear(0.00000125)), 16_000);
+    assert_eq!(at(Ask { always_thinks: true, ..with("none") }), 32_768, "Off does nothing for it");
+}
+
+/// A step cut off, `out` tokens for `cost`, after reading `read`.
+fn cut_step(message: Value, read: u64, out: u64, cost: f64) -> String {
+    json!({ "provider": "Some Host", "choices": [{ "finish_reason": "length", "message": message }],
+        "usage": { "prompt_tokens": read, "completion_tokens": out, "completion_tokens_details": { "reasoning_tokens": out }, "cost": cost } })
+    .to_string()
+}
+
+/// Out of room while it thought: asked once more, without thinking, in
+/// what's left of the limit after the first try and reading it all again.
+#[test]
+fn out_of_room_while_thinking_asks_once_more_without() {
+    let _k = with_key();
+    let real = Ask { list_price: Some((0.0000001, 0.0000004)), limit: 0.05, ..ask() };
+    let thought = || cut_step(json!({ "role": "assistant", "content": null, "reasoning": "hmm" }), 10_000, 31_250, 0.0135);
+    let f = fake(vec![(200, "", thought()), (200, "", text("Here.", Some(0.002)))]);
+    let (events, _) = turn(&real, |_, _| Ok(String::new()));
+    assert_eq!(events[0], Event::Text("Here.".into()), "{events:?}");
+    let Some(Event::Done(spent)) = events.last() else { panic!("{events:?}") };
+    assert!((spent.cost.unwrap() - 0.0155).abs() < 1e-9, "both are counted: {spent:?}");
+    let got: Vec<Value> = f.got.lock().unwrap().iter().map(|g| serde_json::from_str(&g.body).unwrap()).collect();
+    assert!(got[0].get("reasoning").is_none());
+    assert_eq!(got[1]["reasoning"], json!({ "effort": "none" }));
+    assert_eq!(got[0]["messages"], got[1]["messages"], "its thinking isn't sent back");
+    // (0.05 - 0.0135 - 10,000 x 0.0000002) / 0.0000008
+    let room = got[1]["max_tokens"].as_u64().unwrap();
+    assert!((43_124..=43_125).contains(&room), "{room}");
+
+    // In vain: said once, with what both cost, and no third try.
+    let f = fake(vec![(200, "", thought()), (200, "", thought()), (200, "", text("never", Some(0.1)))]);
+    let (events, _) = turn(&real, |_, _| Ok(String::new()));
+    assert_eq!(
+        error_of(&events),
+        "DeepSeek V4.1 Flash 1214 ran out of room before it got to an answer, and that cost $0.03. Ask for a smaller part first, or choose another model."
+    );
+    assert_eq!(f.got.lock().unwrap().len(), 2);
+    test_base::set(None);
+}
+
+/// An answer cut off at the half it had goes on in the rest, once, right
+/// after what's shown; cut again, it says so.
+#[test]
+fn an_answer_cut_at_half_the_room_goes_on() {
+    let _k = with_key();
+    let part = |t: &str| cut_step(json!({ "role": "assistant", "content": t, "reasoning": "hmm" }), 50, 32_768, 0.02);
+    let f = fake(vec![(200, "", part("One, tw")), (200, "", text("o, three.", Some(0.001)))]);
+    let (events, _) = turn(&ask(), |_, _| Ok(String::new()));
+    assert_eq!(events[..2], [Event::Text("One, tw".into()), Event::Text("o, three.".into())], "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
+    let got: Vec<Value> = f.got.lock().unwrap().iter().map(|g| serde_json::from_str(&g.body).unwrap()).collect();
+    let sent = got[1]["messages"].as_array().unwrap();
+    assert_eq!(sent[sent.len() - 2], json!({ "role": "assistant", "content": "One, tw" }));
+    assert_eq!(sent[sent.len() - 1], json!({ "role": "user", "content": GO_ON }));
+    assert_eq!((got[1]["max_tokens"].clone(), got[1]["reasoning"]["effort"].clone()), (json!(65_536), json!("none")), "all that's left");
+
+    let f = fake(vec![(200, "", part("One, tw")), (200, "", part("o, thr")), (200, "", text("never", Some(0.1)))]);
+    let (events, _) = turn(&ask(), |_, _| Ok(String::new()));
+    assert!(error_of(&events).starts_with("It was cut off here:"), "{events:?}");
+    assert_eq!(f.got.lock().unwrap().len(), 2, "once only");
+
+    fake(vec![(200, "", part("One, tw")), (200, "", text("", Some(0.001)))]);
+    let (events, _) = turn(&ask(), |_, _| Ok(String::new()));
+    assert!(error_of(&events).contains("the end is missing"), "{events:?}");
+    test_base::set(None);
+}
+
+/// A model whose thinking can't be switched off is asked again with the
+/// least; one already at the least, or that doesn't think, isn't.
+#[test]
+fn asked_again_with_less_thinking_only_where_there_is_less() {
+    let _k = with_key();
+    let with = |always: bool, e: Option<&str>| Ask { always_thinks: always, effort: e.map(str::to_string), ..ask() };
+    for (a, second) in [
+        (with(true, None), Some("low")),
+        (with(false, Some("high")), Some("none")),
+        (with(false, Some("low")), Some("none")),
+        (with(true, Some("low")), None),
+        // Off does nothing there: it thinks at its own level.
+        (with(true, Some("none")), Some("low")),
+        (with(false, Some("none")), None),
+        (plain(), None),
+    ] {
+        let f = fake(vec![(200, "", cut_step(json!({ "role": "assistant", "content": "" }), 50, 900, 0.001)), (200, "", text("ok", Some(0.001)))]);
+        turn(&a, |_, _| Ok(String::new()));
+        let got = f.got.lock().unwrap();
+        let sent = got.get(1).map(|g| serde_json::from_str::<Value>(&g.body).unwrap()["reasoning"]["effort"].as_str().unwrap().to_string());
+        assert_eq!(sent.as_deref(), second, "{a:?}");
+    }
+    test_base::set(None);
+}
+
+/// Too little of the limit left for a useful answer: not asked again, and
+/// it says so. There, a higher limit does help.
+#[test]
+fn too_little_left_isnt_asked_again() {
+    let _k = with_key();
+    let dear = Ask { list_price: Some((0.000001, 0.00001)), limit: 0.05, ..ask() };
+    let f = fake(vec![(200, "", cut_step(json!({ "role": "assistant", "content": "" }), 50, 2_500, 0.025)), (200, "", text("never", Some(0.1)))]);
+    let (events, _) = turn(&dear, |_, _| Ok(String::new()));
+    let e = error_of(&events);
+    assert!(e.contains("that cost $0.03; too little of your price limit was left to try again.") || e.contains("that cost $0.02; too little of your price limit was left to try again."), "{e}");
+    assert!(e.contains("raise your price limit in Settings"), "{e}");
+    assert!(!e.contains("So far"), "{e}");
+    assert_eq!(f.got.lock().unwrap().len(), 1);
+    // So too in the middle of a call.
+    let call = json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "add_page", "arguments": "{\"ht" } }] });
+    fake(vec![(200, "", cut_step(call, 50, 2_500, 0.025))]);
+    let (events, ran) = turn(&dear, |_, _| Ok(String::new()));
+    let e = error_of(&events);
+    assert!(ran.is_empty() && e.contains("nothing was changed; too little of your price limit was left to try again."), "{e}");
+    test_base::set(None);
+}
+
+/// A call cut off while it may think long: none of it is run; asked again
+/// without thinking, the whole call is, once.
+#[test]
+fn a_cut_off_call_is_asked_again_and_only_the_whole_one_runs() {
+    let _k = with_key();
+    let half = json!({ "role": "assistant", "content": null, "tool_calls": [
+        { "id": "c1", "type": "function", "function": { "name": "add_page", "arguments": "{\"note\":7,\"html\":\"<p>ha" } }
+    ] });
+    fake(vec![(200, "", cut_step(half, 50, 32_768, 0.02)), (200, "", tool_call("add_page", json!({ "note": 7, "html": "<p>whole</p>" }), 0.001)), (200, "", text("Done.", Some(0.001)))]);
+    let args = Mutex::new(Vec::new());
+    let (events, ran) = turn(&ask(), |_, a| {
+        args.lock().unwrap().push(a["html"].clone());
+        Ok(String::new())
+    });
+    assert_eq!(ran, ["add_page"], "{events:?}");
+    assert_eq!(args.into_inner().unwrap(), [json!("<p>whole</p>")]);
+    assert!(!events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
+    test_base::set(None);
+}
+
+/// What the log keeps of a failed step: numbers and names, never the
+/// thinking, the answer or the question.
+#[test]
+fn a_failed_step_is_logged_in_numbers_only() {
+    let _k = with_key();
+    let dir = std::env::temp_dir().join(format!("lsa-orlog-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::persistence::use_test_dir(&dir);
+    std::fs::write(dir.join(LOG), "old\n".repeat(LOG_LINES + 5)).unwrap();
+    fake(vec![(200, "", cut_step(json!({ "role": "assistant", "content": null, "reasoning": "SECRET" }), 10_000, 32_768, 0.0135)), (200, "", text("ANSWER", Some(0.001)))]);
+    turn(&ask(), |_, _| Ok(String::new()));
+    let log = std::fs::read_to_string(dir.join(LOG)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(log.lines().count(), LOG_LINES);
+    let last = log.lines().last().unwrap();
+    assert!(last.contains("host=Some Host finish=length thinking=own room=32768 in=10000 out=32768 thought=32768 cost=0.013500"), "{last}");
+    assert!(!["SECRET", "ANSWER", "what's in my notes"].iter().any(|w| log.contains(w)), "{last}");
+    test_base::set(None);
 }
 
 /// Each step may write at most what's left of the limit at twice the
 /// list price (at least 256), and never more than 65,536.
 #[test]
 fn a_step_writes_at_most_what_the_limit_has_left() {
-    let cheap = Ask { limit: 0.05, ..ask() };
+    let cheap = Ask { limit: 0.05, ..plain() };
     assert_eq!(body(&cheap, &messages(), &tools(), false, 0.0)["max_tokens"], 41_666);
     // $10 a million out.
     let dear = Ask { list_price: Some((0.000001, 0.00001)), limit: 0.05, ..ask() };
@@ -599,10 +1040,10 @@ fn a_later_step_gets_less() {
 #[test]
 fn each_cap_on_a_step_wins_in_turn() {
     let at = |a: &Ask| body(a, &messages(), &tools(), false, 0.0)["max_tokens"].clone();
-    assert_eq!(at(&Ask { limit: 1.0, ..ask() }), 65_536);
-    assert_eq!(at(&Ask { limit: 0.05, ..ask() }), 41_666);
-    assert_eq!(at(&Ask { limit: 1.0, max_out: Some(8_192), ..ask() }), 8_192);
-    assert_eq!(at(&Ask { limit: 0.05, max_out: Some(943_718), ..ask() }), 41_666);
+    assert_eq!(at(&Ask { limit: 1.0, ..plain() }), 65_536);
+    assert_eq!(at(&Ask { limit: 0.05, ..plain() }), 41_666);
+    assert_eq!(at(&Ask { limit: 1.0, max_out: Some(8_192), ..plain() }), 8_192);
+    assert_eq!(at(&Ask { limit: 0.05, max_out: Some(943_718), ..plain() }), 41_666);
 }
 
 fn cut_off(message: Value) -> String {
@@ -613,13 +1054,13 @@ fn cut_off(message: Value) -> String {
 #[test]
 fn running_out_of_room_names_the_cap() {
     let _k = with_key();
-    let empty = || cut_off(json!({ "role": "assistant", "content": "" }));
+    let words_only = || cut_off(json!({ "role": "assistant", "content": "Part 1" }));
     for (a, words) in [
-        (Ask { limit: 0.05, ..ask() }, "its 41,666 tokens for one step, set by your $0.05 limit; you can raise it in Settings \u{2192} AI"),
-        (Ask { limit: 1.0, ..ask() }, "its 65,536 tokens, the most for one step"),
-        (Ask { limit: 1.0, max_out: Some(8_192), ..ask() }, "its 8,192 tokens, the most this model writes in one step"),
+        (Ask { limit: 0.05, ..plain() }, "its 41,666 tokens for one step, set by your $0.05 limit; you can raise it in Settings \u{2192} AI"),
+        (Ask { limit: 1.0, ..plain() }, "its 65,536 tokens, the most for one step"),
+        (Ask { limit: 1.0, max_out: Some(8_192), ..plain() }, "its 8,192 tokens, the most this model writes in one step"),
     ] {
-        fake(vec![(200, "", empty())]);
+        fake(vec![(200, "", words_only())]);
         let (events, _) = turn(&a, |_, _| Ok(String::new()));
         assert!(error_of(&events).contains(words), "{words}: {events:?}");
     }
@@ -635,7 +1076,7 @@ fn a_cut_off_tool_call_is_never_run() {
         { "id": "c1", "type": "function", "function": { "name": "write_note", "arguments": "{\"id_or_slug\":\"7\",\"markdown\":\"# Part 1\\n1. Wh" } }
     ] }));
     let f = fake(vec![(200, "", call), (200, "", text("never", Some(0.1)))]);
-    let (events, ran) = turn(&Ask { limit: 0.05, ..ask() }, |_, _| Ok(String::new()));
+    let (events, ran) = turn(&Ask { limit: 0.05, ..plain() }, |_, _| Ok(String::new()));
     assert!(ran.is_empty(), "{ran:?}");
     let e = error_of(&events);
     assert!(e.contains("ran out of room while writing") && e.contains("nothing was changed"), "{e}");
@@ -648,7 +1089,7 @@ fn a_cut_off_tool_call_is_never_run() {
 fn cut_off_words_are_kept_and_say_so() {
     let _k = with_key();
     fake(vec![(200, "", cut_off(json!({ "role": "assistant", "content": "Part 1\n1. What comes next" })))]);
-    let (events, _) = turn(&Ask { limit: 0.05, ..ask() }, |_, _| Ok(String::new()));
+    let (events, _) = turn(&Ask { limit: 0.05, ..plain() }, |_, _| Ok(String::new()));
     assert_eq!(events[0], Event::Text("Part 1\n1. What comes next".into()));
     assert!(error_of(&events).starts_with("It was cut off here:"), "{events:?}");
     test_base::set(None);
@@ -660,7 +1101,7 @@ fn cut_off_words_are_kept_and_say_so() {
 fn the_model_is_told_to_write_long_notes_in_parts() {
     let _k = with_key();
     let f = fake(vec![(200, "", text("ok", Some(0.0001)))]);
-    turn(&Ask { limit: 0.05, ..ask() }, |_, _| Ok(String::new()));
+    turn(&Ask { limit: 0.05, ..plain() }, |_, _| Ok(String::new()));
     let b: Value = serde_json::from_str(&f.got.lock().unwrap()[0].body).unwrap();
     let system = b["messages"][0]["content"].as_str().unwrap().to_string();
     assert!(system.starts_with("notes assistant"), "{system}");
@@ -718,19 +1159,16 @@ fn cheapest_host_adds_only_the_sort() {
     assert_eq!((p["zdr"].clone(), p["data_collection"].clone(), p["require_parameters"].clone()), (json!(true), json!("deny"), json!(true)));
 }
 
-/// The cost line says what came out, and how much of it was thinking.
+/// A turn's steps are added up as OpenRouter reports them.
 #[test]
-fn the_cost_line_shows_the_thinking() {
+fn a_turns_steps_are_added_up() {
     let mut s = Spent { model: "M".into(), ..Spent::default() };
-    s.add(&json!({ "prompt_tokens": 900, "completion_tokens": 9000, "completion_tokens_details": { "reasoning_tokens": 8000 }, "cost": 0.002 }), true);
-    s.add(&json!({ "prompt_tokens": 900, "completion_tokens": 7384, "completion_tokens_details": { "reasoning_tokens": 7900 }, "cost": 0.0011 }), false);
-    assert_eq!(s.line(), "$0.0031 \u{b7} 16,384 out, 15,900 of it thinking");
-    let mut plain = Spent { model: "M".into(), ..Spent::default() };
-    plain.add(&json!({ "prompt_tokens": 9, "completion_tokens": 30, "cost": 0.0012 }), true);
-    assert_eq!(plain.line(), "$0.0012 \u{b7} 30 out");
-    let mut unknown = Spent { model: "M".into(), ..Spent::default() };
-    unknown.add(&json!({ "prompt_tokens": 120, "completion_tokens": 30 }), true);
-    assert_eq!(unknown.line(), "120 tokens in, 30 out (no cost reported)");
+    s.add(&json!({ "prompt_tokens": 900, "completion_tokens": 9000, "cost": 0.002 }), true);
+    s.add(&json!({ "prompt_tokens": 900, "completion_tokens": 7384, "cost": 0.0011 }), false);
+    assert_eq!((s.tokens_in, s.tokens_out), (1800, 16_384));
+    assert!((s.cost.unwrap() - 0.0031).abs() < 1e-9);
+    s.add(&json!({ "prompt_tokens": 120, "completion_tokens": 30 }), false);
+    assert_eq!(s.cost, None, "one without a price: not a sum that leaves it out");
 }
 
 // ---- 633: "OpenRouter's answer couldn't be read." ----
@@ -1006,7 +1444,7 @@ fn the_same_title_twice_in_a_chat_is_refused() {
         let b: Value = serde_json::from_str(&got[i].body).unwrap();
         b["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap()["content"].as_str().unwrap().to_string()
     };
-    assert!(back(1).starts_with("FAILED, nothing was done:") && back(1).contains("1697") && back(1).contains("append_to_note"), "{}", back(1));
+    assert!(back(1).starts_with("FAILED, nothing was done:") && back(1).contains("\"id:1697\"") && back(1).contains("append_to_note"), "{}", back(1));
     assert!(back(3).contains("1800"), "made in this turn counts too: {}", back(3));
     assert!(events.iter().any(|e| *e == Event::Made(1800, "Another".into())), "{events:?}");
     // A runaway title is cut where it's repeated.
@@ -1474,6 +1912,7 @@ fn stop_while_only_thinking_arrives_closes_the_connection() {
     let at = closed.recv_timeout(Duration::from_secs(5)).expect("the connection was never closed");
     assert!(at.duration_since(stopped) < Duration::from_millis(1500), "closed {:?} after Stop", at.duration_since(stopped));
     turn.join().unwrap();
+    assert_eq!(seen, [Event::Thinking], "said once, for the line under the question");
     assert!(!seen.iter().any(|e| matches!(e, Event::Text(_))), "thinking was shown as text: {seen:?}");
     assert_eq!(*ran.lock().unwrap(), 0);
 }
@@ -1740,4 +2179,67 @@ fn every_body_built_asks_to_keep_and_collect_nothing() {
             }
         }
     }
+}
+
+/// Every tool switched off (`ai_tools`): the body names none, and no
+/// choice among none.
+#[test]
+fn with_no_tools_the_body_names_none() {
+    for last in [false, true] {
+        let b = body(&ask(), &messages(), &[], last, 0.);
+        assert!(b.get("tools").is_none() && b.get("tool_choice").is_none(), "{b}");
+    }
+    let one = [json!({ "type": "function" })];
+    assert_eq!(body(&ask(), &messages(), &one, true, 0.)["tool_choice"], "none");
+}
+
+// ---- Live: the session's price limit (`live_paid`) ----
+
+/// Each step is held at its most and counts what it cost; one that doesn't
+/// fit any more isn't sent.
+#[test]
+fn a_live_sessions_limit_stops_before_the_step() {
+    use crate::live_paid::{NOT_ANSWERED, Purse};
+    let _k = with_key();
+    let f = fake(vec![(200, "", tool_call("list_notes", json!({}), 0.0990)), (200, "", text("never asked for", Some(0.001)))]);
+    let purse = Purse::new(0.10);
+    let (events, ran) = turn(&Ask { purse: Some(purse.clone()), ..ask() }, |_, _| Ok("1: Alpha".into()));
+    assert_eq!(ran, ["list_notes"]);
+    assert_eq!(f.got.lock().unwrap().len(), 1, "the second step was never sent");
+    assert!(error_of(&events).starts_with(NOT_ANSWERED), "{events:?}");
+    assert!(matches!(events.last(), Some(Event::Done(_))));
+    assert!(purse.over() && (purse.cost().0 - 0.0990).abs() < 1e-9 && purse.cost().1 == 0., "{:?}", purse.cost());
+    test_base::set(None);
+}
+
+/// It writes no more than fits, and the privacy switches are as always.
+#[test]
+fn a_live_step_has_the_room_thats_left() {
+    use crate::live_paid::Purse;
+    let _k = with_key();
+    let f = fake(vec![(200, "", text("Hi.", Some(0.0002)))]);
+    let purse = Purse::new(0.01);
+    turn(&Ask { purse: Some(purse.clone()), ..ask() }, |_, _| Ok(String::new()));
+    let b: Value = serde_json::from_str(&f.got.lock().unwrap()[0].body).unwrap();
+    let room = b["max_tokens"].as_u64().unwrap() as f64;
+    assert!(room >= 1_000. && room * 2. * 0.0000006 <= 0.01, "{room}");
+    assert_eq!((b["provider"]["zdr"].clone(), b["provider"]["data_collection"].clone()), (json!(true), json!("deny")));
+    assert_eq!(purse.cost(), (0.0002, 0.));
+    test_base::set(None);
+}
+
+/// Refused: it cost nothing. Without a price in the answer: its most.
+#[test]
+fn a_live_step_without_a_price_counts_at_its_most() {
+    use crate::live_paid::Purse;
+    let _k = with_key();
+    let _f = fake(vec![(429, "", json!({ "error": { "message": "slow down" } }).to_string())]);
+    let purse = Purse::new(0.50);
+    turn(&Ask { purse: Some(purse.clone()), ..ask() }, |_, _| Ok(String::new()));
+    assert_eq!(purse.cost(), (0., 0.));
+    let _f = fake(vec![(200, "", text("Hi.", None))]);
+    turn(&Ask { purse: Some(purse.clone()), ..ask() }, |_, _| Ok(String::new()));
+    let (cost, most) = purse.cost();
+    assert!(cost == 0. && most > 0.01 && most <= 0.50, "{cost} {most}");
+    test_base::set(None);
 }

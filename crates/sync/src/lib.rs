@@ -12,13 +12,17 @@
 //! transport is blocking: callers run a round on a background thread.
 
 pub mod apply;
+pub mod clock;
 pub mod engine;
+pub mod exact;
 pub mod files;
 pub mod merge;
 mod restate;
-pub use restate::paired_with;
+mod table_merge;
+pub use restate::{paired_with, start_afresh_with, start_over_with};
 
 pub use apply::{apply_batch, apply_batch_with, apply_remote};
+pub use clock::{CLOCK_WORDS, ClockRefusal, ClockReport};
 pub use engine::{APPLY_CHUNK, Crash, HUB_DISK_FULL, Locked, SyncError, SyncReport, is_disk_full, sync_notes, sync_notes_locked, sync_once, sync_once_with};
 pub use files::{FileOptions, FileReport, sync_files};
 pub use learning_skills_store::change::{Change, Op};
@@ -32,7 +36,8 @@ pub enum Event {
     /// Notes whose title, place or body changed here (by uid).
     NotesChanged(Vec<String>),
     /// The same block was edited here and on `device`: theirs was added
-    /// as `block`, right below ours.
+    /// as `block`, right below ours. For a cell of a table, `block` is the
+    /// table, with both versions in the cell.
     Conflict { uid: String, block: i64, device: String },
     /// A deleted note came back because it was edited.
     Restored { uid: String },
@@ -238,6 +243,9 @@ pub struct PushResult {
     pub acked: Option<(u64, String)>,
 }
 
+/// What a device of an account whose library went back to its Mac says.
+pub const WENT_BACK: &str = "Your notes went back to your Mac. Pair this device with it to sync again. Your changes are kept here until then.";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransportError {
     Offline,
@@ -255,6 +263,9 @@ pub enum TransportError {
     /// The library moved to another hub or server (HTTP 409 `moved`);
     /// where to.
     Moved(String),
+    /// The account's library went back to its Mac, over Wi-Fi (HTTP 409
+    /// `went_back`): paired with that Mac, this device goes on.
+    WentBack,
     /// This device was signed out of its account (HTTP 401 `signed_out`):
     /// sign in again. Pending changes are kept for then.
     SignedOut,
@@ -262,6 +273,10 @@ pub enum TransportError {
     /// `HUB_DISK_FULL`, hub-disk-full.md). Like `RetryLater`, the round
     /// stops with nothing marked pushed; unlike it, it says why.
     HubDiskFull(Option<Duration>),
+    /// A change's clock is too far ahead of the hub's, or isn't one (HTTP
+    /// 409 `clock_ahead`, `bad_clock`). Nothing was stored. The round puts
+    /// it right if it can (`clock`), and pulls either way.
+    Clock(ClockRefusal),
 }
 
 impl std::fmt::Display for TransportError {
@@ -274,8 +289,10 @@ impl std::fmt::Display for TransportError {
             TransportError::UpgradeRequired => write!(f, "the hub speaks a newer protocol; update the app"),
             TransportError::TooBig(m) => write!(f, "too large for the hub ({m})"),
             TransportError::OverPlan(m) => write!(f, "the account is full ({m})"),
+            TransportError::WentBack => write!(f, "{WENT_BACK}"),
             TransportError::Moved(to) => write!(f, "the library moved to {to}"),
             TransportError::HubDiskFull(_) => write!(f, "{}", engine::HUB_DISK_FULL),
+            TransportError::Clock(r) => write!(f, "{r}"),
             TransportError::SignedOut => write!(f, "signed out: this device was removed from the account; sign in again"),
         }
     }
@@ -300,6 +317,13 @@ pub trait Transport {
     /// (or a transport that can't say it) pulls as before.
     fn pull_from(&self, from: &Cursor, limit: usize) -> Result<PullResult, TransportError> {
         self.pull(from.after, limit)
+    }
+
+    /// The hub's time as its last answer said it, and this device's then,
+    /// both in milliseconds (HTTP's `Date`). `None`: it didn't say, or the
+    /// hub runs on this device's own clock.
+    fn hub_time(&self) -> Option<(u64, u64)> {
+        None
     }
 
     /// Whether the hub reads chat changes (8a: its `hello` says

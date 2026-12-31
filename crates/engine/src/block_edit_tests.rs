@@ -292,3 +292,32 @@ fn the_trim_leaves_a_code_run_at_the_end_as_it_is() {
     e.set_block_runs(uid.clone(), id, vec![code("a "), plain("  ")], None).unwrap();
     assert_eq!(e.block_runs(uid.clone(), id).unwrap(), vec![code("a ")]);
 }
+
+/// Every mark at once says what `has` says of each: at a caret what's
+/// typed next would have, on a selection what all of it has.
+#[test]
+fn the_marks_on_are_what_has_says_of_each() {
+    let e = engine("edit-marks-on");
+    let (uid, id) = note(&e, "a **b *c*** `d` ~~e~~\n");
+    let mut ed = e.open_block_edit(uid, id).unwrap();
+    assert_eq!(ed.text(), "a b c d e");
+    let on = |b, i, c, s| MarksOn { bold: b, italic: i, code: c, strike: s };
+    for (from, to, want) in [
+        (1, 1, on(false, false, false, false)),
+        (3, 3, on(true, false, false, false)),
+        (5, 5, on(true, true, false, false)),
+        (2, 5, on(true, false, false, false)),
+        (4, 5, on(true, true, false, false)),
+        (0, 5, on(false, false, false, false)),
+        (6, 7, on(false, false, true, false)),
+        (8, 9, on(false, false, false, true)),
+    ] {
+        ed.select(from, to);
+        assert_eq!(ed.marks_on(), want, "{from}..{to}");
+        let each = [Mark::Bold, Mark::Italic, Mark::Code, Mark::Strike].map(|m| ed.has(m));
+        assert_eq!(each, [want.bold, want.italic, want.code, want.strike], "{from}..{to}");
+    }
+    ed.select(1, 1);
+    ed.toggle(Mark::Italic);
+    assert_eq!(ed.marks_on(), on(false, true, false, false), "toggled for what's typed next");
+}

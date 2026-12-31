@@ -118,6 +118,10 @@ pub struct SyncReport {
     /// Notes (uids) whose change the hub refused as too large: kept
     /// pending, to go once the note is shorter. Everything else went.
     pub too_big: Vec<String>,
+    /// Notes (uids) with a change no device could take
+    /// (`apply::takeable`), refused by the server: kept pending. Everything
+    /// else went.
+    pub not_taken: Vec<String>,
     /// Chat changes (8a) the hub refused this round: kept pending; the
     /// notes went on.
     pub chats_refused: usize,
@@ -129,6 +133,30 @@ pub struct SyncReport {
     pub started_over: Option<crate::StartOver>,
     /// Notes whose state this device sent again in that start over.
     pub restated: usize,
+    /// What the round found out about the clocks (hub-clock-check.md).
+    pub clock: crate::ClockReport,
+    /// The account has no room (402), in the server's words: what's
+    /// waiting stays, and what others changed still came.
+    pub over_plan: Option<String>,
+    /// The other side's disk is full (507): the same. Said as the round's
+    /// error by `sync_once` when nothing else happened in it.
+    pub hub_full: Option<TransportError>,
+}
+
+impl SyncReport {
+    /// Nothing more goes this round: there's no room for it.
+    fn no_room(&self) -> bool {
+        self.over_plan.is_some() || self.hub_full.is_some()
+    }
+
+    /// The round's error if the other side is full and nothing came:
+    /// what came is told first, and the next round says it.
+    fn or_full(mut self) -> Result<SyncReport, SyncError> {
+        match self.hub_full.take() {
+            Some(e) if self.events.is_empty() => Err(e.into()),
+            full => Ok(SyncReport { hub_full: full, ..self }),
+        }
+    }
 }
 
 /// What a push batch holds: each kind goes in batches of its own.
@@ -171,11 +199,11 @@ pub enum Crash {
 /// picture that can't move now doesn't fail the round: the notes are
 /// synced, and `files.stopped` says why the pictures stopped.
 pub fn sync_once(conn: &Connection, t: &dyn Transport) -> Result<SyncReport, SyncError> {
-    let mut report = sync_once_with(conn, t, None)?;
+    let mut report = rounds(conn, t, None)?;
     let files = crate::sync_files(conn, t, &crate::FileOptions::default())?;
     report.events.extend(files.ready.iter().map(|n| Event::AssetReady { name: n.clone() }));
     report.files = files;
-    Ok(report)
+    report.or_full()
 }
 
 /// The notes' part of a round only (the pictures: `sync_files`).
@@ -184,7 +212,7 @@ pub fn sync_notes(conn: &Connection, t: &dyn Transport) -> Result<SyncReport, Sy
 }
 
 pub fn sync_once_with(conn: &Connection, t: &dyn Transport, crash: Option<Crash>) -> Result<SyncReport, SyncError> {
-    rounds(conn, t, crash)
+    rounds(conn, t, crash)?.or_full()
 }
 
 /// The database during a round, for a caller that shares it: each step
@@ -279,15 +307,19 @@ fn push(
     if db.run(|conn| Ok(crate::restate::is_on(conn)))? {
         return Ok(0);
     }
+    // No room there: nothing more goes this round.
+    if report.no_room() {
+        return Ok(0);
+    }
     let mut stale = push_kind(db, t, crash, report, Lane::Notes, titles, checked)?;
     let pending = |like: &'static str| {
         db.run(move |conn| Ok(conn.query_row("SELECT 1 FROM pending_changes WHERE pushed = 0 AND kind LIKE ? LIMIT 1", [like], |_| Ok(())).optional()?.is_some()))
     };
     // A hub that can't say: these wait, the notes went.
-    if pending("chat_%")? && t.reads_chats().unwrap_or(false) {
+    if !report.no_room() && pending("chat_%")? && t.reads_chats().unwrap_or(false) {
         stale += push_kind(db, t, crash, report, Lane::Chats, titles, checked)?;
     }
-    if pending("ai_access")? && t.reads_ai_access().unwrap_or(false) {
+    if !report.no_room() && pending("ai_access")? && t.reads_ai_access().unwrap_or(false) {
         stale += push_kind(db, t, crash, report, Lane::AiAccess, titles, checked)?;
     }
     Ok(stale)
@@ -306,13 +338,27 @@ fn push_kind(
 ) -> Result<usize, SyncError> {
     let mut refused: HashSet<String> = HashSet::new();
     let mut stale_total = 0;
-    loop {
+    // Refused for the clocks, with nothing to be done here: every push
+    // would be. The pull goes on.
+    while !report.clock.refused {
         // What goes, marked sent (an edit from now on is a change of its
         // own), with the payload as sent (its `base_rev` set now).
-        let batch = db.run(|conn| {
-            let batch = next_batch(conn, &refused, lane)?;
-            learning_skills_store::in_tx(conn, || {
+        // `first`: those never sent before. Refused, only they are unsent
+        // again: the hub may hold another (its answer was lost).
+        let (batch, first) = db.run(|conn| {
+            let (mut batch, mut first) = (vec![], HashSet::new());
+            if conn.query_row("SELECT 1 FROM pending_changes WHERE pushed = 0 LIMIT 1", [], |_| Ok(())).optional()?.is_none() {
+                return Ok((batch, first));
+            }
+            // Read with nobody else writing: a save between the read and
+            // the mark, that put newer words into an unsent change, would
+            // be undone in it, and those words never sent.
+            learning_skills_store::in_write_tx(conn, || {
+                batch = next_batch(conn, &refused, &report.clock.aside, lane)?;
                 for c in &batch {
+                    if conn.query_row("SELECT sent = 0 FROM pending_changes WHERE change_id = ?", [&c.id], |r| r.get(0))? {
+                        first.insert(c.id.clone());
+                    }
                     conn.execute(
                         "UPDATE pending_changes SET sent = 1, payload = ? WHERE change_id = ?",
                         params![c.to_json(), c.id],
@@ -320,18 +366,34 @@ fn push_kind(
                 }
                 Ok(())
             })?;
-            Ok(batch)
+            Ok((batch, first))
         })?;
         if batch.is_empty() {
             return Ok(stale_total);
         }
         let result = match t.push(&batch) {
+            // Put right, it goes again; if not, it waits.
+            Err(TransportError::Clock(r)) => {
+                db.run(|conn| Ok(report.clock.on_refusal(conn, &batch, &r)?))?;
+                continue;
+            }
+            // No room in the account: kept, for when there is. The pull
+            // goes on.
+            Err(TransportError::OverPlan(m)) => {
+                report.over_plan = Some(m);
+                return Ok(stale_total);
+            }
+            // No room on its disk: the same.
+            Err(e @ TransportError::HubDiskFull(_)) => {
+                report.hub_full = Some(e);
+                return Ok(stale_total);
+            }
             // A chat or AI-access batch refused: kept, unsent, for a later
             // round.
             Err(TransportError::Permanent(_) | TransportError::TooBig(_)) if lane != Lane::Notes => {
                 db.run(|conn| {
                     Ok(learning_skills_store::in_tx(conn, || {
-                        for c in &batch {
+                        for c in batch.iter().filter(|c| first.contains(&c.id)) {
                             conn.execute("UPDATE pending_changes SET sent = 0 WHERE change_id = ?", params![c.id])?;
                         }
                         Ok(())
@@ -347,11 +409,25 @@ fn push_kind(
             // Too large: kept, unsent, to go once the note is shorter.
             // That note waits this round; the others go on.
             Err(TransportError::TooBig(_)) => {
-                if let Some(uid) = db.run(|conn| Ok(refused_too_big(conn, &batch)?))? {
-                    refused.insert(uid.clone());
-                    if !report.too_big.contains(&uid) {
-                        report.too_big.push(uid);
+                if let Some(big) = batch.iter().max_by_key(|c| c.to_json().len()) {
+                    db.run(|conn| Ok(keep_refused(conn, big, &batch, &first)?))?;
+                    refused.insert(big.uid.clone());
+                    if !report.too_big.contains(&big.uid) {
+                        report.too_big.push(big.uid.clone());
                     }
+                }
+                continue;
+            }
+            // One in it that no device could take: that note waits, and the
+            // others go on. Refused for anything else, the round ends.
+            Err(TransportError::Permanent(m)) => {
+                let Some(bad) = batch.iter().find(|c| !crate::apply::takeable(c)) else {
+                    return Err(TransportError::Permanent(m).into());
+                };
+                db.run(|conn| Ok(keep_refused(conn, bad, &batch, &first)?))?;
+                refused.insert(bad.uid.clone());
+                if !report.not_taken.contains(&bad.uid) {
+                    report.not_taken.push(bad.uid.clone());
                 }
                 continue;
             }
@@ -411,19 +487,20 @@ fn push_kind(
             }
         }
     }
+    Ok(stale_total)
 }
 
-/// The hub refused `batch` as too large: it stored none of it, so all of
-/// it is unsent again. The biggest change is the one too large. Its
+/// The hub refused `batch` for `big` (too large, or one no device could
+/// take): it stored none of it, so that one, and what it never got before
+/// (`first`), is unsent again. Its
 /// note's newest unsent body goes into it, and that note's later unsent
 /// body changes go (each carries the whole body, so nothing is lost):
 /// the change keeps its place, and the next edit goes into it too
 /// (`coalesce_body`, which takes the newest unsent one). A creation is
-/// treated the same way. Returns that note's uid.
-fn refused_too_big(conn: &Connection, batch: &[Change]) -> rusqlite::Result<Option<String>> {
-    let Some(big) = batch.iter().max_by_key(|c| c.to_json().len()) else { return Ok(None) };
+/// treated the same way.
+fn keep_refused(conn: &Connection, big: &Change, batch: &[Change], first: &HashSet<String>) -> rusqlite::Result<()> {
     learning_skills_store::in_tx(conn, || {
-        for c in batch {
+        for c in batch.iter().filter(|c| c.id == big.id || first.contains(&c.id)) {
             conn.execute("UPDATE pending_changes SET sent = 0 WHERE change_id = ?", params![c.id])?;
         }
         let rows: Vec<(String, String)> = conn
@@ -452,20 +529,21 @@ fn refused_too_big(conn: &Connection, batch: &[Change]) -> rusqlite::Result<Opti
             conn.execute("DELETE FROM pending_changes WHERE change_id = ?", params![id])?;
         }
         Ok(())
-    })?;
-    Ok(Some(big.uid.clone()))
+    })
 }
 
 /// The next changes to push: oldest first, not yet pushed; of each note's
 /// body changes only the first, made over the note's version now, and
 /// nothing of that note after it; none of a note the hub just refused one
 /// of.
+/// `aside`: changes that wait for their time (`clock::set_aside`), and
+/// with them what's made after them for the same note.
 /// `lane`: only the changes of that kind.
-fn next_batch(conn: &Connection, refused: &HashSet<String>, lane: Lane) -> rusqlite::Result<Vec<Change>> {
-    let rows: Vec<String> = conn
-        .prepare("SELECT payload FROM pending_changes WHERE pushed = 0 ORDER BY rowid")?
-        .query_map([], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
+fn next_batch(conn: &Connection, refused: &HashSet<String>, aside: &HashSet<String>, lane: Lane) -> rusqlite::Result<Vec<Change>> {
+    // One at a time, no further than the batch: a big first sync has them
+    // all waiting, and saves wait while this reads.
+    let mut stmt = conn.prepare("SELECT payload FROM pending_changes WHERE pushed = 0 ORDER BY rowid")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     let mut out = Vec::new();
     let mut bytes = 0;
     let mut body_seen: HashSet<String> = HashSet::new();
@@ -473,8 +551,12 @@ fn next_batch(conn: &Connection, refused: &HashSet<String>, lane: Lane) -> rusql
     // hub gets each note's changes in the order they were made.
     let mut held: HashSet<String> = HashSet::new();
     for p in rows {
-        let Some(mut c) = Change::from_json(&p) else { continue };
+        let Some(mut c) = Change::from_json(&p?) else { continue };
         if Lane::of(&c.op) != lane || refused.contains(&c.uid) || held.contains(&c.uid) {
+            continue;
+        }
+        if aside.contains(&c.id) {
+            held.insert(c.uid.clone());
             continue;
         }
         // Changes the hub checks against the note's version (and the
@@ -567,6 +649,11 @@ fn pull(db: &impl Locked, t: &dyn Transport, crash: Option<Crash>, report: &mut 
         let (from, restating) = db.run(|conn| Ok((cursor_in(conn), crate::restate::is_on(conn))))?;
         let cursor = from.after;
         let r = t.pull_from(&from, PULL_LIMIT)?;
+        // Before anything is applied: how far this device's clock may
+        // follow another's goes by it (`log::observe`).
+        if let Some((hub, own)) = t.hub_time() {
+            db.run(|conn| Ok(report.clock.saw(conn, hub, own)?))?;
+        }
         if let Some(why) = r.start_over {
             // From the start, there's nothing to start over from: a hub
             // that says so anyway isn't one to follow round and round.
@@ -590,12 +677,16 @@ fn pull(db: &impl Locked, t: &dyn Transport, crash: Option<Crash>, report: &mut 
             // The last chunk takes the answer's cursor (past rows it
             // skipped, if any); the others stop at their own last change.
             let to = if i == last { r.next_cursor } else { chunk[chunk.len() - 1].seq };
-            let events = db.run_apply(|conn| {
+            // Told even if what follows the batch fails: it's stored then,
+            // and the next pull finds it applied and says nothing of it.
+            let mut stored = vec![];
+            let applied = db.run_apply(|conn| {
                 let events =
                     if restating { crate::apply::apply_batch_restating(conn, chunk, titles)? } else { crate::apply_batch_with(conn, chunk, titles)? };
                 if crash == Some(Crash::AfterApply) {
                     return Err(SyncError::Crashed);
                 }
+                stored = events.clone();
                 let saved = read_meta_in(conn, log::META_CURSOR).and_then(|s| s.parse::<u64>().ok());
                 if saved.is_none_or(|c| to > c) {
                     write_meta_in(conn, log::META_CURSOR, &to.to_string())?;
@@ -603,9 +694,11 @@ fn pull(db: &impl Locked, t: &dyn Transport, crash: Option<Crash>, report: &mut 
                     if let Some(p) = chunk.iter().find(|p| p.seq == to) {
                         write_meta_in(conn, log::META_CURSOR_ID, &p.change.id)?;
                     }
-                    // The log's fingerprint there, in the same transaction
-                    // (restore-cursor-check.md); none from this hub: the
-                    // old one would name another seq, so it goes.
+                    // The log's fingerprint there (restore-cursor-check.md);
+                    // none from this hub: the old one would name another
+                    // seq, so it goes. Each of these is a write of its own,
+                    // after the batch's: one that fails leaves the batch
+                    // stored.
                     match r.fps.get(&to).filter(|fp| crate::valid_fp(fp)) {
                         Some(fp) => write_meta_in(conn, log::META_CURSOR_FP, fp)?,
                         None => {
@@ -614,7 +707,14 @@ fn pull(db: &impl Locked, t: &dyn Transport, crash: Option<Crash>, report: &mut 
                     }
                 }
                 Ok(events)
-            })?;
+            });
+            let events = match applied {
+                Ok(events) => events,
+                Err(e) => {
+                    report.events.extend(stored);
+                    return Err(e);
+                }
+            };
             report.pulled += chunk.len();
             report.events.extend(events);
         }

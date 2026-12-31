@@ -29,7 +29,7 @@ actions!(
         WordLeft, WordRight, SelectWordLeft, SelectWordRight,
         LineStart, LineEnd, SelectLineStart, SelectLineEnd,
         Up, Down, SelectUp, SelectDown,
-        Backspace, Delete, DeleteWordBack, DeleteToLineStart,
+        Backspace, Delete, DeleteWordBack, DeleteToLineStart, DeleteToLineEnd,
         SelectAll, Copy, Cut, Paste, Undo, Redo,
         Cancel, Submit, ShiftSubmit,
     ]
@@ -49,6 +49,7 @@ const UNWRAPPED_W: f32 = 20_000.;
 
 pub fn init(cx: &mut App) {
     super::blink::init(cx);
+    crate::ai_waits::init(cx);
     let c = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("left", Left, c),
@@ -82,6 +83,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-d", Delete, c),
         KeyBinding::new("alt-backspace", DeleteWordBack, c),
         KeyBinding::new("cmd-backspace", DeleteToLineStart, c),
+        KeyBinding::new("ctrl-k", DeleteToLineEnd, c),
         KeyBinding::new("cmd-a", SelectAll, c),
         KeyBinding::new("cmd-c", Copy, c),
         KeyBinding::new("cmd-x", Cut, c),
@@ -222,6 +224,21 @@ impl Buffer {
         self.delete_back_to(to)
     }
 
+    /// ⌃K (with the line's end): the selection, or on to `o`; at the
+    /// line's end, nothing.
+    pub fn delete_on_to(&mut self, o: usize) -> bool {
+        if !self.is_collapsed() {
+            self.insert("");
+            return true;
+        }
+        let o = self.fit(o);
+        if o <= self.caret {
+            return false;
+        }
+        self.replace(self.caret..o, "");
+        true
+    }
+
     /// ⌘⌫ (with the line's start): the selection, or back to `o`.
     pub fn delete_back_to(&mut self, o: usize) -> bool {
         if !self.is_collapsed() {
@@ -332,14 +349,27 @@ pub struct TextField {
     /// The input method's composition, drawn underlined.
     marked: Option<Range<usize>>,
     placeholder: SharedString,
+    /// The placeholder in `color::quiet_line` (a note's "Untitled").
+    quiet_placeholder: bool,
+    /// Said in the placeholder's place for now, in the text's colour.
+    instead: Option<&'static str>,
     /// `Some(n)`: wraps, Enter's ⇧ variant breaks lines, and the field
     /// grows to `n` lines, then scrolls.
     max_lines: Option<usize>,
+    /// Several lines: this tall, whatever the text (the AI panel's, which
+    /// sets it each frame, `field_size`).
+    height: Option<f32>,
+    /// The rows of text last laid out.
+    rows: usize,
+    /// And the placeholder's, while it's empty.
+    empty_rows: usize,
     size: f32,
     line_height: f32,
     /// The text in the colour of what it sits in (a sidebar row's title),
     /// not the usual foreground.
     inherit_color: bool,
+    /// `plain_marks()`.
+    plain_marks: bool,
     /// The colour the text was last drawn in.
     #[cfg(test)]
     pub drawn_color: std::cell::Cell<Option<Hsla>>,
@@ -352,7 +382,6 @@ pub struct TextField {
     takes_files: bool,
     /// A key typed in (OpenRouter's): drawn as `*`, never copied, plain
     /// characters only (so each is one byte, and the stars line up).
-    #[cfg(feature = "openrouter")]
     secret: bool,
     /// A `j` was typed just now: the field before it and after it, and
     /// when (a `k` counts within core's `JK_TIMEOUT`).
@@ -395,10 +424,16 @@ impl TextField {
             buf: Buffer::default(),
             marked: None,
             placeholder: SharedString::default(),
+            quiet_placeholder: false,
+            instead: None,
             max_lines: None,
+            height: None,
+            rows: 1,
+            empty_rows: 1,
             size: 13.,
             line_height: 20.,
             inherit_color: false,
+            plain_marks: false,
             #[cfg(test)]
             drawn_color: std::cell::Cell::new(None),
             weight: FontWeight::NORMAL,
@@ -406,7 +441,6 @@ impl TextField {
             history: History::default(),
             jk: false,
             takes_files: false,
-            #[cfg(feature = "openrouter")]
             secret: false,
             j: None,
             j_untold: false,
@@ -429,14 +463,12 @@ impl TextField {
     }
 
     /// A field for a key: stars, no copying.
-    #[cfg(feature = "openrouter")]
     pub fn secret(mut self) -> Self {
         self.secret = true;
         self
     }
 
     /// Empty, with no undo back to what was in it.
-    #[cfg(feature = "openrouter")]
     pub fn forget(&mut self, cx: &mut Context<Self>) {
         self.buf = Buffer::default();
         self.history = History::default();
@@ -448,15 +480,54 @@ impl TextField {
         cx.notify();
     }
 
+    /// The caret and selected text in the text's colour, not the accent:
+    /// Settings' fields (`color::settings`).
+    pub fn plain_marks(mut self) -> Self {
+        self.plain_marks = true;
+        self
+    }
+
+    /// Tab stops at it (Settings' fields).
+    pub fn tab_stop(mut self) -> Self {
+        self.focus = self.focus.tab_stop(true);
+        self
+    }
+
     pub fn placeholder(mut self, s: impl Into<SharedString>) -> Self {
         self.placeholder = s.into();
         self
+    }
+
+    #[cfg(test)]
+    pub fn placeholder_words(&self) -> &str {
+        &self.placeholder
     }
 
     /// Change the placeholder of a field already made.
     pub fn set_placeholder(&mut self, s: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.placeholder = s.into();
         cx.notify();
+    }
+
+    /// In this frame `h` tall, not as tall as its text.
+    pub fn show_height(&mut self, h: f32) {
+        self.height = Some(h);
+    }
+
+    /// How many rows its text takes, as last laid out.
+    pub fn rows(&self) -> usize {
+        if self.buf.text.is_empty() { self.empty_rows } else { self.rows }
+    }
+
+    /// `s` in the placeholder's place, in the text's colour; `None`: the
+    /// placeholder again.
+    pub fn says_instead(&mut self, s: Option<&'static str>, cx: &mut Context<Self>) {
+        self.instead = s;
+        cx.notify();
+    }
+
+    pub fn quiet_placeholder(&mut self, on: bool) {
+        self.quiet_placeholder = on;
     }
 
     /// Wrap, take ⇧Enter as a line break, grow to `max_lines`, then scroll.
@@ -475,9 +546,20 @@ impl TextField {
         &self.buf.text
     }
 
+    /// A number that changes with the text and the caret, and how far right
+    /// the caret was last drawn: 0 at the text's left edge, 1 at its right;
+    /// none in an empty field. (For the snail.)
+    pub fn caret_share(&self) -> (u64, Option<f32>) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (&self.buf.text, self.buf.caret).hash(&mut h);
+        let cache = self.cache.borrow();
+        let share = cache.get(&ID).filter(|_| !self.buf.text.is_empty()).map(|l| (l.position_for(self.buf.caret).x - l.bounds.left()) / l.bounds.size.width.max(px(1.)));
+        (h.finish(), share)
+    }
+
     /// What's drawn: the text, or a star for each of a secret's characters.
     fn shown_text(&self) -> String {
-        #[cfg(feature = "openrouter")]
         if self.secret {
             return "*".repeat(self.buf.text.len());
         }
@@ -583,7 +665,6 @@ impl TextField {
 
     /// Incoming text as this field takes it.
     fn accept(&self, s: &str) -> String {
-        #[cfg(feature = "openrouter")]
         if self.secret {
             return s.chars().filter(|c| c.is_ascii_graphic()).collect();
         }
@@ -735,6 +816,15 @@ impl TextField {
         let cache = self.cache.borrow();
         let Some(l) = cache.get(&ID) else { return };
         if self.multi() {
+            let rows = (f32::from(l.bounds.size.height) / self.line_height).round().max(1.) as usize;
+            let was = if self.buf.text.is_empty() { &mut self.empty_rows } else { &mut self.rows };
+            if std::mem::replace(was, rows) != rows {
+                // Drawn again after this frame, as tall as that asks for.
+                if self.height.is_some() {
+                    let me = cx.entity();
+                    cx.defer(move |cx| me.update(cx, |_, cx| cx.notify()));
+                }
+            }
             if !std::mem::take(&mut self.reveal) {
                 return;
             }
@@ -778,7 +868,6 @@ impl TextField {
     // ---- actions ----
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        #[cfg(feature = "openrouter")]
         if self.secret {
             return;
         }
@@ -863,7 +952,8 @@ impl Render for TextField {
         let el = RichTextElement {
             nowrap: false,
             fit: false,
-        selection_color: None,
+            selection_color: self.plain_marks.then(color::settings::selection),
+            caret_color: self.plain_marks.then(color::settings::mark),
             id: ID,
             text: RichText::plain(self.shown_text()),
             spec: TextSpec {
@@ -883,8 +973,8 @@ impl Render for TextField {
             selection: (focused && !self.buf.is_collapsed()).then(|| self.buf.range()),
             show_caret: focused && self.buf.is_collapsed(),
             caret_at_row_end: false,
-            placeholder: (!self.placeholder.is_empty()).then(|| self.placeholder.clone()),
-            placeholder_color: color::placeholder(),
+            placeholder: self.instead.map(SharedString::from).or_else(|| (!self.placeholder.is_empty()).then(|| self.placeholder.clone())),
+            placeholder_color: if self.instead.is_some() { color::foreground() } else if self.quiet_placeholder { color::quiet_line() } else { color::placeholder() },
             marked: self.marked.clone(),
             misspelled: vec![],
             block_caret: false,
@@ -894,7 +984,10 @@ impl Render for TextField {
             Some(n) => div()
                 .id("text-field-scroll")
                 .w_full()
-                .max_h(px(lh * n as f32))
+                .map(|d| match self.height {
+                    Some(h) => d.h(px(h)),
+                    None => d.max_h(px(lh * n as f32)),
+                })
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 .child(el)
@@ -964,6 +1057,10 @@ impl Render for TextField {
             .on_action(cx.listener(|f, _: &DeleteToLineStart, _, cx| {
                 let (s, _) = f.row_bounds();
                 f.edit(EditKind::Other, |b| b.delete_back_to(s), cx)
+            }))
+            .on_action(cx.listener(|f, _: &DeleteToLineEnd, _, cx| {
+                let (_, e) = f.row_bounds();
+                f.edit(EditKind::Other, |b| b.delete_on_to(e), cx)
             }))
             .on_action(cx.listener(|f, _: &SelectAll, _, cx| f.motion(false, |f| f.buf.select_all(), cx)))
             .on_action(cx.listener(|f, _: &Copy, _, cx| f.copy(cx)))
@@ -1128,6 +1225,7 @@ impl EntityInputHandler for TextField {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::ai_waits::key(cx);
         let text = self.accept(text);
         let t = &self.buf.text;
         let composing = live_marked(t, self.marked.clone());
@@ -1176,6 +1274,19 @@ mod tests {
 
     fn at(text: &str, caret: usize) -> Buffer {
         Buffer { text: text.into(), anchor: caret, caret }
+    }
+
+    /// ⌃K: the rest of the line, or the selection; at the end, nothing.
+    #[test]
+    fn ctrl_k_deletes_on_to_the_lines_end() {
+        let mut b = at("one two", 3);
+        assert!(b.delete_on_to(7));
+        assert_eq!((b.text.as_str(), b.caret), ("one", 3));
+        assert!(!b.delete_on_to(3), "at the end: nothing");
+        let mut b = Buffer::new("one two");
+        b.select(0..4);
+        assert!(b.delete_on_to(7));
+        assert_eq!((b.text.as_str(), b.caret), ("two", 0), "a selection goes alone");
     }
 
     #[test]
@@ -1286,7 +1397,7 @@ mod tests {
 /// A secret field (OpenRouter's key) gives macOS stars, never its text:
 /// input methods, dictation and accessibility ask through
 /// `text_for_range`. Cut copies nothing, as Copy doesn't.
-#[cfg(all(test, feature = "openrouter"))]
+#[cfg(test)]
 mod secret_tests {
     use super::{Cut, SelectAll, TextField};
     use gpui::{ClipboardItem, EntityInputHandler, Focusable, TestAppContext};
@@ -1320,9 +1431,14 @@ mod secret_tests {
 /// framed field with the keys has its 1pt border in the ring colour and a
 /// 1pt ring outside it, as the sign-in field had it, 2pt in all, without
 /// moving its text. Buttons get none, as on macOS. The outer ring is
-/// `shadow::focus` (Ink's is a soft glow).
+/// `shadow::focus`.
 pub fn ring<E: Styled>(e: E, focused: bool) -> E {
-    if focused { e.border_color(super::color::ring()).shadow(super::shadow::focus()) } else { e }
+    ring_in(e, focused, super::color::ring())
+}
+
+/// `ring` in `c`: Settings' fields, whose marks aren't the accent.
+pub fn ring_in<E: Styled>(e: E, focused: bool, c: Hsla) -> E {
+    if focused { e.border_color(c).shadow(super::shadow::focus_in(c)) } else { e }
 }
 
 /// `field` has the keys.

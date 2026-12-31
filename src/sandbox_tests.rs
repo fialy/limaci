@@ -81,9 +81,11 @@ fn a_seed_is_copied_with_its_hub_off_and_the_source_unchanged() {
 fn a_test_run_has_its_own_keychain_entry_and_title() {
     set_test_on(false);
     assert_eq!(crate::keychain::service(), "learning-skills-app.account");
+    assert_eq!(crate::keychain::openrouter_service(), "learning-skills-app.openrouter");
     assert_eq!(title("learning-skills-app"), "learning-skills-app");
     set_test_on(true);
     assert_eq!(crate::keychain::service(), "learning-skills-app.account.sandbox", "never the owner's sign-in");
+    assert_eq!(crate::keychain::openrouter_service(), "learning-skills-app.openrouter.sandbox", "never the person's key");
     assert_eq!(title("learning-skills-app"), "learning-skills-app \u{2014} test");
     set_test_on(false);
 }
@@ -240,15 +242,77 @@ fn a_normal_library_still_follows_the_mac() {
 #[test]
 fn only_robora_itself_is_no_test_copy() {
     let exe = |app: &str| PathBuf::from(format!("/x/{app}.app/Contents/MacOS/learning-skills-app"));
-    assert_eq!(crate::APP_ID, "io.github.fialy.robora", "as release.sh and bundle.sh write it");
-    assert_eq!(test_copy(&exe("Robora"), Some(crate::APP_ID)), Ok(None));
+    assert_eq!(crate::APP_ID, "com.limaci.mac", "as release.sh and bundle.sh write it");
+    assert_eq!(test_copy(&exe("Limaci"), Some(crate::APP_ID)), Ok(None));
     assert_eq!(test_copy(Path::new("/x/target/debug/learning-skills-app"), None), Ok(None));
-    for id in ["io.github.fialy.robora.livelytest2", "io.github.fialy.robora.sandbox", "io.github.fialy.Robora", "other"] {
-        assert_eq!(test_copy(&exe("Robora"), Some(id)), Ok(Some(id.into())));
+    for id in ["com.limaci.mac.livelytest2", "com.limaci.mac.sandbox", "com.limaci.Mac", crate::old_app::OLD_APP_ID, "other"] {
+        assert_eq!(test_copy(&exe("Limaci"), Some(id)), Ok(Some(id.into())));
     }
     for id in [None, Some(""), Some(".."), Some("../learning-skills-app"), Some("a/b")] {
-        assert!(test_copy(&exe("Robora"), id).is_err(), "{id:?}");
+        assert!(test_copy(&exe("Limaci"), id).is_err(), "{id:?}");
     }
+}
+
+/// Built as a test copy, it's one wherever its file is and whatever its
+/// Info.plist says: also as a plain binary, or named as Limaci itself.
+#[test]
+fn a_build_for_testing_is_a_test_copy_however_its_started() {
+    let copy = Some("com.limaci.mac.test");
+    for (exe, id) in [
+        ("/x/Limaci Test.app/Contents/MacOS/limaci-test", copy),
+        ("/x/Limaci.app/Contents/MacOS/learning-skills-app", Some(crate::APP_ID)),
+        ("/x/Limaci.app/Contents/MacOS/learning-skills-app", None),
+        ("/Users/x/Desktop/limaci-test", None),
+    ] {
+        assert_eq!(which_copy(copy, Path::new(exe), id), Ok(Some("com.limaci.mac.test".into())), "{exe} {id:?}");
+    }
+    assert_eq!(which_copy(None, Path::new("/x/target/debug/learning-skills-app"), None), Ok(None));
+    for bad in [crate::APP_ID, "", "..", "../learning-skills-app", "a/b"] {
+        assert!(which_copy(Some(bad), Path::new("/x/y"), None).is_err(), "{bad:?}");
+    }
+    // Its folder isn't the real one, nor in it.
+    let real = tmp("built").join("Application Support/learning-skills-app");
+    std::fs::create_dir_all(&real).unwrap();
+    let dir = copys_folder("com.limaci.mac.test", &real).unwrap();
+    assert!(!dir.starts_with(&real) && !real.starts_with(&dir));
+    // This build, and every one that isn't made for it, is none.
+    assert_eq!(BUILT_AS, None);
+}
+
+/// A test copy for the real server takes no other folder or library, however
+/// it's named, and follows no link out of its own.
+#[test]
+fn a_build_for_testing_takes_no_other_library() {
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for (a, what) in [
+        (&["x", "--db", "/x/library.db"][..], "--db"),
+        (&["x", "--db=/x/library.db"][..], "--db"),
+        (&["x", "--sandbox", "/x"][..], "--sandbox"),
+        (&["x", "--sandbox-seed", "/x/library.db"][..], "--sandbox-seed"),
+        (&["x", "--mcp-server", "--db", "/x"][..], "--db"),
+    ] {
+        assert_eq!(names_another(None, &args(a)), Some(what));
+    }
+    assert_eq!(names_another(Some("/x".as_ref()), &args(&["x"])), Some(VAR));
+    assert_eq!(names_another(Some("".as_ref()), &args(&["x", "--mcp-server"])), None);
+    assert_eq!(names_another(None, &args(&["x"])), None, "opened as an app is");
+
+    let base = tmp("no-links").canonicalize().unwrap();
+    let (real, own) = (base.join("real"), base.join("copies/own"));
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("library.db"), b"x").unwrap();
+    assert!(no_links(&own).is_ok(), "the first start");
+    std::fs::create_dir_all(&own).unwrap();
+    assert!(no_links(&own).is_ok());
+    for f in ["library.db", "assets"] {
+        std::os::unix::fs::symlink(real.join(f), own.join(f)).unwrap();
+        assert!(no_links(&own).is_err(), "{f}");
+        std::fs::remove_file(own.join(f)).unwrap();
+    }
+    std::fs::remove_dir_all(&own).unwrap();
+    std::os::unix::fs::symlink(&real, &own).unwrap();
+    assert!(no_links(&own).is_err(), "the folder itself");
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -256,12 +320,12 @@ fn a_test_copys_folder_is_never_the_real_one() {
     let base = tmp("copy");
     let real = base.join("Application Support/learning-skills-app");
     std::fs::create_dir_all(&real).unwrap();
-    let dir = copys_folder("io.github.fialy.robora.x", &real).unwrap();
+    let dir = copys_folder("com.limaci.mac.x", &real).unwrap();
     assert!(!dir.starts_with(&real) && !real.starts_with(&dir));
     // A link put there that leads to it is seen through.
     std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&real, &dir).unwrap();
-    assert!(copys_folder("io.github.fialy.robora.x", &real).is_err());
+    assert!(copys_folder("com.limaci.mac.x", &real).is_err());
     assert!(copys_folder("x", Path::new("learning-skills-app")).is_err(), "no home: it doesn't start");
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -37,8 +37,11 @@ pub fn init(cx: &mut App) {
     cx.set_global(Backend { server, api, tokens: crate::keychain::store(), packs });
     crate::packs_view::init(cx);
     crate::packs_download::init(cx);
+    crate::packs_report::init(cx);
+    crate::packs_hidden::init(cx);
     crate::packs_publish::init(cx);
     crate::packs_mine::init(cx);
+    crate::packs_held::init(cx);
 }
 
 pub(crate) fn backend(cx: &App) -> Option<Backend> {
@@ -70,11 +73,17 @@ pub(crate) fn set_account(state: AccountState, cx: &mut App) {
 /// The sheet open in a window, if any.
 #[derive(Default)]
 pub struct PacksState {
+    /// A brand-new library's welcome screen, until it's left.
+    pub(crate) welcome: Option<(Entity<crate::welcome_screen::WelcomeScreen>, Subscription)>,
     pub(crate) sign_in: Option<SignIn>,
     /// Find packs, in its large card, while open.
     find: Option<(Entity<crate::packs_view::PacksView>, Subscription)>,
     /// Download…'s sheet, while it asks where.
     pub(crate) download: Option<crate::packs_download::DownloadSheet>,
+    /// Report this Pack's sheet, while open.
+    pub(crate) report: Option<crate::packs_report::ReportSheet>,
+    /// "Hide packs by …?", while asked.
+    pub(crate) hide: Option<crate::packs_hidden::HideAsk>,
     /// "Downloaded to …", while it shows; and how many there have been.
     pub(crate) toast: Option<crate::packs_download::Toast>,
     pub(crate) toasts: u64,
@@ -83,6 +92,8 @@ pub struct PacksState {
     pub(crate) publish_draft: Option<crate::packs_publish::PublishSheet>,
     /// My packs, while open.
     pub(crate) mine: Option<crate::packs_mine::MyPacks>,
+    /// "… is waiting for a check", after Publish…, while open.
+    pub(crate) held: Option<crate::packs_held::HeldCard>,
 }
 
 #[cfg(test)]
@@ -96,6 +107,20 @@ impl PacksState {
 }
 
 impl PacksState {
+    /// Where the topmost open sheet takes its keys (`render`'s order).
+    pub(crate) fn keys(&self, cx: &App) -> Option<FocusHandle> {
+        // Not online, the first-launch page has no field.
+        let sign_in = self.sign_in.as_ref().filter(|_| online(cx)).map(|s| s.field.focus_handle(cx));
+        sign_in
+            .or_else(|| self.held.as_ref().map(|s| s.focus.clone()))
+            .or_else(|| self.publish.as_ref().map(|s| s.focus.clone()))
+            .or_else(|| self.hide.as_ref().map(|s| s.focus.clone()))
+            .or_else(|| self.report.as_ref().map(|s| s.focus.clone()))
+            .or_else(|| self.download.as_ref().map(|s| s.focus.clone()))
+            .or_else(|| self.mine.as_ref().map(|s| s.focus.clone()))
+            .or_else(|| self.find.as_ref().map(|(v, _)| v.read(cx).focus_handle(cx)))
+    }
+
     /// The open Find packs view, if any.
     pub fn find_view(&self) -> Option<Entity<crate::packs_view::PacksView>> {
         self.find.as_ref().map(|(v, _)| v.clone())
@@ -160,17 +185,21 @@ pub fn plan_line(cx: &App) -> &'static str {
     account(cx).plan_line()
 }
 
-fn sign_out(cx: &mut App) {
+pub(crate) fn sign_out(cx: &mut App) {
     let Some(b) = backend(cx) else { return };
     cx.spawn(async move |cx| {
         let state = cx.background_executor().spawn(async move { account_client::sign_out(b.api.as_ref(), b.tokens.as_ref()) }).await;
-        cx.update(|cx| set_account(state, cx));
+        cx.update(|cx| {
+            set_account(state, cx);
+            crate::account_sync::signed_out(cx);
+        });
     })
     .detach();
 }
 
 /// `meta`: "ask" for a library made at this launch's first run (set with
-/// the welcome notes); "done" once the page was skipped or signed in.
+/// the welcome notes); "done" once the welcome screen was left for the
+/// notes, or the sign-in page it leads to was skipped or signed in.
 /// A library opened before this page existed has neither, and isn't
 /// asked.
 pub const FIRST_RUN_KEY: &str = "signin.first_run";
@@ -185,14 +214,14 @@ pub fn ask_at_launch(cx: &mut App) {
     cx.set_global(AskAtLaunch);
 }
 
-/// The launch window: the first-launch page, if this library asks.
+/// The launch window: the welcome screen, if this library asks.
 pub fn first_run(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     if cx.try_global::<AskAtLaunch>().is_none() {
         return;
     }
     cx.remove_global::<AskAtLaunch>();
     if crate::persistence::read_meta(FIRST_RUN_KEY).as_deref() == Some("ask") {
-        ws.start_sign_in(true, window, cx);
+        ws.open_welcome(window, cx);
     }
 }
 
@@ -204,6 +233,30 @@ const EMAIL_PLACEHOLDER: &str = "you@example.org";
 const CODE_PLACEHOLDER: &str = "8-digit code";
 
 impl Workspace {
+    /// The welcome screen. Its link to the sign-in page is there only when
+    /// there's a server to sign in to.
+    fn open_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::welcome_screen::{WelcomeEvent, WelcomeScreen};
+        let sign_in = online(cx) && matches!(account(cx), AccountState::SignedOut);
+        let view = cx.new(|cx| WelcomeScreen::new(sign_in, cx));
+        let events = cx.subscribe_in(&view, window, |ws, view, ev: &WelcomeEvent, window, cx| match ev {
+            WelcomeEvent::Leaving => crate::persistence::write_meta(FIRST_RUN_KEY, "done"),
+            WelcomeEvent::Gone => {
+                ws.packs.welcome = None;
+                if view.read(cx).has_keys(window, cx) {
+                    ws.refocus_editor(window, cx);
+                }
+                cx.notify();
+            }
+            WelcomeEvent::SignIn => {
+                ws.packs.welcome = None;
+                ws.start_sign_in(true, window, cx);
+            }
+        });
+        self.packs.welcome = Some((view, events));
+        cx.notify();
+    }
+
     /// The sign-in sheet, at its first step, the email field focused.
     pub fn open_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(account(cx), AccountState::SignedOut) {
@@ -272,6 +325,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The sheet just opened goes on with `email`, typed elsewhere.
+    pub(crate) fn sign_in_with(&mut self, email: String, cx: &mut Context<Self>) {
+        let Some(s) = self.packs.sign_in.as_mut() else { return };
+        s.field.update(cx, |f, cx| f.set_text(&email, cx));
+        self.send_code(email, cx);
+    }
+
     /// Email a code; then the sheet asks for it.
     fn send_code(&mut self, email: String, cx: &mut Context<Self>) {
         let (Some(b), Some(s)) = (backend(cx), self.packs.sign_in.as_mut()) else { return };
@@ -305,11 +365,14 @@ impl Workspace {
         s.busy = true;
         s.error = None;
         cx.spawn(async move |this, cx| {
-            let r = cx.background_executor().spawn(async move { account_client::verify(b.api.as_ref(), b.tokens.as_ref(), &server, &email, &code) }).await;
+            let r = cx.background_executor().spawn(async move { account_client::verify(b.api.as_ref(), b.tokens.as_ref(), &server, &crate::account_sync::this_mac()?, &email, &code) }).await;
             match r {
                 Ok(state) => {
                     // Every window, even if this one closed meanwhile.
-                    cx.update(|cx| set_account(state, cx));
+                    cx.update(|cx| {
+                        set_account(state, cx);
+                        crate::account_sync::signed_in_again(cx);
+                    });
                     let _ = this.update_in(cx, |ws, window, cx| ws.close_sign_in(window, cx));
                 }
                 Err(e) => {
@@ -354,28 +417,67 @@ impl Workspace {
     }
 }
 
+/// Find packs, and the `robora://pack/` links that open one in it: off in
+/// 1.0 (the owner, 2026-12-31), until what others write in a pack can't give
+/// the AI orders. `true` brings back the menu item, the command, the links
+/// and Settings' "Hidden authors".
+const FIND_PACKS: bool = false;
+
+/// What a pack link says while they're off.
+pub(crate) const FIND_PACKS_OFF: &str = "Opening packs isn\u{2019}t in this version of Limaci yet.";
+
+/// The tests of Find packs turn it on for their own app.
+#[cfg(test)]
+pub(crate) struct FindPacksOn;
+#[cfg(test)]
+impl Global for FindPacksOn {}
+
+/// Whether Find packs is in this version.
+pub(crate) fn find_packs_on(cx: &App) -> bool {
+    #[cfg(test)]
+    if cx.has_global::<FindPacksOn>() {
+        return true;
+    }
+    let _ = cx;
+    FIND_PACKS
+}
+
 /// The open sheet, over the window.
 impl Workspace {
     /// Find packs: open its card, or bring the search back to the front.
+    /// Nothing while it's off (`FIND_PACKS`): every way in comes through here.
     pub fn open_find_packs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !find_packs_on(cx) {
+            return;
+        }
+        let front = self.front_keys(window, cx);
         if self.packs.find.is_none() {
             let api = backend(cx).and_then(|b| b.server.is_some().then_some(b.packs));
+            crate::packs_hidden::reload(cx);
             let view = cx.new(|cx| crate::packs_view::PacksView::new(api, window, cx));
             let sub = cx.subscribe_in(&view, window, |ws, _, ev: &crate::packs_view::PacksEvent, window, cx| match ev {
                 crate::packs_view::PacksEvent::Close => ws.close_find_packs(window, cx),
                 crate::packs_view::PacksEvent::Download(d) => ws.open_download((**d).clone(), window, cx),
+                crate::packs_view::PacksEvent::Report { id, title, author } => ws.open_report(id.clone(), title, author, window, cx),
+                crate::packs_view::PacksEvent::Hide { author_id, name } => ws.ask_hide_author(author_id.clone(), name.clone(), window, cx),
             });
             self.packs.find = Some((view, sub));
+            crate::packs_hidden::sync(cx);
         }
         if let Some(v) = self.packs.find_view() {
             let field = v.read(cx).query_field().clone();
             window.focus(&field.focus_handle(cx), cx);
+            let mine = v.read(cx).focus_handle(cx);
+            self.keep_front(front, &mine, window, cx);
         }
+        self.keep_report_keys(window, cx);
         cx.notify();
     }
 
     pub fn close_find_packs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.packs.find.take().is_some() {
+            // A question about a pack there goes with it.
+            self.packs.hide = None;
             self.refocus_editor(window, cx);
             cx.notify();
         }
@@ -400,9 +502,13 @@ pub fn render(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspace>) 
     let mut layers: Vec<AnyElement> = find.into_iter().collect();
     layers.extend(crate::packs_mine::render(ws, window, cx));
     layers.extend(crate::packs_download::render_sheet(ws, window, cx));
+    layers.extend(crate::packs_report::render_sheet(ws, window, cx));
+    layers.extend(crate::packs_hidden::render(ws, window, cx));
     layers.extend(crate::packs_publish::render_sheet(ws, window, cx));
+    layers.extend(crate::packs_held::render(ws, window, cx));
     layers.extend(crate::packs_download::render_toast(ws, cx));
     layers.extend(render_sign_in(ws, window, cx));
+    layers.extend(ws.packs.welcome.as_ref().map(|(v, _)| v.clone().into_any_element()));
     match layers.len() {
         0 => None,
         1 => layers.pop(),
@@ -444,14 +550,17 @@ fn render_sign_in(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspac
                     .debug_selector(|| "first-run-not-online".into())
                     .text_size(px(shape::ui_text()))
                     .text_color(color::muted_foreground())
-                    .child("When they are, you can sign in from your name at the bottom of the sidebar to publish and download notes. Nothing else needs an account."),
+                    .child(format!(
+                        "When they are, you can sign in to sync your notes through our server.{}",
+                        if find_packs_on(cx) { " Finding and downloading packs won\u{2019}t need an account." } else { "" }
+                    )),
             )
             .child(div().flex().child(button("first-run-skip", "Skip for Now", true, true, cx.listener(|ws, _, window, cx| ws.close_sign_in(window, cx))).flex_1().flex().justify_center()));
-        return Some(first_run_page(card.into_any_element(), &["Notes, study, iPhone sync and the AI all work without an account."]));
+        return Some(first_run_page(card.into_any_element(), &["Notes and the AI work without an account."]));
     }
     let on_code = matches!(s.step, Step::Code { .. });
     let (title, lead, button_label) = match &s.step {
-        Step::Email => ("Sign in", "Sign in to publish notes and download other people\u{2019}s. Your notes stay on this Mac either way.".to_string(), "Continue"),
+        Step::Email => ("Sign in", "With an account, you can sync your notes through our server, also when this Mac is off, and publish packs.".to_string(), "Continue"),
         Step::Code { email } => ("Check your email", format!("We sent an 8-digit code to {email}. It works for 10 minutes."), "Sign in"),
     };
     let typed = s.field.read(cx).text().to_string();
@@ -494,7 +603,9 @@ fn render_sign_in(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspac
         .child(div().text_size(px(crate::design::shape::dialog_title())).font_weight(FontWeight::SEMIBOLD).child(title))
         .child(div().text_size(px(shape::ui_text())).text_color(color::muted_foreground()).child(lead))
         .children(google.into_iter().flatten())
+        .when(!on_code, |d| d.child(sign_up_soon("sign-in-soon")))
         .when(!on_code, |d| d.child(div().text_size(px(shape::ui_caption())).text_color(color::muted_foreground()).child("Your email gets a code. No password.")))
+        .when(!on_code, |d| d.child(terms_line("sign-in-terms")))
         .child(
             div()
                 .id("sign-in-field")
@@ -517,6 +628,14 @@ fn render_sign_in(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspac
         .when(on_code, |d| {
             d.child(
                 div()
+                    .id("sign-in-no-email")
+                    .debug_selector(|| "sign-in-no-email".into())
+                    .text_size(px(shape::ui_caption()))
+                    .text_color(color::muted_foreground())
+                    .child("No email after a few minutes? Check your spam folder. If new accounts are full for today, try again tomorrow."),
+            )
+            .child(
+                div()
                     .flex()
                     .gap(px(16.))
                     .child(link("sign-in-other-email", "Use a different email", |ws, cx| ws.sign_in_restart(cx)))
@@ -527,7 +646,7 @@ fn render_sign_in(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspac
     if page {
         return Some(first_run_page(
             form.into_any_element(),
-            &["Notes, study, iPhone sync and the AI all work without an account.", "You can sign in later from your name at the bottom of the sidebar."],
+            &["Notes and the AI work without an account.", "You can sign in later from your name at the bottom of the sidebar."],
         ));
     }
     Some(
@@ -536,6 +655,33 @@ fn render_sign_in(ws: &Workspace, window: &mut Window, cx: &mut Context<Workspac
             .child(dialog::alert_card("sign-in-card", view).p(px(20.)).child(form))
             .into_any_element(),
     )
+}
+
+/// The website's terms page. The website's own address is in
+/// `site/site.json`; a test holds the two together.
+const TERMS_URL: &str = "https://limaci.com/terms.html";
+
+/// While the server takes no new accounts (its `signup` is a list): take it
+/// out, with its two uses, in the update that comes once it's open.
+pub(crate) const SIGN_UP_SOON: &str = "New accounts open soon. Limaci works without one.";
+
+/// It, above the email field wherever the app asks for one to sign in with.
+pub(crate) fn sign_up_soon(id: &'static str) -> impl IntoElement {
+    div().id(id).debug_selector(move || id.into()).text_size(px(shape::ui_text())).text_color(color::foreground()).child(SIGN_UP_SOON)
+}
+
+/// What making an account agrees to, with the page a click away: wherever
+/// the app asks for an email address to sign in with.
+pub(crate) fn terms_line(id: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .text_size(px(shape::ui_caption()))
+        .text_color(color::muted_foreground())
+        .cursor_control()
+        .hover(|d| d.text_color(color::foreground()))
+        .on_click(|_, _, cx| cx.open_url(TERMS_URL))
+        .child("By making an account, you agree to the terms.")
 }
 
 /// The app's icon, in colour: the brand's own, for this look. The Mac
@@ -574,7 +720,7 @@ fn first_run_page(card: AnyElement, footer: &[&'static str]) -> AnyElement {
                 .font_weight(FontWeight::MEDIUM)
                 .child("Stop losing what you learn in long AI chats."),
         )
-        .child(div().mt(px(8.)).text_size(px(15.)).text_color(color::muted_foreground()).child("Robora turns a skill into a tree you can practice."))
+        .child(div().mt(px(8.)).text_size(px(15.)).text_color(color::muted_foreground()).child("Limaci turns a skill into a tree you can practice."))
         .child(
             dialog::surface("first-run-card").mt(px(24.)).w(px(400.)).p(px(20.)).child(card),
         )

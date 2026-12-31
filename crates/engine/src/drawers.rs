@@ -42,6 +42,11 @@ impl State {
         read_meta_in(&self.conn, key).unwrap_or_default().lines().filter_map(|uid| self.id(uid).ok()).collect()
     }
 
+    /// This device's pins.
+    pub(crate) fn pins(&self) -> std::collections::HashSet<DocId> {
+        self.listed(META_PINNED).into_iter().collect()
+    }
+
     fn keep_list(&self, key: &str, ids: &[DocId]) -> Result<(), EngineError> {
         let text: Vec<String> = ids.iter().map(|&id| self.uid(id)).filter(|u| !u.is_empty()).collect();
         Ok(write_meta_in(&self.conn, key, &text.join("\n"))?)

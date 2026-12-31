@@ -20,4 +20,4 @@ cargo test -p learning_skills_pictures
 cargo test -p learning_skills_pictures --features render,in-process   # also the SVG helper's tests
 ```
 
-`scripts/check-no-usvg.sh` checks that the phone, Neovim, the store, sync and packs never link usvg.
+A check in our own repository, which isn't in the public copy, makes sure that the phone, Neovim, the store, sync and packs never link usvg.

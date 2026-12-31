@@ -88,12 +88,24 @@ fn readable(c: Hsla, bg: Hsla) -> Hsla {
 /// the background (C++ runs at about 7 µs a byte, so this is about 5 ms).
 pub const INLINE_MAX: usize = 600;
 
-/// What a block's colours depend on: its text, language and the look.
-pub fn key(text: &str, lang: Option<&str>, dark: bool) -> u64 {
+/// The colours now, as far as code's depend on them: light or dark, the
+/// ground it's read on, and what's plain. Another set of colours: none of
+/// the last ones are kept.
+pub fn look(dark: bool, colours: [Hsla; 2]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    dark.hash(&mut h);
+    for c in colours {
+        [c.h, c.s, c.l, c.a].map(f32::to_bits).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// What a block's colours depend on: its text, language and the `look`.
+pub fn key(text: &str, lang: Option<&str>, look: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     lang.hash(&mut h);
-    dark.hash(&mut h);
+    look.hash(&mut h);
     h.finish()
 }
 
@@ -110,42 +122,107 @@ pub enum Lookup {
 /// highlights only the block it changed. Lives on the UI thread.
 #[derive(Default)]
 pub struct Cache {
-    by_block: HashMap<u64, (u64, Option<Highlights>)>,
-    pending: HashMap<u64, u64>,
+    by_block: HashMap<u64, Done>,
+    /// The newest highlight asked for in the background: its turn and key.
+    pending: HashMap<u64, (u64, u64)>,
+    turns: u64,
+}
+
+/// A block's last finished colours, and what they're the colours of.
+struct Done {
+    turn: u64,
+    key: u64,
+    text: String,
+    lang: Option<String>,
+    look: u64,
+    colours: Option<Highlights>,
 }
 
 impl Cache {
     pub fn lookup(&self, block: u64, key: u64) -> Lookup {
         match self.by_block.get(&block) {
-            Some((k, v)) if *k == key => Lookup::Ready(v.clone()),
-            _ if self.pending.get(&block) == Some(&key) => Lookup::Pending,
+            Some(d) if d.key == key => Lookup::Ready(d.colours.clone()),
+            _ if self.pending.get(&block).is_some_and(|(_, k)| *k == key) => Lookup::Pending,
             _ => Lookup::Missing,
         }
     }
 
-    pub fn pending(&mut self, block: u64, key: u64) {
-        self.pending.insert(block, key);
+    /// A highlight starts in the background: its turn, for `store`.
+    pub fn pending(&mut self, block: u64, key: u64) -> u64 {
+        let turn = self.turn();
+        self.pending.insert(block, (turn, key));
+        turn
     }
 
-    /// A finished highlight. One for text the block no longer has is kept
-    /// too, harmlessly: its key won't match.
-    pub fn store(&mut self, block: u64, key: u64, h: Option<Highlights>) {
-        if self.pending.get(&block) == Some(&key) {
+    pub fn turn(&mut self) -> u64 {
+        self.turns += 1;
+        self.turns
+    }
+
+    /// A finished highlight, asked for at `turn`. One for text the block
+    /// no longer has is kept too (`last` fits it to the text now), but
+    /// never over one asked for later.
+    pub fn store(&mut self, block: u64, turn: u64, text: &str, lang: Option<&str>, look: u64, h: Option<Highlights>) {
+        if self.pending.get(&block).is_some_and(|(t, _)| *t <= turn) {
             self.pending.remove(&block);
         }
-        self.by_block.insert(block, (key, h));
+        if self.by_block.get(&block).is_some_and(|d| d.turn > turn) {
+            return;
+        }
+        let key = key(text, lang, look);
+        self.by_block.insert(block, Done { turn, key, text: text.to_string(), lang: lang.map(str::to_string), look, colours: h });
+    }
+
+    /// The block's last colours, for its `text` now, until the new ones
+    /// are there: the words it still starts and ends with keep theirs, and
+    /// what's new between them is `plain`. A block never goes back to
+    /// plain because it grew.
+    pub fn last(&self, block: u64, text: &str, lang: Option<&str>, look: u64, plain: Hsla) -> Option<Highlights> {
+        let d = self.by_block.get(&block).filter(|d| d.lang.as_deref() == lang && d.look == look)?;
+        let old = d.colours.as_ref()?;
+        let same = |a: &mut dyn Iterator<Item = (char, char)>, room: usize| {
+            let mut n = 0;
+            for (x, y) in a {
+                if x != y || n + x.len_utf8() > room {
+                    break;
+                }
+                n += x.len_utf8();
+            }
+            n
+        };
+        let room = text.len().min(d.text.len());
+        let head = same(&mut text.chars().zip(d.text.chars()), room);
+        let tail = same(&mut text.chars().rev().zip(d.text.chars().rev()), room - head);
+        let mut out = Vec::new();
+        for (r, c) in old.iter() {
+            push(&mut out, r.start..r.end.min(head), *c);
+        }
+        push(&mut out, head..text.len() - tail, plain);
+        let (from, to) = (d.text.len() - tail, text.len() - tail);
+        for (r, c) in old.iter().filter(|(r, _)| r.end > from) {
+            push(&mut out, r.start.max(from) - from + to..r.end - from + to, *c);
+        }
+        Some(Rc::new(out))
+    }
+
+    /// Only the blocks `keep` names stay (a reply that grew).
+    pub fn retain(&mut self, keep: impl Fn(u64) -> bool) {
+        self.by_block.retain(|b, _| keep(*b));
+        self.pending.retain(|b, _| keep(*b));
     }
 
     /// The colours for block `block`, highlighted now if anything about
     /// it changed since last time.
     #[cfg(test)]
     pub fn get(&mut self, block: u64, text: &str, lang: Option<&str>, dark: bool, bg: Hsla) -> Option<Highlights> {
-        let key = key(text, lang, dark);
+        let look = look(dark, [bg, bg]);
+        let key = key(text, lang, look);
         if let Lookup::Ready(v) = self.lookup(block, key) {
             return v;
         }
         let v = highlight(text, lang, dark, bg).map(Rc::new);
-        self.store(block, key, v.clone());
+        let turn = self.turn();
+        self.store(block, turn, text, lang, look, v.clone());
         v
     }
 
@@ -242,6 +319,46 @@ mod tests {
         let d = cache.get(1, "fn b() {}", Some("rust"), false, bg(false)).unwrap();
         assert!(!Rc::ptr_eq(&c, &d));
     }
+
+    /// Text that grew at its end, or in its middle, keeps the colours of
+    /// what it had, over the whole text, at char boundaries.
+    #[test]
+    fn the_last_colours_fit_the_text_that_grew() {
+        let plain: Hsla = gpui::rgb(0x010203).into();
+        let look_now = look(true, [bg(true), bg(true)]);
+        let others = [look(false, [bg(false), bg(false)]), look(true, [bg(true), plain]), look(true, [plain, bg(true)])];
+        let old = "let a = \"日本\"; // ünï\n▏";
+        let mut cache = Cache::default();
+        let was = cache.get(1, old, Some("rust"), true, bg(true)).unwrap();
+        let at = |h: &Highlights, i: usize| h.iter().find(|(r, _)| r.contains(&i)).unwrap().1;
+        for new in ["let a = \"日本\"; // ünï\nlet b = 1;▏", "let a = \"日本語\"; // ünï\n▏", "let a", "", "日", old] {
+            let now = cache.last(1, new, Some("rust"), look_now, plain).unwrap();
+            assert_covers(new, &now);
+            for i in 0..new.len().min(9) {
+                if old.as_bytes().get(..=i) == new.as_bytes().get(..=i) && new.is_char_boundary(i + 1) {
+                    assert_eq!(at(&now, i), at(&was, i), "{new:?} at {i}");
+                }
+            }
+        }
+        assert!(cache.last(1, old, Some("python"), look_now, plain).is_none(), "another language");
+        for other in others {
+            assert!(cache.last(1, old, Some("rust"), other, plain).is_none(), "other colours");
+        }
+        assert!(cache.last(2, old, Some("rust"), look_now, plain).is_none(), "another block");
+    }
+
+    /// A slow highlight that ends late never takes the place of a newer one.
+    #[test]
+    fn a_late_highlight_never_replaces_a_newer_one() {
+        let mut cache = Cache::default();
+        let hl = |t: &str| highlight(t, Some("rust"), true, bg(true)).map(Rc::new);
+        let (a, b) = ("fn a() {}", "fn a() {} fn b() {}");
+        let first = cache.pending(1, key(a, Some("rust"), 1));
+        let second = cache.pending(1, key(b, Some("rust"), 1));
+        cache.store(1, second, b, Some("rust"), 1, hl(b));
+        cache.store(1, first, a, Some("rust"), 1, hl(a));
+        assert!(matches!(cache.lookup(1, key(b, Some("rust"), 1)), Lookup::Ready(Some(_))));
+    }
 }
 
 /// `LSA_BENCH_DB=<copy of library.db> cargo test --profile quick
@@ -301,7 +418,7 @@ mod theme_colour_tests {
         seen.len()
     }
 
-    /// Code is coloured in every theme, light and dark (Heartwood had none).
+    /// Code is coloured in every theme, light and dark.
     #[test]
     fn code_has_colours_in_every_theme_and_look() {
         let _look = crate::design::theme_tests::hold_look();

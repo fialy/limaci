@@ -369,3 +369,37 @@ fn new_child_is_off_with_no_note_open(cx: &mut TestAppContext) {
     });
     assert!(off);
 }
+
+/// ⌥⌘N, from the note and from the sidebar: a note under the open one,
+/// its title being named, as the menus' "New Child". With no note open,
+/// nothing.
+#[gpui::test]
+fn alt_cmd_n_makes_a_note_under_the_open_one(cx: &mut TestAppContext) {
+    let _dir = crate::persistence::TestDir::new("key-child");
+    let (ws, cx) = open(cx);
+    for from in ["note", "sidebar"] {
+        let p = ws.read_with(cx, |ws, _| ws.current.unwrap());
+        if from == "note" {
+            ws.update_in(cx, |ws, window, cx| ws.refocus_editor(window, cx));
+            cx.run_until_parked();
+        } else {
+            crate::test_keys::press_command(cx, "focus.sidebar");
+        }
+        crate::test_keys::press_command(cx, "note.new_child");
+        ws.read_with(cx, |ws, cx| {
+            let made = ws.current.unwrap();
+            assert_ne!(made, p, "{from}: opened");
+            assert_eq!((ws.lib(cx).parent(made), ws.renaming), (Some(p), Some(made)), "{from}: under it, being named");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(ws.read_with(cx, |ws, _| ws.current), Some(p), "{from}: Escape goes back");
+    }
+    let notes = ws.read_with(cx, |ws, cx| ws.lib(cx).len());
+    ws.update_in(cx, |ws, window, cx| {
+        ws.current = None;
+        ws.run_action(&crate::app::NewNoteUnder, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.lib(cx).len()), notes, "no note open: none made");
+}

@@ -214,6 +214,7 @@ impl Agent<'_> {
         self.with(|s, a, _| {
             let parent = parent_uid.as_deref().map(|p| s.id(p)).transpose()?;
             Self::may_change(s, a, &parent.into_iter().collect::<Vec<_>>())?;
+            s.writable()?;
             let id = s.lib.create_note(title, parent).ok_or(EngineError::NotFound)?;
             s.save()?;
             Ok(s.uid(id))
@@ -238,19 +239,15 @@ impl Agent<'_> {
         Ok(s.parse_body(&md))
     }
 
-    /// The note's blocks become `blocks`, saved. If the save fails, the
-    /// note in memory is put back as it was: memory never holds what the
-    /// database doesn't.
+    /// The note's blocks become `blocks`, saved. If the save fails,
+    /// `State::save` puts memory back to what's stored.
     fn put(s: &mut State, id: DocId, blocks: Vec<Block>) -> Result<(), EngineError> {
+        s.writable()?;
         let d = s.lib.get_mut(id).ok_or(EngineError::NotFound)?;
-        let was = (std::mem::replace(&mut d.blocks, blocks), d.modified_at);
+        d.blocks = blocks;
         d.modified_at = learning_skills_store::now();
         s.lib.mark_dirty(id);
-        let saved = s.save();
-        if let (Err(_), Some(d)) = (&saved, s.lib.get_mut(id)) {
-            (d.blocks, d.modified_at) = was;
-        }
-        saved
+        s.save()
     }
 
     /// The note's body becomes `md`, its blocks keeping their ids. A note

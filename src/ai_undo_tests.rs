@@ -133,7 +133,7 @@ fn after_a_restart_undo_keeps_what_he_wrote_since(cx: &mut TestAppContext) {
 }
 
 /// 4. `--mcp-server` while the app is closed (`direct_in`): at the next
-/// launch the entry is listed, "while Robora was closed", and Undo works.
+/// launch the entry is listed, "while Limaci was closed", and Undo works.
 #[gpui::test]
 fn an_edit_while_the_app_was_closed_is_listed_and_undone(cx: &mut TestAppContext) {
     let _g = crate::persistence::held_test_dir("ai-undo-closed");
@@ -195,6 +195,7 @@ fn no_tool_reads_the_undo_list(cx: &mut TestAppContext) {
         ("read_note", json!({ "id_or_slug": s })),
         ("search", json!({ "query": MARKER })),
         ("search", json!({ "query": "only in the old text" })),
+        ("practice_history", json!({ "note": s, "links": true })),
         ("get_context", json!({})),
         ("list_commands", json!({})),
         ("view_image", json!({ "id_or_slug": s })),
@@ -203,13 +204,25 @@ fn no_tool_reads_the_undo_list(cx: &mut TestAppContext) {
         ("replace_block", json!({ "id_or_slug": s, "block": block, "markdown": "replaced" })),
         ("create_note", json!({ "title": "SYNC TEST made" })),
         ("add_svg", json!({ "note": s, "svg": "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'/>" })),
+        ("find_pictures", json!({ "query": MARKER })),
+        ("add_web_picture", json!({ "note": s, "picture": "1" })),
         ("add_page", json!({ "note": s, "title": "SYNC TEST page", "html": "<!DOCTYPE html><title>SYNC TEST page</title><p>made up</p>" })),
         ("run_command", json!({ "id": "note.rename", "args": { "note": s, "title": "SYNC TEST renamed" } })),
         ("write_note", json!({ "id_or_slug": s, "markdown": "written" })),
         ("delete_note", json!({ "id_or_slug": s })),
     ];
+    // The window doesn't answer this one itself (`mcp_bridge::read_chats`
+    // does), and it's off at first: switched on, with a chat it can find.
+    let chats = crate::past_chats::TOOL;
+    crate::persistence::write_setting(|c| crate::settings::Change::AiTool(chats, true).write_in(c)).unwrap();
+    crate::persistence::save_chat(None, "SYNC TEST chat", &[crate::agent_panel::Line::User("ordinary words".into())]).unwrap();
+    let ask = |query: &str| crate::past_chats::answer(&crate::persistence::db_path(), &json!({ "query": query })).unwrap();
+    assert!(ask("ordinary").contains("ordinary words"), "it's on and reads chats, so the check bites");
+    for query in ["ordinary", MARKER, "only in the old text"] {
+        assert!(!ask(query).contains(MARKER), "{chats} read the undo list");
+    }
     for name in crate::mcp::TOOLS {
-        assert!(calls.iter().any(|(t, _)| t == name) || *name == crate::attachments::TOOL, "{name}: add it to this test");
+        assert!(calls.iter().any(|(t, _)| t == name) || [crate::attachments::TOOL, chats].contains(name), "{name}: add it to this test");
     }
     for (tool, args) in calls {
         let out = format!("{:?}", call(&ws, None, tool, args, cx));

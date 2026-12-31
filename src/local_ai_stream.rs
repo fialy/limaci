@@ -5,7 +5,8 @@
 //! `POLL`, then looks at Stop; on Stop the socket is dropped (closed).
 //!
 //! It connects only to an address the `loopback` resolver gives, after
-//! `check_address`, never to a name; one method, one path. The same caps
+//! `check_address`, never to a name; one method, and a path of ours: this
+//! one, or Ollama's (`ollama_stream`). The same caps
 //! as every other answer: `MAX_ANSWER` in all, `MAX_LINE` a line, at most
 //! `MAX_HEAD` of headers in `MAX_HEAD_LINES` lines, no redirect followed.
 //! Nothing of what goes or comes is logged.
@@ -26,8 +27,14 @@ const CONNECT_WAIT: Duration = Duration::from_secs(2);
 /// An error's body, read for its words.
 const MAX_ERROR_BODY: usize = 64 * 1024;
 
-/// How long nothing may come: before the first byte of the answer's body
-/// (a long note takes a while to read), and between bytes after it.
+/// The longest nothing at all may come. Loading a large model and reading
+/// a long note take minutes on a slow Mac, and so does a long tool call,
+/// which some programs send only when it's whole; meanwhile the panel
+/// shows what's happening, and Stop works.
+pub(crate) const NOTHING: Duration = Duration::from_secs(15 * 60);
+
+/// How long nothing may come: before the first byte of the answer's body,
+/// and between bytes after it.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub first_word: Duration,
@@ -36,12 +43,12 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { first_word: Duration::from_secs(5 * 60), between_words: Duration::from_secs(60) }
+        Limits { first_word: NOTHING, between_words: NOTHING }
     }
 }
 
-pub const NO_FIRST_WORD: &str = "The program didn\u{2019}t start answering within 5 minutes, so the turn was stopped.";
-pub const WENT_SILENT: &str = "The program stopped answering for a minute, so the turn was stopped.";
+pub const NO_FIRST_WORD: &str = "The program didn\u{2019}t start answering within 15 minutes, so the turn was stopped.";
+pub const WENT_SILENT: &str = "The program sent nothing more for 15 minutes, so the turn was stopped.";
 
 /// How a request ended other than well.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +57,22 @@ pub enum Failure {
     Stopped,
     /// What to tell him.
     Words(String),
+}
+
+/// The same, for whoever puts it in words (`post_stream`, `ollama_stream`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Went {
+    Stopped,
+    NotThere,
+    NoFirstWord,
+    Silent,
+    Redirect,
+    /// An error answer: its status, and what came with it.
+    Status(u16, String),
+    /// It broke off, or isn't an answer: our words.
+    Broken(String),
+    /// What `each` said.
+    Each(String),
 }
 
 impl From<String> for Failure {
@@ -296,7 +319,7 @@ impl<R: BufRead> Read for Body<R> {
 /// know it.
 pub(crate) fn error_words(status: u16, said: &str) -> String {
     if matches!(status, 401 | 403) {
-        return "This program asks for a key. Robora can\u{2019}t use one yet.".into();
+        return "This program asks for a key. Limaci can\u{2019}t use one yet.".into();
     }
     let message = serde_json::from_str::<Value>(said)
         .ok()
@@ -332,17 +355,32 @@ fn io_words(e: &io::Error) -> String {
 /// within `POLL`, whatever it's waiting for.
 pub fn post_stream(base: &str, body: &[u8], stopped: impl Fn() -> bool, limits: Limits, each: impl FnMut(&str) -> Result<(), String>) -> Result<(), Failure> {
     let base = check_address(base)?;
+    post_lines(&base, "/v1/chat/completions", body, stopped, limits, each).map_err(|w| {
+        Failure::Words(match w {
+            Went::Stopped => return Failure::Stopped,
+            Went::NotThere => format!("Nothing is listening at {base}. Is the program running, with its server on?"),
+            Went::NoFirstWord => NO_FIRST_WORD.into(),
+            Went::Silent => WENT_SILENT.into(),
+            Went::Redirect => format!("The program at {base} answered with a redirect, which isn\u{2019}t followed."),
+            Went::Status(code, said) => error_words(code, &said),
+            Went::Broken(w) | Went::Each(w) => w,
+        })
+    })
+}
+
+/// POST `body` to `path` at `base` (`check_address`'s), each line of the
+/// answer to `each`.
+pub(crate) fn post_lines(base: &str, path: &str, body: &[u8], stopped: impl Fn() -> bool, limits: Limits, each: impl FnMut(&str) -> Result<(), String>) -> Result<(), Went> {
     let authority = base.trim_start_matches("http://");
     let netloc = if authority.ends_with(']') || !authority.contains(':') { format!("{authority}:80") } else { authority.to_string() };
-    let addrs = loopback(&netloc).map_err(|_| "Only a program on this Mac: localhost, 127.0.0.1 or [::1].".to_string())?;
-    let nothing = || Failure::Words(format!("Nothing is listening at {base}. Is the program running, with its server on?"));
-    let mut tcp = addrs.iter().find_map(|a| TcpStream::connect_timeout(a, CONNECT_WAIT).ok()).ok_or_else(nothing)?;
+    let addrs = loopback(&netloc).map_err(|_| Went::NotThere)?;
+    let mut tcp = addrs.iter().find_map(|a| TcpStream::connect_timeout(a, CONNECT_WAIT).ok()).ok_or(Went::NotThere)?;
     let _ = tcp.set_nodelay(true);
-    tcp.set_read_timeout(Some(POLL)).map_err(|_| nothing())?;
-    tcp.set_write_timeout(Some(POLL)).map_err(|_| nothing())?;
+    tcp.set_read_timeout(Some(POLL)).map_err(|_| Went::NotThere)?;
+    tcp.set_write_timeout(Some(POLL)).map_err(|_| Went::NotThere)?;
     let host = authority;
     let mut request = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nAccept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -352,32 +390,26 @@ pub fn post_stream(base: &str, body: &[u8], stopped: impl Fn() -> bool, limits: 
     let mut off = 0;
     while off < request.len() {
         if stopped() {
-            return Err(Failure::Stopped);
+            return Err(Went::Stopped);
         }
         match tcp.write(&request[off..]) {
-            Ok(0) => return Err(nothing()),
+            Ok(0) => return Err(Went::NotThere),
             Ok(n) => off += n,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {
                 if since.elapsed() >= limits.first_word {
-                    return Err(Failure::Words(NO_FIRST_WORD.into()));
+                    return Err(Went::NoFirstWord);
                 }
             }
-            Err(_) => return Err(nothing()),
+            Err(_) => return Err(Went::NotThere),
         }
     }
     let end = Rc::new(Cell::new(None));
     let started = Rc::new(Cell::new(false));
     let polled = Polled { inner: tcp, stopped, limits, since: Instant::now(), started: started.clone(), end: end.clone() };
     let mut r = BufReader::new(polled);
-    let why = |e: &io::Error| match end.get() {
-        Some(End::Stopped) => Failure::Stopped,
-        Some(End::NoFirstWord) => Failure::Words(NO_FIRST_WORD.into()),
-        Some(End::Silent) => Failure::Words(WENT_SILENT.into()),
-        None => Failure::Words(io_words(e)),
-    };
-    let head = read_head(&mut r).map_err(|e| why(&e))?;
+    let head = read_head(&mut r).map_err(|e| went(end.get(), &e))?;
     if (300..400).contains(&head.status) {
-        return Err(Failure::Words(format!("The program at {base} answered with a redirect, which isn\u{2019}t followed.")));
+        return Err(Went::Redirect);
     }
     let mut body = Body::new(r, head.framing);
     body.started = started;
@@ -385,18 +417,43 @@ pub fn post_stream(base: &str, body: &[u8], stopped: impl Fn() -> bool, limits: 
         let mut said = Vec::new();
         let _ = body.by_ref().take(MAX_ERROR_BODY as u64).read_to_end(&mut said);
         if end.get() == Some(End::Stopped) {
-            return Err(Failure::Stopped);
+            return Err(Went::Stopped);
         }
-        return Err(Failure::Words(error_words(head.status, &String::from_utf8_lossy(&said))));
+        return Err(Went::Status(head.status, String::from_utf8_lossy(&said).into_owned()));
     }
-    lines(body, each).map_err(|e| match e {
-        LineError::Read(e) => why(&e),
-        LineError::Words(w) => Failure::Words(w),
+    told(lines(body, each), end.get())
+}
+
+/// Each line of `inner`, whose reads wait at most about `POLL` each (then
+/// `TimedOut`), looking at Stop and `limits.first_word` in between.
+pub(crate) fn lines_of(inner: impl Read, stopped: impl Fn() -> bool, limits: Limits, each: impl FnMut(&str) -> Result<(), String>) -> Result<(), Went> {
+    let end = Rc::new(Cell::new(None));
+    let got = lines(Polled { inner, stopped, limits, since: Instant::now(), started: Default::default(), end: end.clone() }, each);
+    told(got, end.get())
+}
+
+fn told(got: Result<(), LineError>, end: Option<End>) -> Result<(), Went> {
+    got.map_err(|e| match e {
+        LineError::Read(e) => went(end, &e),
+        LineError::Long(w) => Went::Broken(w),
+        LineError::Words(w) => Went::Each(w),
     })
+}
+
+fn went(end: Option<End>, e: &io::Error) -> Went {
+    match end {
+        Some(End::Stopped) => Went::Stopped,
+        Some(End::NoFirstWord) => Went::NoFirstWord,
+        Some(End::Silent) => Went::Silent,
+        None => Went::Broken(io_words(e)),
+    }
 }
 
 pub(crate) enum LineError {
     Read(io::Error),
+    /// Longer than we read.
+    Long(String),
+    /// What `each` said.
     Words(String),
 }
 
@@ -412,11 +469,11 @@ pub(crate) fn lines(r: impl Read, mut each: impl FnMut(&str) -> Result<(), Strin
             return Ok(());
         }
         if line.len() > MAX_LINE {
-            return Err(LineError::Words("A line of the program\u{2019}s answer is too long.".into()));
+            return Err(LineError::Long("A line of the program\u{2019}s answer is too long.".into()));
         }
         total += n;
         if total > MAX_ANSWER {
-            return Err(LineError::Words("The program\u{2019}s answer is too long.".into()));
+            return Err(LineError::Long("The program\u{2019}s answer is too long.".into()));
         }
         each(String::from_utf8_lossy(&line).trim_end_matches(['\r', '\n'])).map_err(LineError::Words)?;
     }
@@ -556,11 +613,14 @@ pub enum LocalEvent {
     Done(Vec<Value>),
 }
 
-pub const MAX_ROUNDS: usize = 8;
+/// Enough for a skill broken into pieces by a model that makes one call a
+/// round (`break_skill`: a look, a title, about six notes, an answer), and
+/// for a few it does again.
+pub const MAX_ROUNDS: usize = 16;
 /// The stream ended without `[DONE]` or a `finish_reason`: the program
 /// stopped in the middle.
 pub const CUT_OFF: &str = "The answer was cut off.";
-pub const TOO_MANY_ROUNDS: &str = "The model kept asking for tools, so the turn was stopped after 8 rounds.";
+pub const TOO_MANY_ROUNDS: &str = "The model kept asking for tools, so the turn was stopped after 16 rounds.";
 
 /// The tools, in the shape `/v1/chat/completions` takes.
 pub fn tools_from(specs: Vec<Value>) -> Vec<Value> {
@@ -608,7 +668,11 @@ pub fn run_turn(
         if tx.is_closed() {
             return;
         }
-        let body = json!({ "model": model, "messages": history, "tools": tools, "stream": true });
+        let mut body = json!({ "model": model, "messages": crate::tool_words::note_last(history.clone()), "stream": true });
+        // Every tool switched off (`ai_tools`): some refuse an empty list.
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
         let body = serde_json::to_vec(&body).unwrap_or_default();
         let mut answer = Assembler::default();
         let got = post_stream(base, &body, || tx.is_closed(), limits, |line| {

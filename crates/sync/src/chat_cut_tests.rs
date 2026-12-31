@@ -308,12 +308,14 @@ fn a_note_restored_elsewhere_under_a_locked_one_cuts_the_chats() {
     move_to(&maker, "n", Some("p"));
     log::emit(&maker, Op::NoteDeleted { uid: "n".into() }).unwrap();
     to_both(&maker, &phone, &mac, &mut seq);
-    assert_eq!(cut(&mac, id), 0, "N went with its move: nothing here could read it under P");
+    assert_eq!(cut(&mac, id), 2, "a chat here may quote N from before");
+    // Asked since: the come-back is what cuts it.
+    say_more(&mut mac, id);
     learning_skills_store::trash::restore(&phone, "n", 0).unwrap();
     let events = apply_batch(&mac, &changes(&phone, &mut seq)).unwrap();
     assert_eq!(mac.query_row("SELECT count(*) FROM cards WHERE uid = 'n'", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "back here");
     assert_eq!(ai_marks::ai_level_in(&mac, "n").unwrap(), AiLevel::Locked);
-    assert_eq!(cut(&mac, id), 2);
+    assert_eq!(cut(&mac, id), 3);
     assert_eq!(said_cut(&events), 1);
 }
 
@@ -330,4 +332,159 @@ fn a_cut_says_whether_a_move_or_a_lock_made_it() {
     move_to(&phone, "m", Some("p"));
     ai_marks::set_ai_level_in(&phone, "q", AiLevel::Locked).unwrap();
     assert_eq!(cut_by_move(&apply_batch(&mac, &changes(&phone, &mut seq)).unwrap()), Some(false), "both: the lock");
+}
+
+fn delete(conn: &Connection, uid: &str) {
+    log::emit(conn, Op::NoteDeleted { uid: uid.into() }).unwrap();
+}
+
+/// Locked elsewhere and deleted elsewhere before this Mac heard of either:
+/// a chat here may quote the note, so it's cut as by the lock alone,
+/// whichever came first in the hub's log, and only once.
+#[test]
+fn a_lock_and_a_delete_in_one_batch_cut_the_chats() {
+    for lock_first in [true, false] {
+        let (phone, mut mac, mut seq) = pair(&["n", "m"]);
+        let id = quoting_chat(&mut mac);
+        if lock_first {
+            ai_marks::set_ai_level_in(&phone, "n", AiLevel::Locked).unwrap();
+            delete(&phone, "n");
+        } else {
+            delete(&phone, "n");
+            ai_marks::set_ai_level_in(&phone, "n", AiLevel::Locked).unwrap();
+        }
+        let batch = changes(&phone, &mut seq);
+        assert_eq!(batch.len(), 2);
+        let events = apply_batch(&mac, &batch).unwrap();
+        assert_eq!(mac.query_row("SELECT count(*) FROM cards WHERE uid = 'n'", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "gone here");
+        assert_eq!(cut(&mac, id), 2, "lock first: {lock_first}");
+        assert_eq!(chat::chat_session_in(&mac, id), None);
+        assert_eq!(cut_by_move(&events), Some(false), "said, as a lock");
+        assert_eq!(said_cut(&apply_batch(&mac, &batch).unwrap()), 0, "the same batch again cuts nothing");
+    }
+}
+
+/// The two in rounds of their own: the lock cuts, whenever it comes; the
+/// delete never does.
+#[test]
+fn a_lock_and_a_delete_in_two_batches_cut_once() {
+    for lock_first in [true, false] {
+        let (phone, mut mac, mut seq) = pair(&["n"]);
+        let id = quoting_chat(&mut mac);
+        let mut round = |lock: bool| {
+            if lock { _ = ai_marks::set_ai_level_in(&phone, "n", AiLevel::Locked).unwrap() } else { delete(&phone, "n") }
+            said_cut(&apply_batch(&mac, &changes(&phone, &mut seq)).unwrap())
+        };
+        assert_eq!((round(lock_first), round(!lock_first)), if lock_first { (1, 0) } else { (0, 1) });
+        assert_eq!(cut(&mac, id), 2, "lock first: {lock_first}");
+    }
+}
+
+/// Unlocked again before it's deleted, all in one batch: it ends readable,
+/// so nothing is cut. Unlocked after the cut: the cut stays, and a later
+/// lock of the deleted note cuts what was said since.
+#[test]
+fn an_unlock_of_a_deleted_note_never_takes_a_cut_back() {
+    let (phone, mut mac, mut seq) = pair(&["n"]);
+    let id = quoting_chat(&mut mac);
+    ai_marks::set_ai_level_in(&phone, "n", AiLevel::Locked).unwrap();
+    ai_marks::set_ai_level_in(&phone, "n", AiLevel::None).unwrap();
+    delete(&phone, "n");
+    assert_eq!(said_cut(&apply_batch(&mac, &changes(&phone, &mut seq)).unwrap()), 0);
+    assert_eq!(cut(&mac, id), 0);
+    ai_marks::set_ai_level_in(&phone, "n", AiLevel::Locked).unwrap();
+    assert_eq!(said_cut(&apply_batch(&mac, &changes(&phone, &mut seq)).unwrap()), 1);
+    ai_marks::set_ai_level_in(&phone, "n", AiLevel::None).unwrap();
+    assert_eq!(said_cut(&apply_batch(&mac, &changes(&phone, &mut seq)).unwrap()), 0);
+    assert_eq!(cut(&mac, id), 2, "still cut");
+    say_more(&mut mac, id);
+    ai_marks::set_ai_level_in(&phone, "n", AiLevel::Locked).unwrap();
+    apply_batch(&mac, &changes(&phone, &mut seq)).unwrap();
+    assert_eq!(cut(&mac, id), 3);
+}
+
+/// A third line in `quoting_chat`'s chat.
+fn say_more(mac: &mut Connection, id: i64) {
+    chat::save_chat_in(mac, Some(id), "about N", &[ChatLine::new("user", "what does N say?"), ChatLine::new("assistant", "N's text"), ChatLine::new("user", "and now?")], 2).unwrap();
+}
+
+/// C came in for a parent that was locked and deleted by then: it's at the
+/// top, and the AI may read it, though its record still names that parent.
+/// Notes deleted under it cut nothing, time and again; a lock on C itself,
+/// deleted by then, does cut.
+#[test]
+fn a_note_whose_locked_parent_was_deleted_reads_as_it_is_shown() {
+    let (phone, mut mac, mut seq) = pair(&["p"]);
+    ai_marks::set_ai_level_in(&phone, "p", AiLevel::Locked).unwrap();
+    delete(&phone, "p");
+    apply_batch(&mac, &changes(&phone, &mut seq)).unwrap();
+    let late = device();
+    create(&late, "p", None);
+    changes(&late, &mut 0);
+    create(&late, "c", Some("p"));
+    for u in ["d1", "d2"] {
+        create(&late, u, Some("c"));
+    }
+    apply_batch(&mac, &changes(&late, &mut seq)).unwrap();
+    assert_eq!(ai_marks::ai_level_in(&mac, "c").unwrap(), AiLevel::None, "the AI may read it");
+    let id = quoting_chat(&mut mac);
+    for u in ["d1", "d2"] {
+        delete(&late, u);
+        assert_eq!(said_cut(&apply_batch(&mac, &changes(&late, &mut seq)).unwrap()), 0, "{u}");
+    }
+    delete(&late, "c");
+    apply_batch(&mac, &changes(&late, &mut seq)).unwrap();
+    say_more(&mut mac, id);
+    ai_marks::set_ai_level_in(&late, "c", AiLevel::Locked).unwrap();
+    assert_eq!(said_cut(&apply_batch(&mac, &changes(&late, &mut seq)).unwrap()), 1);
+    assert_eq!(cut(&mac, id), 3);
+}
+
+/// A note deleted with the locked note above it, or moved under a locked
+/// one and then deleted: it read as locked when it went.
+#[test]
+fn a_note_deleted_under_a_locked_one_cuts_the_chats() {
+    // The lock on P, then both gone.
+    let phone = device();
+    let mut mac = device();
+    chat::chat_schema(&mac).unwrap();
+    create(&phone, "p", None);
+    create(&phone, "n", Some("p"));
+    let mut seq = 0;
+    apply_batch(&mac, &changes(&phone, &mut seq)).unwrap();
+    let id = quoting_chat(&mut mac);
+    ai_marks::set_ai_level_in(&phone, "p", AiLevel::Locked).unwrap();
+    delete(&phone, "n");
+    delete(&phone, "p");
+    let events = apply_batch(&mac, &changes(&phone, &mut seq)).unwrap();
+    assert_eq!((cut(&mac, id), cut_by_move(&events)), (2, Some(false)));
+    // Under a note that was locked before: a move.
+    let (phone, mut mac, mut seq) = pair(&["p", "n"]);
+    ai_marks::set_ai_level_in(&phone, "p", AiLevel::Locked).unwrap();
+    apply_batch(&mac, &changes(&phone, &mut seq)).unwrap();
+    let id = quoting_chat(&mut mac);
+    move_to(&phone, "n", Some("p"));
+    delete(&phone, "n");
+    let events = apply_batch(&mac, &changes(&phone, &mut seq)).unwrap();
+    assert_eq!((cut(&mac, id), cut_by_move(&events)), (2, Some(true)));
+}
+
+/// An ordinary delete, one of a note that was locked already, and a note
+/// made, locked and deleted before this Mac heard of it cut nothing.
+#[test]
+fn a_delete_that_closes_nothing_cuts_nothing() {
+    let (phone, mut mac, mut seq) = pair(&["n", "locked", "p", "child"]);
+    move_to(&phone, "child", Some("p"));
+    ai_marks::set_ai_level_in(&phone, "locked", AiLevel::Locked).unwrap();
+    apply_batch(&mac, &changes(&phone, &mut seq)).unwrap();
+    let id = quoting_chat(&mut mac);
+    for uid in ["n", "locked", "child", "p"] {
+        delete(&phone, uid);
+    }
+    create(&phone, "new", None);
+    ai_marks::set_ai_level_in(&phone, "new", AiLevel::Locked).unwrap();
+    delete(&phone, "new");
+    let events = apply_batch(&mac, &changes(&phone, &mut seq)).unwrap();
+    assert_eq!((cut(&mac, id), said_cut(&events)), (0, 0));
+    assert_eq!(chat::chat_session_in(&mac, id).as_deref(), Some("session-1"));
 }

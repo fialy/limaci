@@ -54,11 +54,11 @@ impl Workspace {
     /// ␣ar: the right panel on the outline (opening it), or back on the
     /// notes under this one. Kept as the panel's open state is.
     pub(crate) fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let outline = !(self.subtree_open && self.subtree_outline);
+        let outline = !(self.fit().list && self.subtree_outline);
         self.subtree_outline = outline;
         self.outline_highlight = None;
         crate::persistence::write_meta("subtree.view", if outline { "outline" } else { "notes" });
-        if !self.subtree_open {
+        if !self.fit().list {
             self.toggle_subtree(window, cx);
         }
         cx.notify();
@@ -68,6 +68,7 @@ impl Workspace {
     /// the keys in the note.
     pub(crate) fn go_to_heading(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
         self.panel_keys_gone(cx);
+        self.note_to_front();
         self.outline_highlight = None;
         self.editor.update(cx, |ed, cx| {
             let Some(i) = ed.core.doc.blocks.iter().position(|b| b.id == id) else { return };
@@ -101,7 +102,7 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
     let empty = rows.is_empty();
     div()
         .id("outline-panel")
-        .w(px(ws.right_w()))
+        .w_full()
         .flex_1()
         .min_h_0()
         .flex()
@@ -146,7 +147,7 @@ pub fn render(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> A
                         .text_ellipsis()
                         .cursor_control()
                         .relative()
-                        .when(on, |d| d.bg(color::sidebar_selected()).text_color(color::sidebar_text_on()))
+                        .when(on, |d| d.bg(color::sidebar_row_selected()).shadow(crate::design::shadow::open()).text_color(color::sidebar_text_on()))
                         // The heading with the panel's keys: the sidebar's ring.
                         .when(keyed == Some(id), |d| {
                             let at = ws.panel_key_row.clone();

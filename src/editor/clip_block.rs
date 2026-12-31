@@ -1,12 +1,12 @@
 //! A recording's block (docs/tasks/recordings.md, part 3): its name, and
 //! under it play or pause, the waveform and the time (`player`, a try's
-//! too); while it records, the time and Stop.
+//! too). While it records, it's drawn as a try that does (`tries_block`).
 
 use super::render::AudioAction;
 use super::{Editor, EditorEvent, image};
-use super::tries_block::WAVE_H;
 use crate::clip::{ClipView, clock, time_text};
 use crate::design::{Pointer, alpha, color, icons::icon, shape, text_field::TextField};
+use crate::tries_strip::{WAVE_H, wave_box};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use learning_skills_core::{BlockId, BlockKind};
@@ -31,8 +31,6 @@ pub(super) struct Clip<'a> {
     pub name: String,
     pub src: &'a str,
     pub len: f32,
-    /// How long it has recorded, while it does.
-    pub recording: Option<f32>,
     pub view: ClipView,
     pub lit: bool,
     pub read_only: bool,
@@ -40,10 +38,10 @@ pub(super) struct Clip<'a> {
 
 pub(super) fn clip_block(c: Clip, field: Option<Entity<TextField>>, base: Stateful<Div>, geom: &image::Geometry, cx: &mut Context<Editor>) -> AnyElement {
     let id = c.id;
-    let file = c.recording.is_none().then(|| crate::recording::clip_file(c.src)).flatten();
+    let file = crate::recording::clip_file(c.src);
     let there = file.is_some();
     #[cfg(test)]
-    tests::drawn(&c, there);
+    tests::drawn(id, c.view, None, there, c.lit);
     let button = |name: &'static str| {
         div()
             .id((name, id.0 as usize))
@@ -85,61 +83,34 @@ pub(super) fn clip_block(c: Clip, field: Option<Entity<TextField>>, base: Statef
         .text_size(px(shape::ui_text()))
         .text_color(color::foreground())
         .child(place.absolute().top_0().left_0().size_full());
-    let block = if let Some(t) = c.recording {
-        block
-            .child(
-                row.child(div().flex_none().size(px(10.)).rounded_full().bg(color::destructive()))
-                    .child(div().flex_1().min_w_0().child("Recording"))
-                    .child(div().flex_none().text_color(color::muted_foreground()).child(clock(t)).debug_selector(move || format!("audio-time-{}", id.0)))
-                    .child(
-                        button("audio-stop")
-                            .h(px(28.))
-                            .px(px(10.))
-                            .gap(px(6.))
-                            .border_1()
-                            .border_color(color::border())
-                            .bg(color::background())
-                            .cursor_control()
-                            .hover(|d| d.bg(color::accent_hover()))
-                            .aria_label(format!("Stop recording, {}", clock(t)))
-                            .child(div().size(px(9.)).rounded(px(2.)).bg(color::destructive()))
-                            .child("Stop")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::Audio(AudioAction::StopRecording(id))))),
-                    )
-                    .child(more),
-            )
-            // While it records, a click beside its buttons does nothing.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-    } else {
-        let name = match field {
-            Some(f) => name_field(id, f),
-            None => div()
-                .id(("audio-name", id.0 as usize))
-                .debug_selector(move || format!("audio-name-{}", id.0))
-                .flex_1()
-                .min_w_0()
-                .flex()
-                // Selected: seen on its name.
-                .child(div().min_w_0().px(px(4.)).mx(px(-4.)).rounded(px(shape::radius_small())).when(c.lit, |d| d.bg(color::selection())).child(c.name.clone()))
-                .on_click(cx.listener(move |ed, ev: &ClickEvent, window, cx| {
-                    if ev.click_count() == 2 {
-                        ed.rename_clip(id, window, cx);
-                    }
-                }))
-                .into_any_element(),
-        };
-        block
-            .child(row.items_start().min_h(px(20.)).child(name).when(!c.read_only, |d| d.child(super::tries_block::another(id, cx))).child(more))
-            .child(player(id, &c.name, file.as_deref(), c.view, c.len, false, cx))
-            .when(!there, |d| d.child(div().text_size(px(shape::ui_small())).text_color(color::muted_foreground()).child("This recording is on another device.")))
+    let name = match field {
+        Some(f) => name_field(id, f),
+        None => div()
+            .id(("audio-name", id.0 as usize))
+            .debug_selector(move || format!("audio-name-{}", id.0))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            // Selected: seen on its name.
+            .child(div().min_w_0().px(px(4.)).mx(px(-4.)).rounded(px(shape::radius_small())).when(c.lit, |d| d.bg(color::selection())).child(c.name.clone()))
+            .on_click(cx.listener(move |ed, ev: &ClickEvent, window, cx| {
+                if ev.click_count() == 2 {
+                    ed.rename_clip(id, window, cx);
+                }
+            }))
+            .into_any_element(),
     };
+    let block = block
+        .child(row.items_start().min_h(px(20.)).child(name).when(!c.read_only, |d| d.child(super::tries_block::another(id, cx))).child(more))
+        .child(div().flex().items_center().gap(px(10.)).children(player(id, &c.name, file.as_deref(), c.view, c.len, false, cx)))
+        .when(!there, |d| d.child(div().text_size(px(shape::ui_small())).text_color(color::muted_foreground()).child("This recording is on another device.")));
     base.child(block).into_any_element()
 }
 
 /// Play or pause, the waveform (press or drag to go elsewhere) and the
 /// time of recording `id`; without its `file`, a plain line. A try's
 /// (`tried`) becomes the one its group shows.
-pub(super) fn player(id: BlockId, name: &str, file: Option<&std::path::Path>, view: ClipView, len: f32, tried: bool, cx: &mut Context<Editor>) -> Div {
+pub(super) fn player(id: BlockId, name: &str, file: Option<&std::path::Path>, view: ClipView, len: f32, tried: bool, cx: &mut Context<Editor>) -> [AnyElement; 3] {
     let there = file.is_some();
     let peaks = file.and_then(|f| crate::wave::of(f, cx));
     let (look, verb) = if view.playing { ("pause", "Pause") } else { ("play", "Play") };
@@ -167,14 +138,9 @@ pub(super) fn player(id: BlockId, name: &str, file: Option<&std::path::Path>, vi
         });
     let place = Rc::new(Cell::new(Bounds::default()));
     let pressed = place.clone();
-    let wave = div()
-        .id(("audio-bar", id.0 as usize))
+    let wave = wave_box(("audio-bar", id.0 as usize), 0.)
         .debug_selector(move || format!("audio-bar-{}", id.0))
         .aria_label(format!("Position, {}", time_text(view.at, len)))
-        .relative()
-        .flex_1()
-        .min_w_0()
-        .h(px(WAVE_H))
         .child(canvas(move |b, _, _| place.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
         .child(crate::wave::wave(peaks, if len > 0. { view.at / len } else { 0. }, there, None))
         .when(there, |d| {
@@ -197,7 +163,7 @@ pub(super) fn player(id: BlockId, name: &str, file: Option<&std::path::Path>, vi
         // As wide as it gets, so the waveform stays put as it plays.
         .child(div().invisible().child(time_text(len, len).replace(|c: char| c.is_ascii_digit(), "0")))
         .child(div().absolute().top_0().right_0().child(if there { time_text(view.at, len) } else { clock(len.round()) }));
-    div().flex().items_center().gap(px(10.)).child(play).child(wave).child(time)
+    [play.into_any_element(), wave.into_any_element(), time.into_any_element()]
 }
 
 /// The field a recording's name is changed in.
@@ -308,10 +274,10 @@ pub(crate) mod tests {
         static DRAWN: RefCell<HashMap<BlockId, Drawn>> = RefCell::default();
     }
 
-    pub(super) fn drawn(c: &Clip, there: bool) {
+    pub(in crate::editor) fn drawn(id: BlockId, view: ClipView, recording: Option<f32>, there: bool, lit: bool) {
         DRAWN.with_borrow_mut(|all| {
-            let d = all.entry(c.id).or_default();
-            *d = Drawn { times: d.times + 1, view: c.view, recording: c.recording, there, lit: c.lit };
+            let d = all.entry(id).or_default();
+            *d = Drawn { times: d.times + 1, view, recording, there, lit };
         });
     }
 

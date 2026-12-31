@@ -24,7 +24,7 @@ fn clash(id: u64, kept: &str, dropped: &str) -> (DocId, String, String, String) 
 }
 
 fn round(titles: Vec<(DocId, String, String, String)>) -> Round {
-    Round { changed: false, study: false, conflicts: vec![], from: vec![], titles, merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false }
+    Round { no_room: false, changed: false, conflicts: vec![], from: vec![], titles, merge_lost: vec![], places: vec![], chat_names: vec![], chats_cut: None, opened: vec![], disk_full: false, clock: None }
 }
 
 fn notice(ws: &Entity<Workspace>, cx: &mut VisualTestContext) -> Option<String> {

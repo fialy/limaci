@@ -1,5 +1,5 @@
 //! A picture's right-click (right-click-menus.md, "The editor: a picture"):
-//! Open · Copy Image · Save As… · Copy Image Address (web pictures) · Show
+//! Ask AI About This Picture · Copy Link · — · Open · Copy Image · Save As… · Copy Image Address (web pictures) · Show
 //! in Finder · Replace… · Size ▸ · Edit Alt Text… · — · Delete.
 //!
 //! Size uses the width a drag sets already, as one undo step and no format
@@ -31,7 +31,7 @@ pub(super) fn current_size(width: Option<f32>, column: f32) -> Option<&'static s
 /// (`<8 hex>-name.ext`); for a pasted one (`<uuid>.ext`), its alt text, or
 /// "<note title> picture.ext" (numbered, `nth`, when the note has `many`);
 /// for a web one, the address's last part if that's a picture's name.
-pub(super) fn save_as_name(src: &str, ext: &str, alt: Option<&str>, title: &str, nth: usize, many: bool) -> String {
+pub(crate) fn save_as_name(src: &str, ext: &str, alt: Option<&str>, title: &str, nth: usize, many: bool) -> String {
     use learning_skills_store::assets::clean_name;
     let own = if image::is_remote(src) {
         let path = src.split(['?', '#']).next().unwrap_or("");
@@ -58,6 +58,10 @@ pub(crate) fn picture_label(src: &str, alt: Option<&str>) -> String {
     if let Some(alt) = alt.map(str::trim).filter(|a| !a.is_empty()) {
         return alt.to_string();
     }
+    // One an AI reply drew: never its temporary file's name.
+    if crate::reply_pictures::drawn_hash(std::path::Path::new(src)).is_some() {
+        return "Drawing".into();
+    }
     let name = if image::is_remote(src) {
         src.split(['?', '#']).next().unwrap_or("").rsplit('/').next().filter(|n| image::is_picture_name(std::path::Path::new(n))).map(String::from)
     } else {
@@ -82,9 +86,19 @@ thread_local! {
     static SAVE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Where the save panel opens: the last folder used, else Downloads.
+pub(crate) fn save_dir() -> std::path::PathBuf {
+    SAVE_DIR.with(|d| d.borrow().clone()).unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"))
+}
+
+/// `file` was saved: its folder is the last one used.
+pub(crate) fn saved_in(file: &std::path::Path) {
+    SAVE_DIR.with(|d| *d.borrow_mut() = file.parent().map(std::path::Path::to_path_buf));
+}
+
 impl Editor {
     /// The picture `id`'s src and width, if it's (still) a picture.
-    fn picture(&self, id: BlockId) -> Option<(String, Option<f32>)> {
+    pub(super) fn picture(&self, id: BlockId) -> Option<(String, Option<f32>)> {
         self.core.doc.blocks.iter().find(|b| b.id == id).and_then(|b| match &b.kind {
             BlockKind::Image { src, width, .. } => Some((src.clone(), *width)),
             _ => None,
@@ -103,25 +117,68 @@ impl Editor {
         cx.notify();
     }
 
+    /// Open: the picture's file in its default app. An SVG as the PNG drawn
+    /// of it, always: its own app is a web browser, which would run a script
+    /// in it and load what it names. Show in Finder and Save As… give the
+    /// SVG itself.
+    fn open_picture(&mut self, file: &std::path::Path, cx: &mut Context<Self>) {
+        if !image::is_svg(file) {
+            return image::open_file(file);
+        }
+        let svg = file.to_path_buf();
+        let to = crate::reply_pictures::temporary_dir().join(file.with_extension("png").file_name().unwrap_or_default());
+        // Drawn by the SVG helper: never on the main thread.
+        let drawn = cx.background_executor().spawn(async move {
+            let bytes = std::fs::read(&svg).map_err(|e| e.to_string())?;
+            let png = crate::mcp::svg_png(&bytes).map_err(|e| format!("{e:?}"))?.bytes;
+            std::fs::create_dir_all(crate::reply_pictures::temporary_dir()).and_then(|_| std::fs::write(&to, png)).map_err(|e| e.to_string())?;
+            Ok::<_, String>(to)
+        });
+        cx.spawn(async move |this, cx| match drawn.await {
+            Ok(png) => image::open_file(&png),
+            Err(e) => {
+                let _ = this.update(cx, |ed, cx| {
+                    ed.show_notice_with_details("Couldn't open the picture. Show in Finder has its file.".into(), crate::feedback::details("Opening a picture", &e), cx)
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Save As…: the save panel, at the last folder used (else
     /// Downloads), then a byte-for-byte copy of the picture's file.
     fn save_picture_as(&mut self, id: BlockId, cx: &mut Context<Self>) {
         self.close_context_menu(cx);
-        let Some(b) = self.core.doc.blocks.iter().find(|b| b.id == id) else { return };
-        let BlockKind::Image { src, alt, .. } = &b.kind else { return };
-        let Some(file) = image::file_of(src) else { return };
+        if let Some((file, name)) = self.picture_file(id) {
+            self.save_copy_as(file, &name, "picture", cx);
+        }
+    }
+
+    /// The picture `id`'s file, and the name it goes by outside the note.
+    fn picture_file(&self, id: BlockId) -> Option<(std::path::PathBuf, String)> {
+        let b = self.core.doc.blocks.iter().find(|b| b.id == id)?;
+        let BlockKind::Image { src, alt, .. } = &b.kind else { return None };
+        let file = image::file_of(src)?;
         let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
         let pictures: Vec<BlockId> = self.core.doc.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Image { .. })).map(|b| b.id).collect();
         let nth = pictures.iter().position(|p| *p == id).map_or(1, |i| i + 1);
         let name = save_as_name(src, &ext, alt.as_deref(), &self.core.doc.title.text, nth, pictures.len() > 1);
-        self.save_copy_as(file, &name, "picture", cx);
+        Some((file, name))
+    }
+
+    /// Ask AI About This Picture: its file goes to the AI's field (the app
+    /// says why if it can't).
+    fn ask_about_picture(&mut self, id: BlockId, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
+        if let Some((file, name)) = self.picture_file(id) {
+            cx.emit(super::EditorEvent::AskAboutPicture { file, name });
+        }
     }
 
     /// The save panel, suggesting `name`, then a copy of `file` there. A
     /// `what` in the message if that fails.
     pub(super) fn save_copy_as(&mut self, file: std::path::PathBuf, name: &str, what: &'static str, cx: &mut Context<Self>) {
-        let dir = SAVE_DIR.with(|d| d.borrow().clone()).unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Downloads"));
-        let rx = cx.prompt_for_new_path(&dir, Some(name));
+        let rx = cx.prompt_for_new_path(&save_dir(), Some(name));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(to))) = rx.await else { return };
             // Onto itself: it's there already, and a copy would empty it.
@@ -130,7 +187,7 @@ impl Editor {
             }
             let dest = to.clone();
             match cx.background_executor().spawn(async move { std::fs::copy(&file, &dest) }).await {
-                Ok(_) => SAVE_DIR.with(|d| *d.borrow_mut() = to.parent().map(std::path::Path::to_path_buf)),
+                Ok(_) => saved_in(&to),
                 Err(e) => {
                     let (msg, details) = save_failed(what, &e);
                     let _ = this.update(cx, |ed, cx| ed.show_notice_with_details(msg, details, cx));
@@ -209,7 +266,21 @@ impl Editor {
             .on_dismiss(cx.listener(|ed, _: &(), _, cx| ed.close_context_menu(cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(with_file("ctx-pic-open", "Open", |p, _| image::open_file(p), cx))
+            .child(MenuItem::new("ctx-pic-ask", "Ask AI About This Picture").disabled(file.is_none()).on_click(cx.listener(move |ed, _, _, cx| ed.ask_about_picture(id, cx))))
+            .child(MenuItem::new("ctx-pic-link", "Copy Link").on_click(cx.listener(move |ed, _, _, cx| {
+                ed.close_context_menu(cx);
+                ed.copy_link_to(id, cx);
+            })))
+            .child(MenuSeparator::new())
+            .child({
+                let file = file.clone();
+                MenuItem::new("ctx-pic-open", "Open").disabled(file.is_none()).on_click(cx.listener(move |ed, _, _, cx| {
+                    ed.close_context_menu(cx);
+                    if let Some(p) = &file {
+                        ed.open_picture(p, cx);
+                    }
+                }))
+            })
             .child(with_file(
                 "ctx-pic-copy",
                 "Copy Image",
@@ -256,6 +327,6 @@ impl Editor {
 }
 
 /// Save As… couldn't write: what to do, and the raw error for Copy Details.
-pub(super) fn save_failed(what: &str, e: &std::io::Error) -> (String, String) {
+pub(crate) fn save_failed(what: &str, e: &std::io::Error) -> (String, String) {
     (format!("Couldn't save the {what}. Choose another folder, then try again."), crate::feedback::details(&format!("Saving a {what}"), &e.to_string()))
 }

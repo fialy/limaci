@@ -188,6 +188,41 @@ fn a_re_pair_from_an_old_build_revokes_the_pending_next_token() {
     assert_eq!(check_token(&conn, &token, true).unwrap(), None, "and the token before");
 }
 
+/// A device paired again that never uses the new token: its old one goes
+/// on, at first beside the new one, then stored again; the plain-HTTP rule
+/// holds, and a device removed meanwhile has none.
+#[test]
+fn a_pairing_turned_down_leaves_the_old_token_working() {
+    let (conn, token, _) = upgraded();
+    let mut was = Before::of(&conn, "phone").unwrap().unwrap();
+    let new = new_token();
+    add(&conn, "phone", "iPhone", &new, false).unwrap();
+    assert_eq!(was.check(&conn, "phone", &new_token(), true).unwrap(), None);
+    assert_eq!(was.check(&conn, "phone", &token, false).unwrap(), None, "still TLS only");
+    assert_eq!(was.check(&conn, "phone", &token, true).unwrap(), Some(false));
+    assert_eq!(check_token(&conn, &new, false).unwrap().as_deref(), Some("phone"), "the new one isn't undone yet");
+    was.age_by(TURNED_DOWN);
+    assert_eq!(was.check(&conn, "phone", &token, true).unwrap(), Some(true));
+    assert_eq!(check_token(&conn, &token, true).unwrap().as_deref(), Some("phone"), "stored again");
+    assert_eq!(check_token(&conn, &new, true).unwrap(), None);
+    remove(&conn, "phone").unwrap();
+    assert_eq!(was.check(&conn, "phone", &token, true).unwrap(), None);
+}
+
+/// Paired by link after a plain pairing: the old token isn't served in the
+/// clear either, though it was before.
+#[test]
+fn after_a_pairing_by_link_the_old_token_needs_tls_too() {
+    let (conn, _, _) = old_hub();
+    schema(&conn).unwrap();
+    let (old, new) = (new_token(), new_token());
+    add(&conn, "ipad", "iPad", &old, false).unwrap();
+    let mut was = Before::of(&conn, "ipad").unwrap().unwrap();
+    add(&conn, "ipad", "iPad", &new, true).unwrap();
+    assert_eq!(was.check(&conn, "ipad", &old, false).unwrap(), None);
+    assert_eq!(was.check(&conn, "ipad", &old, true).unwrap(), Some(false));
+}
+
 #[test]
 fn a_new_device_through_the_old_upsert_has_no_tls_and_no_next_token() {
     let (conn, _, _) = old_hub();

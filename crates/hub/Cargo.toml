@@ -10,7 +10,10 @@ learning_skills_store = { path = "../store" }
 learning_skills_sync = { path = "../sync" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 sha2 = "0.10"
+serde_json = "1"
 
 [dev-dependencies]
+# Tests only: `set_test_clock`.
+learning_skills_store = { path = "../store", features = ["test-clock"] }
 learning_skills_core = { path = "../core" }
 proptest = "1"

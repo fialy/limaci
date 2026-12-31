@@ -59,7 +59,7 @@ fn while_a_reply_runs_send_is_stop_and_a_click_stops_it_as_cmd_period_does(cx: &
     cx.run_until_parked();
     assert!(!ws.read_with(cx, |ws, cx| ws.chat.read(cx).busy()), "stopped");
     assert!(crate::mcp_bridge::stops() > stops, "the same path as \u{2318}. (its tool calls stopped too)");
-    assert!(cx.debug_bounds("agent-send").is_some() && cx.debug_bounds("agent-stop").is_none(), "Send again");
+    assert!(cx.debug_bounds("agent-send").is_none() && cx.debug_bounds("agent-stop").is_none(), "the field is empty: neither");
 }
 
 #[gpui::test]
@@ -71,20 +71,23 @@ fn the_end_or_a_failure_puts_send_back(cx: &mut TestAppContext) {
     tx.send_blocking(RunEvent::Claude(ClaudeEvent::Delta("Done.".into()))).unwrap();
     tx.send_blocking(RunEvent::Done).unwrap();
     cx.run_until_parked();
-    assert!(cx.debug_bounds("agent-stop").is_none() && cx.debug_bounds("agent-send").is_some(), "ended: Send");
+    assert!(cx.debug_bounds("agent-stop").is_none() && cx.debug_bounds("agent-send").is_none(), "ended: neither");
     let tx = run(&ws, cx);
     send(&ws, "two", cx);
     assert!(cx.debug_bounds("agent-stop").is_some());
-    assert_eq!(activity(&ws, cx).as_deref(), Some("Starting\u{2026}"), "each turn starts again");
+    assert_eq!(activity(&ws, cx).as_deref(), Some("Getting ready\u{2026}"), "each turn starts again");
     tx.send_blocking(RunEvent::Err("claude failed".into())).unwrap();
     tx.send_blocking(RunEvent::Done).unwrap();
     cx.run_until_parked();
-    assert!(cx.debug_bounds("agent-stop").is_none() && cx.debug_bounds("agent-send").is_some(), "failed: Send");
+    assert!(cx.debug_bounds("agent-stop").is_none(), "failed: no Stop");
+    ws.update(cx, |ws, cx| ws.set_agent_text("three", cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("agent-send").is_some(), "with words: Send");
     assert_eq!(activity(&ws, cx), None, "and no state line");
 }
 
 #[gpui::test]
-fn return_during_a_run_sends_nothing_and_keeps_the_text(cx: &mut TestAppContext) {
+fn return_during_a_run_puts_the_text_in_line(cx: &mut TestAppContext) {
     let _g = guard("return");
     let (ws, cx) = open(cx);
     let _tx = run(&ws, cx);
@@ -96,8 +99,9 @@ fn return_during_a_run_sends_nothing_and_keeps_the_text(cx: &mut TestAppContext)
     });
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).prompts.len()), 1, "nothing more sent");
-    assert_eq!(ws.read_with(cx, |ws, cx| ws.agent_text(cx)), "second", "the text stays");
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).prompts.len()), 1, "nothing more sent yet");
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.agent_text(cx)), "", "it left the field");
+    assert_eq!(ws.read_with(cx, |ws, cx| ws.chat.read(cx).waiting().iter().map(|q| q.words.clone()).collect::<Vec<_>>()), ["second"], "and waits (`waiting`)");
 }
 
 #[gpui::test]
@@ -110,7 +114,7 @@ fn the_state_line_goes_starting_thinking_reading(cx: &mut TestAppContext) {
     });
     let tx = run(&ws, cx);
     send(&ws, "what's in it", cx);
-    assert_eq!(activity(&ws, cx).as_deref(), Some("Starting\u{2026}"));
+    assert_eq!(activity(&ws, cx).as_deref(), Some("Getting ready\u{2026}"));
     // Shown once: in the assistant's place, so not over the composer too.
     assert!(cx.debug_bounds("agent-working").is_some() && cx.debug_bounds("agent-activity").is_none(), "shown in the transcript");
     tx.send_blocking(RunEvent::Claude(ClaudeEvent::Session("s".into()))).unwrap();
@@ -128,7 +132,7 @@ fn the_state_line_goes_starting_thinking_reading(cx: &mut TestAppContext) {
     tx.send_blocking(RunEvent::Claude(ClaudeEvent::MessageStart)).unwrap();
     tx.send_blocking(RunEvent::Claude(ClaudeEvent::Delta("It says".into()))).unwrap();
     cx.run_until_parked();
-    assert_eq!(activity(&ws, cx).as_deref(), Some("Writing\u{2026}"), "back to the reply");
+    assert_eq!(activity(&ws, cx).as_deref(), Some("Writing the answer\u{2026}"), "back to the reply");
     let (reply, _got) = std::sync::mpsc::channel();
     gpui::TestAppContext::update(cx, |cx| crate::mcp_bridge::route_call(crate::mcp_bridge::Call::new("search", serde_json::json!({ "query": "x" }), reply), cx));
     assert_eq!(activity(&ws, cx).as_deref(), Some("Searching\u{2026}"));
@@ -153,12 +157,14 @@ fn a_locked_note_is_read_as_a_note(cx: &mut TestAppContext) {
 
 #[test]
 fn the_state_lines_words() {
-    assert_eq!(Activity::Starting.line(), "Starting\u{2026}");
+    assert_eq!(Activity::Starting.line(), "Getting ready\u{2026}");
+    assert_eq!(Activity::Loading.line(), "Waking up the model\u{2026}");
+    assert_eq!([true, false].map(|n| Activity::TakingIn(n).line()), ["Reading your note\u{2026}", "Reading your message\u{2026}"]);
     assert_eq!(Activity::Reading(None).line(), "Reading a note\u{2026}");
     assert_eq!(Activity::Working.line(), "Working\u{2026}");
     assert_eq!(Activity::Writing(Some("B-trees".into())).line(), "Writing \u{201C}B-trees\u{201D}\u{2026}");
-    assert_eq!(Activity::Writing(None).line(), "Writing a note\u{2026}");
-    assert_eq!(Activity::Making.line(), "Making a note\u{2026}");
+    assert_eq!(Activity::Writing(None).line(), "Writing in a note\u{2026}");
+    assert_eq!(Activity::Making.line(), "Starting a new note\u{2026}");
 }
 
 /// The write tools are named too, a locked note's title never.
@@ -178,9 +184,9 @@ fn writing_and_making_a_note_are_named(cx: &mut TestAppContext) {
         gpui::TestAppContext::update(cx, |cx| crate::mcp_bridge::route_call(crate::mcp_bridge::Call::new(tool, args, reply), cx));
     };
     call("write_note", serde_json::json!({ "id_or_slug": "no-such-note", "markdown": "x" }), cx);
-    assert_eq!(activity(&ws, cx).as_deref(), Some("Writing a note\u{2026}"), "unknown");
+    assert_eq!(activity(&ws, cx).as_deref(), Some("Writing in a note\u{2026}"), "unknown");
     call("create_note", serde_json::json!({ "title": "SYNC TEST new" }), cx);
-    assert_eq!(activity(&ws, cx).as_deref(), Some("Making a note\u{2026}"));
+    assert_eq!(activity(&ws, cx).as_deref(), Some("Starting a new note\u{2026}"));
     // A read first, so the line changes back to Writing below.
     call("search", serde_json::json!({ "query": "x" }), cx);
     let lib_id = id.0.to_string();
@@ -215,16 +221,16 @@ fn send_turns_into_stop_with_one_fade_and_stop_is_still_while_it_waits(cx: &mut 
     assert!(cx.debug_bounds("agent-stop").is_some());
     assert!(cx.debug_bounds("agent-stop-ring").is_none(), "no ring");
     assert!(frames_asked(cx, 2) > 0, "the fade into Stop");
-    frames_asked(cx, 4);
+    // And the sent message's way up, 500 ms.
+    frames_asked(cx, 12);
     let renders = crate::app::RENDERS.with(|r| r.get());
     assert_eq!(frames_asked(cx, 10), 0, "Stop is still while it waits");
     assert_eq!(crate::app::RENDERS.with(|r| r.get()), renders, "nothing drawn again");
     tx.send_blocking(RunEvent::Claude(ClaudeEvent::Delta("Done.".into()))).unwrap();
     tx.send_blocking(RunEvent::Done).unwrap();
     cx.run_until_parked();
-    assert!(cx.debug_bounds("agent-send").is_some(), "Send is back");
-    assert!(frames_asked(cx, 2) > 0, "the fade back to Send");
-    frames_asked(cx, 4);
+    assert!(cx.debug_bounds("agent-stop").is_none(), "gone");
+    frames_asked(cx, 6);
     assert_eq!(frames_asked(cx, 6), 0, "then still");
 }
 
@@ -243,7 +249,7 @@ fn with_reduce_motion_send_and_stop_swap_at_once(cx: &mut TestAppContext) {
     assert_eq!(frames_asked(cx, 6), 0, "no fade");
     tx.send_blocking(RunEvent::Done).unwrap();
     cx.run_until_parked();
-    assert!(cx.debug_bounds("agent-send").is_some());
+    assert!(cx.debug_bounds("agent-stop").is_none());
     assert_eq!(frames_asked(cx, 6), 0, "no fade back");
 }
 
@@ -326,7 +332,8 @@ fn the_ais_state_shows_once(cx: &mut TestAppContext) {
 fn the_field_has_the_composers_width(cx: &mut TestAppContext) {
     let _g = guard("width");
     let (ws, cx) = open(cx);
-    for w in [crate::agent_panel::AGENT_MIN_W, crate::agent_panel::AGENT_W, crate::agent_panel::AGENT_MAX_W] {
+    ws.update(cx, |ws, cx| ws.set_agent_text("words", cx));
+    for w in [crate::agent_panel::AGENT_MIN_W, 520., crate::agent_panel::AGENT_MAX_W] {
         ws.update_in(cx, |ws, window, cx| {
             ws.set_agent_width(w, window, false);
             cx.notify();
@@ -337,7 +344,7 @@ fn the_field_has_the_composers_width(cx: &mut TestAppContext) {
         let field = at("agent-field-box", cx);
         assert!(f32::from(field.size.width) >= f32::from(card.size.width) - 20., "{w}: {field:?} in {card:?}");
         assert!(f32::from(field.size.width) >= 200., "{w}: {field:?}");
-        for b in ["ai-model-chip", "agent-send"] {
+        for b in ["ai-model-chip", "agent-mic", "agent-send"] {
             let b = at(b, cx);
             assert!(b.top() >= field.bottom() && b.right() <= card.right() && b.left() >= card.left(), "{w}: {b:?} under {field:?}");
         }
