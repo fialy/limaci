@@ -3,9 +3,9 @@
   <img src="assets/page/limaci.png" width="840" alt="Limaci">
 </picture>
 
-**Learn any skill, one small chunk at a time.**
+**Take notes, learn and do research with AI.**
 
-Pick a skill, and ask AI to break it down into small chunks. Read, practise and get feedback, one chunk at a time.
+Pick a topic, and ask AI to break it down into small notes. It can add drawings and look things up for you.
 
 **[Download Limaci for Mac](https://limaci.com/download)** · [See how it works](https://limaci.com) · The iPhone app is coming soon
 
